@@ -2,7 +2,7 @@
 
 ## Run the preview
 
-Extract the ZIP and keep both executables together. Double-click `reclip.exe`. It starts the tray process and opens the gallery. A second launch reopens the existing instance. No installer, browser runtime, FFmpeg download or administrator rights are required for the Windows app.
+Extract the ZIP and keep both executables together. Double-click `reclip.exe`. It starts the tray process and opens the gallery. A second launch reopens the existing instance. No installer, browser runtime, FFmpeg download or administrator rights are required for the Windows app. Windows 11 N needs the [Media Feature Pack](https://support.microsoft.com/en-us/windows/experience/platform-variants/media-feature-pack-for-windows-n) and a restart. Quit older copies in the tray before updating both executables.
 
 | PowerShell command | Effect |
 | --- | --- |
@@ -15,12 +15,13 @@ The **Test recording** button in **Settings → Recorder** runs the same check w
 
 ## First run on a gaming PC
 
-1. Run **Test recording**. Check that the stripe moves in the saved video. With audio enabled, listen for the short tone. Note the encoder and the reported frame count.
+1. Run **Test recording**. Check that the stripe moves in the saved video. With audio enabled, listen for the short tone. Note the encoder, H.264 profile, compression mode (CAVLC or CABAC), average video bitrate, average fps, longest frame gap, save time and sound result. These measurements describe the small test window. Game recording can behave differently.
 2. Open a game in borderless mode. Confirm **Settings → Recorder** names the correct game and shows an encoder. If needed, add its executable under **Open windows**. Check that closing the gallery leaves the tray icon active.
-3. With the replay set to 20 seconds, press **F8** after a few seconds and again after 25 seconds. Open both files. Expect a short first clip and roughly 20 seconds in the second. Listen for sync on a visible sound cue.
+3. With the replay set to 20 seconds, press **F8** after a few seconds and again after 25 seconds. Right-click the tray icon and choose **Open clips folder**. The second file should be selected. Open both files. Expect a short first clip and roughly 20 seconds in the second. Listen for sync on a visible sound cue.
 4. Alt-tab to another app, minimize the game, restore it, then close it. Reclip should keep the game as its source across an ordinary alt-tab, suspend on minimize, refill after restore, and return to idle when the last known game closes. Test **Pause** and **Resume** in the tray.
-5. Open a clip, set **I** and **O** between keyframes and export both sizes. Confirm the new files play, that **Copy file** pastes the exported file into Explorer, and that the original is intact. Switch the clips folder and verify the change survives restart.
-6. Compare the same in-game scene with recording paused, then with **Performance** and **Balanced**. Keep the gallery closed for all three runs. Check frame times, GPU video encode load, CPU load and memory once the buffer is full. Repeat at 120 seconds and press F8 during play.
+5. Open **Shortcuts** with **F1**, select another free key and check that the replay stays full. Save once, then select **Off**. Confirm the tray can still save. If another app owns F8, check the warning, try F9 and verify the selected key after restarting.
+6. With **Game only**, play a separate sound in another process during a test. Only the game and its children should be audible. With **All apps**, repeat the check, then switch the default output from speakers to a headset during play. Test a 44.1 to 48 kHz change if possible. Check for silence, gaps or drift. A PC that requires the fixed-device fallback may need pause and resume after switching.
+7. Compare the same in-game scene with recording paused, then with **Performance** and **Balanced**. Keep the gallery closed for all three runs. Check frame times, GPU video encode load, CPU load and memory once the buffer is full. Repeat at 120 seconds and press F8 during play.
 
 If the game fails to record, check whether the built-in test works, whether Windows can capture the game in windowed mode, and which encoder Reclip selected. Note the exact message, Windows edition, GPU and driver version, resolution and preset. Keep personal paths and unrelated window titles out of bug reports.
 
@@ -31,6 +32,33 @@ If the game fails to record, check whether the built-in test works, whether Wind
 3. In **Settings → Recorder**, drag the replay slider to 120 seconds and press the left arrow once. Check for 119 seconds. Try the 20-second preset and confirm all controls remain reachable at minimum window size.
 4. Disable automatic detection and select a window manually. Pause and resume with that window open. Pause again and close the window. Resuming should leave Reclip idle. Restore automatic detection if desired.
 
+## Check sharing
+
+Use the sample MP4 from the release to check playback and timeline controls without opening a game. Copy it to the active clips folder and press **F5**. Use a longer, high-motion recording for size tests.
+
+1. Set **I** and **O** between keyframes. Try a drag and several keyboard edits. Check **Ctrl+Z**, **Ctrl+Y** and **Ctrl+Shift+Z**. An entire drag takes one undo. Confirm **R** is also undoable.
+2. Export **Source**, **Compact**, **10 MB limit** and **20 MB limit**. Hover the size beside Export to see the estimated change from the original file. On a 120-second 1080p clip with audio, check for a hint to trim to 44 seconds for 720p at 10 MB, or 88 seconds at 20 MB. Removing audio should raise the thresholds to 47 and 94 seconds. Compare the displayed sizes with file properties. The hard limits are 10,000,000 and 20,000,000 bytes. A complete, already-small source should copy unchanged. Check a sharp motion cue at the cut and listen for sync.
+3. Use about 30 seconds of 1080p60 footage larger than 20 MB. Compare **20 MB limit** with **20 MB detail** in motion and on text. The detail choice disappears when the two plans would be the same. Open the optional codec rows to see availability. If available, check the result on the intended recipient's player.
+4. Toggle **M** and verify that the next export still has sound. Check **Remove audio from exports**, export again and confirm it contains no audio track. Uncheck it when finished. With an imported MP4 containing several audio tracks, compare a full **Source** copy with a cut. Expect all tracks on the copy and only the first on the cut. Test **Remove all audio** in the notice above the timeline. The clip library's file copy action always copies the file as stored.
+5. Start a long encode, then click **Cancel** in the header. Check the source, destination folder and clipboard. No partial MP4 should appear. A busy driver can take time to stop. Start a second export and close the gallery. This time the export should finish.
+6. Press **Ctrl+Shift+E** and paste into an empty Explorer folder. Repeat, but copy other text before the encode finishes. The newer clipboard content should remain. Switch the clips folder and confirm the change survives restart.
+
+## Measure a game locally
+
+The optional [PowerShell script](../tools/Measure-Reclip.ps1) samples one running process roughly once per second. Start Reclip first and close any recording check. Run from the repository root. Keep the scene, display settings, frame cap and game version fixed. Use new CSV filenames on each run.
+
+```powershell
+.\tools\Measure-Reclip.ps1 -Seconds 30 -Gpu -Csv .\paused.csv
+.\tools\Measure-Reclip.ps1 -Seconds 30 -Gpu -Csv .\balanced.csv
+.\tools\Measure-Reclip.ps1 -Gallery -Seconds 15 -Gpu -Csv .\playback.csv
+```
+
+Pause recording for the first sample. For the second, resume on Balanced, close the gallery and wait for the replay to fill. For the third, reopen the gallery and play a clip. Repeat each condition and compare the same scene with Reclip fully quit using your game's frame-time graph. This script records **Reclip's process cost**, so the game itself, drivers, other processes and frame-time impact need separate measurement.
+
+- CPU is the percentage of all logical processors available to PowerShell. Working set is resident process memory. Private MiB measures committed private memory. Neither is a measure of VRAM.
+- **-Gpu** queries Windows [GPU engine counters](https://devblogs.microsoft.com/directx/gpus-in-the-task-manager/) for the selected PID. Columns report the highest utilization in each category. Engines overlap, so do not sum their percentages. Blank means unavailable or absent. Omit **-Gpu** if the provider is slow.
+- The script writes no process names, game titles or recording paths into the CSV. It never uploads results. Choose an unused destination to avoid overwriting an earlier run.
+
 ## Build from source on Windows
 
 Use current stable x64 Rust with the MSVC toolchain, the Visual Studio C++ desktop build tools and a Windows SDK with `fxc.exe`. These commands run locally from the repository root in a Developer PowerShell.
@@ -40,7 +68,7 @@ cargo build --locked --release --workspace
 .\target\release\reclip.exe
 ```
 
-Build both binaries together so the recorder can find the gallery beside it. If GPUI cannot find the SDK shader compiler, set `GPUI_FXC_PATH` to the full path to `fxc.exe` and rebuild. The release profile uses thin link-time optimization, which makes the first build slower and the executables smaller.
+Build both binaries together so the recorder can find the gallery beside it. The MSVC build uses the SDK's delay-load support for Media Foundation. For a GNU cross-build, the [target configuration](../.cargo/config.toml) needs LLVM's `llvm-dlltool` and LLD alongside the MinGW compiler. If GPUI cannot find the SDK shader compiler, set `GPUI_FXC_PATH` to the full path to `fxc.exe` and rebuild. The release profile uses thin link-time optimization, which makes the first build slower and the executables smaller.
 
 ```powershell
 cargo fmt --all -- --check
@@ -48,11 +76,12 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 ```
 
-Run the Windows-only device checks on an interactive desktop with Reclip closed and F8 free. The video tests include real hardware and software H.264 negotiation. A missing encoder can fail its corresponding test even if the other path works.
+Run the Windows-only device checks on an interactive desktop with Reclip closed and F8 and F9 free. The video tests include real hardware and software H.264 negotiation. A missing encoder can fail its corresponding test even if the other path works.
 
 ```powershell
 cargo test --locked -p reclip-video win:: -- --ignored --test-threads=1
 cargo test --locked -p reclip-recorder tray_hotkey_lifecycle -- --ignored
+cargo test --locked -p reclip-recorder restore_invalidates_cached_window -- --ignored
 ```
 
 The separate ignored test `copied_file_survives_worker_exit` replaces the Windows clipboard. Run it only on an isolated test desktop.
@@ -65,11 +94,22 @@ cargo test --locked -p reclip-recorder mp4_roundtrip -- --ignored
 cargo test --locked -p reclip-video cuts_decode -- --ignored
 ```
 
+### Compare exports with the local Windows codecs
+
+```powershell
+cargo run --locked --release -p reclip-media --example compare -- --codecs
+cargo run --locked --release -p reclip-media --example compare -- --codecs .\game.mp4 .\copies
+```
+
+The first command lists optional codec support. The second reports dimensions, fps, duration, audio, size and elapsed time for each applicable choice. It includes a detail variant when the selection supports it. Omit **--codecs** to skip HEVC and AV1, or omit the output directory to discard temporary copies. Use a local clip you are comfortable testing. Results depend on the installed drivers and codecs.
+
+### Linux development
+
 Non-Windows builds are a development environment for the gallery, media and replay tests. The Linux gallery uses X11, FFmpeg and SDL2. It does not capture games. Run the full local Linux suite with `SDL_AUDIODRIVER=dummy cargo test --locked --workspace -- --include-ignored`.
 
 ## How the recorder works
 
-- [Window selection](../crates/recorder/src/selection.rs) matches executable names and rechecks the process ID and window handle. While idle in the tray, the recorder compares the foreground handle every 750 ms and checks for background launches every six seconds. It skips the capture pipeline when there's no target.
+- [Window selection](../crates/recorder/src/selection.rs) matches executable names and rechecks the process ID and window handle. While idle in the tray, the recorder compares the foreground handle every 750 ms and checks for background launches every six seconds. The active capture cache also checks minimization and PID. Only the visible Open windows picker requests other window titles. The recorder skips the capture pipeline when there's no target.
 - [Video](../crates/video/src/win) binds [Windows Graphics Capture to a window](https://learn.microsoft.com/en-us/windows/win32/api/windows.graphics.capture.interop/nf-windows-graphics-capture-interop-igraphicscaptureiteminterop-createforwindow). The preferred path scales the D3D11 texture into an NV12 surface for a hardware Media Foundation H.264 encoder. If the encoder falls behind, it skips frames to bound latency.
 - [Audio](../crates/recorder/src/platform/audio.rs) uses WASAPI [process loopback](https://learn.microsoft.com/en-us/windows/win32/api/audioclientactivationparams/ns-audioclientactivationparams-audioclient_process_loopback_params) or the default output. The recorder matches audio [packet timestamps](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiocaptureclient-getbuffer) to compositor timestamps.
 - [Replay](../crates/recorder/src/replay.rs) groups video packets by keyframe and bounds retained media by time, count and bytes. F8 takes a snapshot of shared packet references. A lower-priority [writer](../crates/recorder/src/mux.rs) encodes the saved audio to AAC, packages the existing H.264 stream and publishes the finished MP4 without overwriting an existing file. One additional save may wait behind the active write.
@@ -77,6 +117,8 @@ Non-Windows builds are a development environment for the gallery, media and repl
 
 ## Preview verification
 
-The preview was cross-compiled for Windows x64 on Linux. Local tests covered the replay and muxer, Linux editing and playback, and Windows executables under Wine. The Windows tests included D3D11 color conversion, real F8 registration and file clipboard transfer. A separate test with a simulated window list verified manual pause, resume, stop and rejection of a reused handle. An earlier test build supplied prerecorded frames to check automatic start, F8, suspension, resume and game exit. The ZIP uses the standard GPUI Windows backend and the real capture implementation.
+Preview 3 was cross-compiled for Windows x64 on Linux. Local checks included Rust formatting, Clippy on Linux and the Windows MSVC target, 112 Linux tests with the opt-in integrations, and 98 ordinary Windows tests in Wine. Four more Windows checks covered D3D11 color conversion, F8/F9 registration and conflicts, restoring a minimized window, and file clipboard transfer. The Windows ZIP uses the GNU build with LLD. The MSVC target was type-checked only. A check with Media Foundation disabled in Wine verified the recorder's missing-component message. A separate test with a simulated window list verified manual pause, resume, stop and rejection of a reused handle. An earlier test build supplied prerecorded frames to check automatic start, F8, suspension, resume and game exit. The ZIP uses the standard GPUI Windows backend and the real capture implementation. The [research notes](research.md) separate measured results from predictions for Windows hardware.
+
+I also exercised the recorder and Windows gallery together in an isolated Wine 11 desktop. F1, shortcut changes, Ctrl+comma, the window picker, pause, restart, resume and the 740 × 510 settings layout worked. This **test-only build** disabled DirectComposition and touch gestures and substituted font lookup and a missing ICU string function. Wine cannot run the standard Windows gallery here. None of those substitutions ship in the ZIP.
 
 A synthetic stress run fed 150 seconds of 1440p60 H.264 and stereo PCM through the buffer and writer. The last 120 seconds decoded successfully with 7,200 frames. This exercises storage and timing. It cannot establish the cost of live encoding or predict in-game frame rates. Wine lacks the Windows Graphics Capture, encoder and WinRT media behavior needed for a complete gaming test. The interactive checks above remain important.

@@ -1,0 +1,161 @@
+# Reclip performance and clip quality
+
+This is the engineering record for [preview 3](../README.md). The [Windows test plan](testing.md) includes a recording check, a local performance sampler and a way to compare exports with the installed codecs. All measurements below were made locally. **There are no measurements of game frame times or GPU utilization on physical Windows hardware yet.**
+
+## What to use
+
+- Start with **Balanced** and keep the replay at 30 seconds. Close the gallery during a game. The recorder stays available in the tray. For a machine struggling to keep up, try **Performance** first.
+- For a fast game and a 20 MB allowance, **20 MB limit** keeps motion smoother. For small text or a map, **20 MB detail** trades some of that motion for sharper individual frames. For a lower cap, select **10 MB limit**. Trimming idle seconds first gives each remaining second more bits.
+- Keep **H.264** for ordinary sharing. AV1 was much smaller in these trials, with a substantial CPU cost and uneven results between games. Directly copying a complete recording that already fits avoids another generation of compression.
+
+## What does the Windows Media Feature Pack do?
+
+Regular Windows 11 normally includes the media stack. [Microsoft explains which components Windows N omits](https://support.microsoft.com/en-us/windows/experience/platform-variants/media-feature-pack-for-windows-n), including Media Foundation. On Windows 11 N, add **Media Feature Pack** through Optional features and restart. Its role is to restore missing functionality. Installing it offers no general performance benefit to a machine that already has the components.
+
+[Medal's support guide](https://support.medal.tv/support/solutions/articles/48001157311-windows-is-missing-media-pack) describes recording failures when media components are missing or disabled on Windows 10, including N. [Overwolf documents a similar dependency](https://support.overwolf.com/support/solutions/articles/9000178058-missing-mf-dll-on-windows-n-versions). Both are evidence of a real Windows dependency. They do not establish how each app implements every recorder or player.
+
+Reclip uses [Windows Graphics Capture](../crates/video/src/win/capture.rs) for window frames, Media Foundation for **both** hardware and software H.264 encoding, WASAPI for sound and [Windows media APIs](../crates/media/src/windows) for playback and rendering. CPU fallback still needs the platform. These choices keep a second multimedia distribution out of the zip. The Linux development backend uses FFmpeg separately.
+
+Other architectures can avoid this dependency for some tasks. [ShareX's recording options](https://github.com/ShareX/ShareX/blob/develop/ShareX.ScreenCaptureLib/ScreenRecording/FFmpegOptions.cs) include FFmpeg's GDI capture and libx264 path. Those operations can be performed outside Media Foundation. This says nothing about other features of the application on N editions. Supporting N without the pack in Reclip would require equivalent recording, decoding, A/V sync, thumbnail and editing paths, plus distribution and maintenance of those codecs.
+
+The recorder now delay-loads `mfplat.dll`, loads it from System32 and checks every imported media function before attempting capture. With the module disabled in Wine, the program showed installation guidance before exiting. The normal tray launch and exit also worked. This test covers a missing library. A present library does not guarantee a usable graphics driver or codec. [Microsoft's codec table](https://learn.microsoft.com/en-us/windows/apps/develop/media-authoring-processing/supported-codecs) lists optional H.265 encoding and decoding for MP4, but only decoding for AV1. Installing the AV1 playback extension alone cannot establish that the PC can encode it. The gallery [queries both encoder and decoder registrations](https://learn.microsoft.com/en-us/windows/apps/develop/media-authoring-processing/codec-query) on first opening the export menu and checks the rendered codec and a decoded frame for HEVC and AV1.
+
+## How small can the sharing copy be?
+
+The source was a **45,050,308-byte**, 30-second 1080p60 H.264 recording with stereo AAC. The gameplay mix uses 5 seconds each from CS:GO, Dota 2 and The Witcher 3, repeated once. Each result below came through the Rust export path on Linux. File sizes are decimal MB including audio and the MP4 container. CPU seconds sum user and kernel work across all threads. They can exceed elapsed time. Peak MiB comes from GNU time. Each timing is one observation on a shared machine.
+
+| Preset | Encoded video | MB | CPU s | Peak MiB | Mean VMAF | 5th percentile |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 10 MB limit | H.264 720p30 | 9.26 | 42.10 | 173 | 70.19 | 59.88 |
+| Compact | H.264 720p30 | 11.62 | 46.36 | 176 | 74.55 | 65.31 |
+| 20 MB limit | H.264 720p60 | 18.73 | 69.54 | 176 | 77.39 | 67.80 |
+| 20 MB detail | H.264 1080p30 | 18.86 | 70.86 | 278 | 85.00 | 75.43 |
+| HEVC | HEVC 720p30 | 6.90 | 148.25 | 262 | 71.42 | 62.40 |
+| AV1 | AV1 720p30 | 6.53 | 163.60 | 442 | 74.74 | 58.60 |
+
+[Full export results](measurements/exports.csv) include per-game scores. Compared with Compact, AV1 saved 44% of the bytes but used 3.5 times the CPU time here. Their mean scores were close. CS:GO fell from 78.03 to 69.03 while Dota 2 rose from 72.60 to 81.97. The 5th percentile also fell. Averages hide what happens to the hardest frames.
+
+I repeated the six presets on a [second 43.41 MB source](measurements/exports-holdout.csv) containing GTA V, StarCraft and Minecraft. AV1 used 6.35 MB compared with Compact's 11.88 MB and cost 3.9 times the CPU. Its mean score was 71.21 against 70.67 for Compact. Minecraft lost 11.89 points while StarCraft gained 8.10. HEVC saved fewer bytes in both groups, yet beat AV1 by over three points on CS:GO and Minecraft. The 10 MB limit produced 9.52 MB. At 20 MB, the motion and detail options produced 19.04 and 19.11 MB and scored 73.99 and 82.61 respectively on matching timestamps.
+
+At a **10 MB** cap, encoding the same source at 1080p30 scored 67.85 and used 63.17 CPU seconds. At 720p60 it scored 62.54 and used 60.13 CPU seconds. The selected 720p30 balance won on matched frames. At **20 MB**, forcing 1080p60 gained just one mean point over 720p60, took about 46% more CPU work and reduced the CS:GO score. The alternate encodes time FFmpeg only. See the [resolution trials](measurements/resolutions.csv).
+
+### Why the highest score can look worse in motion
+
+[Netflix VMAF](https://github.com/Netflix/vmaf) v0.6.1 compared both videos at the same 900 timestamps, using FFmpeg's `fps=30:eof_action=pass` and bicubic scaling to 1920 × 1080. This compares image fidelity at 30 fps. It misses the extra temporal detail in a 60 fps recording.
+
+A second check sampled six pairs of adjacent frames per second at 60 Hz, holding each 30 fps frame for two display times. In CS:GO, mean absolute luma error was **2.66** for 720p60 and **6.75** for 1080p30 at 20 MB. Lower is better. In Dota 2 those numbers were 2.76 and 2.67. Conversely the 1080p30 copy preserved 94% of stationary edge contrast around the margins, versus 53% for 720p60. This proxy can include scenery. It does not measure reading accuracy. That split is why a separate detail choice appears only where there is an actual tradeoff.
+
+Two synthetic controls illustrate the risk of testing only clean graphics. The original Sunset Run animation repeated to about 30 seconds scored 98.64 for Compact and 97.07 for AV1. A 30-second scrolling pattern with noise and a small text overlay scored 90.94 and 92.39 respectively. The gameplay mix was much more demanding.
+
+### Two minutes under an attachment limit
+
+I joined all six five-second scenes and repeated them four times with stereo AAC for a 179.18 MB, 120-second recording. Both [full-length exports](measurements/long.csv) decoded cleanly with 3,600 frames at 540p30 and 120 seconds of audio. The 10 MB limit produced **9.58 MB**. The 20 MB limit produced **19.04 MB**. Quality took a substantial hit. The first 30 seconds covering all six games scored 33.81 and 50.81 respectively against the recording at matching times.
+
+I also encoded just those 30 seconds at each two-minute video budget, using 360p, 540p and 720p. At 10 MB, reducing the height to 360p lowered the mean from 33.81 to 29.87. At 20 MB, increasing it to 720p gained 1.06 points but lowered the fifth percentile and used 30% more CPU. Reclip keeps the 540p plan here. To get more out of a fixed limit, hover the size or preset. For 1080p footage the hint suggests trimming to **44 seconds at 10 MB** or **88 seconds at 20 MB** to reach the 720p budget with audio. Removing audio extends these to 47 and 94 seconds. Those are planning thresholds. The finished file still has to pass the size check.
+
+### File budgets and privacy
+
+[HandBrake's rate control guide](https://github.com/HandBrake/HandBrake-docs/blob/master/source/docs/en/latest/technical/video-cq-vs-abr.markdown) describes the distinction between choosing quality and targeting size. [OBS also documents quality-based recording](https://obsproject.com/kb/advanced-recording-settings-guide). Those modes are useful when size can vary. For [attachment limits](https://support.discord.com/hc/en-us/articles/25444343291031-File-Attachments-FAQ), Reclip offers explicit byte budgets that do not depend on a particular chat service or plan.
+
+[The planner](../crates/media/src/export.rs) gives the encoder 94% of the cap, reserves 96 kbps when audio is present and divides the remainder across the selected duration. Video thresholds of 8, 4, 1.6 and 0.5 Mbps select up to 1080p60, 720p60 or 1080p30, 720p30 and 540p30. Below that it uses 360p30 down to a 350 kbps floor. It respects smaller input dimensions. If the staged MP4 overshoots, it adjusts the video budget from the measured size and retries once. An oversized file never reaches the gallery.
+
+[LosslessCut explains keyframe constraints](https://github.com/mifi/lossless-cut/blob/master/docs/troubleshooting.md) and [FFmpeg documents seek preroll](https://ffmpeg.org/ffmpeg.html#Main-options). A stream-copy experiment made a 400 ms clip that played 12 blue frames. Decoding the file with MP4 edit lists ignored recovered all 30 excluded red frames. Reclip keeps direct copies for complete files. Partial cuts use [precise Windows trimming](https://learn.microsoft.com/en-us/uwp/api/windows.media.editing.mediatrimmingpreference). Explicit audio removal disables direct copying and rejects an audio track left in the result. The [integration tests](../crates/media/tests/mp4.rs) decode through edit lists both ways and check a two-track source. They have run on Linux. Repeat them on Windows.
+
+Imported MP4s can include separate game and mic tracks. Full copies preserve them both. Re-encoding explicitly selects [the first embedded track on Windows](https://learn.microsoft.com/en-us/uwp/api/windows.media.editing.mediaclip.selectedembeddedaudiotrackindex) and maps the first audio stream in FFmpeg. A new notice makes that choice visible, since a player can default to another track. The test file has a silent first track and a default second track with an audible marker. Full files matched byte for byte. The decoded re-encodes kept just the silent first track. Removing audio left zero tracks in both full and trimmed outputs on Linux.
+
+Cancellation uses a single atomic decision between cancel and publish. The gallery requests [WinRT cancellation](https://learn.microsoft.com/en-us/uwp/api/windows.foundation.iasyncinfo.cancel) and waits for completion before removing the staged file. A late cancel cannot undo a published file. Export-and-copy checks the [clipboard sequence number](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getclipboardsequencenumber) before replacing the clipboard. This protects newer content on a best-effort basis.
+
+## Where recording bytes go
+
+### Avoiding waste without another encode
+
+Some drivers pad the H.264 stream to a constant rate. [NVIDIA documents filler insertion](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/index.html) and [FFmpeg can remove H.264 filler](https://ffmpeg.org/ffmpeg-bitstream-filters.html#h264_005fmetadata). Reclip's [packet parser](../crates/video/src/bitstream.rs) discards only valid type-12 filler before it enters the replay. It keeps supplemental metadata, timing messages and malformed or ambiguous units. MP4 use here is local file playback. A transport requiring a padded constant-rate stream has different requirements.
+
+In 48-frame 320 × 180 x264 tests with strict 2 Mbps padding, static video payload fell from 475,000 to 3,029 bytes and moving video from 475,000 to 297,378. The unpadded moving control stayed byte-identical at 296,970 bytes. The decoded frames and timestamps matched each input. The [interoperability test](../crates/video/src/bitstream/interop.rs) checks these properties. **An encoder that adds no filler saves zero bytes this way.**
+
+Small windows no longer get the entire bitrate of a much larger canvas. [Format selection](../crates/video/src/timing.rs) limits the requested rate to 0.5 bits per output pixel per frame with a 100 kbps floor. All full-size presets keep their rates. In [22 synthetic trials](measurements/small-windows.csv), an eight-second 640 × 360, 60 fps video at the Balanced target went from 12.31 to 7.11 MB. The mean absolute error at letter strokes increased by 0.44 on an 8-bit scale. Further reductions to 4.61 and 3.46 Mbps cost 1.01 and 1.54 extra levels respectively. The test uses a scrolling pattern, added noise and a text strip. It compares each encode with a lossless downscale of that same scene. It cannot establish text quality in all games.
+
+The encoder keeps the canvas chosen at capture start. A small splash screen that later expands into a game can leave a small recording until a pause and resume. Changing size inside the same replay would invalidate the MP4 track configuration.
+
+### Can Balanced use 11 Mbps?
+
+These tests encode raw 1080p60 game frames directly to H.264. They are separate from the sharing tests above. [All 15 trials](measurements/recording.csv) include per-game results. The 11 Mbps candidates were chosen after looking at the initial three games. The second set checks that choice on three different games, using the same procedure.
+
+| Games | x264 profile | Target Mbps | Video-only MP4, MB | CPU s | Mean VMAF | 5th percentile |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| CS:GO, Dota 2, The Witcher 3 | Constrained Baseline | 12 | 22.60 | 33.63 | 83.04 | 66.16 |
+| Same | Main | 11 | 20.78 | 36.80 | 83.38 | 67.77 |
+| Same | High | 11 | 20.78 | 38.66 | 83.47 | 68.20 |
+| GTA V, StarCraft, Minecraft | Constrained Baseline | 12 | 21.58 | 31.86 | 77.21 | 55.64 |
+| Same | Main | 11 | 19.60 | 34.02 | 77.67 | 57.24 |
+| Same | High | 11 | 19.63 | 34.20 | 77.64 | 57.23 |
+
+**Main at 11 Mbps is the next hardware experiment.** It saved 8.0% and 9.2% in these two mixes. Both mean and low-percentile scores rose slightly, although StarCraft lost 0.11 mean points and individual frames could be worse. CPU time rose 9.4% and 6.8% on this software path. There was little additional benefit from High. Going all the way to High at 8 Mbps reduced CS:GO from 81.27 to 73.73 on the first mix.
+
+Checking the actual stream matters. In x264 the switch to Main also enabled CABAC entropy coding and weighted prediction. High additionally enabled 8 × 8 transforms. At 10 Mbps, High scored 81.94 with CABAC and 79.52 without it. Baseline scored 79.86 at that rate. The [Windows H.264 encoder](https://learn.microsoft.com/en-us/windows/win32/medfound/h-264-video-encoder) treats [CABAC](https://learn.microsoft.com/en-us/windows/win32/medfound/codecapi-avench264cabacenable) as a separate control, with variable support in hardware. [FFmpeg's Media Foundation implementation](https://ffmpeg.org/doxygen/trunk/mfenc_8c_source.html#l00901) sets it separately as well.
+
+**Preview 3 keeps the 12 Mbps Balanced target** and existing Baseline, Main, High negotiation order. The [muxer](../crates/recorder/src/mux.rs) assumes decode and presentation order match. The encoder requests zero B pictures. [Low latency alone](https://learn.microsoft.com/en-us/windows/win32/medfound/codecapi-avlowlatencymode) does not guarantee their absence. [Chromium's Windows encoder](https://chromium.googlesource.com/chromium/src/+/refs/heads/main/media/gpu/windows/media_foundation_video_encode_accelerator_win.cc#2180) has device-specific checks for reordering. A safe hardware trial needs to check the results of property writes, inspect the parameter sets and verify timestamps before any FIFO fallback. It also needs to compare frame loss, decode compatibility, GPU load and game frame times on real adapters.
+
+The built-in **Test recording** now reports the actual H.264 profile, entropy mode and average video payload rate from the MP4 it saves. It reads the [SPS and PPS](https://ffmpeg.org/doxygen/trunk/cbs__h264__syntax__template_8c_source.html) in the track header. I compared [these calculations](../crates/recorder/src/check_stats.rs) with FFprobe packet statistics and FFmpeg header traces for all 15 files. They agreed. The simple moving test window is useful for checking configuration and timing. Detailed games can put very different demands on the encoder.
+
+### Test sources and method
+
+- The [Xiph test collection](https://media.xiph.org/video/derf/) includes the [Twitch sequences](https://media.xiph.org/video/derf/twitch/y4m/) used in [Intel's codec quality examples](https://github.com/intel/media-delivery/blob/master/doc/quality.rst). Each game contributed zero-based frames 300 through 599 at 1920 × 1080, 60 Hz, 8-bit planar 4:2:0. Each group joined its three segments in the listed order. See the [source notice](https://media.xiph.org/video/derf/twitch/copyright.txt). Only measurements from this footage are included here.
+- The recorder experiments used FFmpeg 6.1.1 and x264 core 164 on Linux. Each 15-second run used veryfast, zerolatency, two threads, one reference frame, a fixed 60-frame GOP, no B frames, no scene cuts and a one-second VBV at the target rate. Each result had 900 pictures, 15 IDRs, no filler and no reordered samples. Each decoded frame was scored against its raw counterpart at 60 Hz. CPU time covers input, encoding and muxing. Each timing is a single run.
+- Sharing tests repeated each 15-second input once before encoding at 12 Mbps Constrained Baseline with 48 kHz, 160 kbps stereo AAC from seeded low-level noise. The resulting 30-second MP4 approximates a saved clip. The exports used [Reclip's FFmpeg backend](../crates/media/src/ffmpeg.rs) with x264 veryfast, x265 fast or SVT-AV1 preset 8. The reference for these scores is the already compressed recording. VMAF used libvmaf 3.0.0, model v0.6.1, with the 5th percentile taken at zero-based index floor(N / 20) of sorted frame scores. Short scenes and one operating point per preset cannot rank codecs in general.
+- The 60 Hz comparison sampled one position per 4 × 4 block, changing position between frame pairs. Stationary edge masks used the outer fifth of the screen and a luma difference of at least 32 in the same direction in at least 27 of 30 time samples in a five-second scene. Output contrast was capped at the corresponding reference contrast. This prevents oversharpening elsewhere from masking lost edges.
+
+## What changes while playing a game?
+
+### Replay storage and saving
+
+[Medal offers memory or disk buffering](https://support.medal.tv/support/solutions/articles/48001165759-what-is-the-recording-buffer-) for clips. [Steam records to a drive with time and space limits](https://store.steampowered.com/gamerecording). Disk suits long sessions. For Reclip's short replays, keeping packets in RAM avoids about 5.4 GB of continuous video writes per hour at 12 Mbps. Holding two minutes of 20 Mbps video plus PCM requires about 323 MB before overhead. The [replay slider](../crates/core/src/lib.rs) makes that tradeoff visible before changing the length.
+
+[OBS groups the replay around keyframes](https://github.com/obsproject/obs-studio/blob/master/plugins/obs-ffmpeg/obs-ffmpeg-mux.c) and [estimates replay memory in settings](https://github.com/obsproject/obs-studio/blob/master/frontend/settings/OBSBasicSettings.cpp#L4806-L4826). Reclip also keeps whole decodable groups, with time, count and byte limits. F8 snapshots shared references. Saves hold on to those packets until the writer finishes. The memory estimate excludes these pending saves. Expired history from a stalled capture now leaves the replay lock before its buffers are freed. Audio history stays short until the first keyframe.
+
+**Packet capacity.** A three-byte start code expands by a byte when repairing a keyframe with missing headers. A two-byte length field expands by two during conversion. Either could previously double a retained allocation. The [parser](../crates/video/src/bitstream.rs) now counts replacement bytes before allocating. The [replay limits](../crates/recorder/src/replay.rs) count the actual vector capacity, including any remaining unused space.
+
+For a [900-frame test](measurements/packet-memory.csv), x264 encoded the first mix with access unit delimiters and a 50,000-byte maximum slice size. I repackaged those same slices in six layouts. Compared with the parser just before this fix, retained video capacity went from 45.17 to 22.59 MB with two-byte length fields, and from 25.22 to 22.59 MB for three-byte start codes with missing keyframe headers. Four-byte layouts were unchanged. Every resulting packet matched the earlier output byte for byte. These figures describe allocated payload capacity, excluding indexes and other processes. The size benefit depends on the driver's framing. Times are medians of 15 alternating trials per version on one logical CPU, excluding input preparation.
+
+**Digital silence.** [Windows process loopback](https://github.com/microsoft/Windows-classic-samples/blob/main/Samples/ApplicationLoopback/README.md) can provide silence when there are no rendering streams. Reclip already skipped packets flagged silent. The [audio worker](../crates/recorder/src/platform/audio_clock.rs) now also reuses the buffer for unflagged packets longer than four milliseconds that contain only zeroes. Shorter packets stay intact to avoid smoothing over a real gap during timestamp correction. No amplitude threshold is used. A single nonzero byte keeps the entire packet. The batch includes the frame counts of omitted packets so a late wake still backdates sound correctly.
+
+In a [simulated 120-second stream](measurements/silence.csv) with alternating silent and active 10 ms packets, retained PCM dropped from 23.04 to 11.52 MB and median CPU time in the packet test fell from 18.31 to 10.00 ms. On continuously nonzero data the difference was 18.44 to 18.84 ms, with identical storage. Putting the only set bit at the last sample cost 1.69 ms extra across two minutes. Already-flagged silence needed no retained PCM in either version. The benchmark fed 12,000 stereo 48 kHz packets in groups of four to the clock and collected the output in shared references. It rotated the prior, scalar and 64-byte comparison implementations over 24 rounds on a single Linux CPU. It excludes the device, replay lock, queue overhead and final AAC encode. A game or driver that adds dither instead of literal zeroes will see no memory saving.
+
+**Saving a replay.** The [MP4 writer](../crates/recorder/src/mux.rs) now reads borrowed PCM in 1,024-sample blocks, streams AAC into the muxer and reuses scratch memory for video and audio. The previous writer held all encoded audio until muxing. Recording itself still stores the same compressed video and stereo PCM.
+
+| Buffered duration | Previous extra peak heap | Streaming extra peak heap | Previous CPU ms | Streaming CPU ms |
+| --- | ---: | ---: | ---: | ---: |
+| 1 second | 1.85 MB | 2.11 MB | — | — |
+| 30 seconds | 2.53 MB | 2.13 MB | 317 | 322 |
+| 120 seconds | 4.57 MB | 2.21 MB | 1,280 | 1,303 |
+
+The [allocation measurements](measurements/save-heap.csv) exclude the replay and an already allocated output buffer. The test repeated one second of 1080p60 H.264 with 48 kHz stereo PCM to reach 7,200 pictures and 12,001 audio packets at 120 seconds. Cumulative allocations in that long save fell from 192.3 to 7.3 MB. The cumulative total counts every new allocation over the course of the save. The streaming encoder overlaps with the MP4 writer, so short saves need slightly more memory. [Process CPU measurements](measurements/save-cpu.csv) are medians of nine optimized, alternating trials after warm-up on one logical core. Streaming cost about 2% extra CPU during a save in this run. Disk time and live encoding were excluded. These comparisons isolated the streaming change before the final audio boundary fix.
+
+**Audio boundaries.** A loopback packet can straddle the replay's end. A marker placed only after the last selected sample affected seven of eight test outputs before the fix. Reclip now fills the unused part of the last AAC input block with silence. All eight paired outputs matched byte for byte with and without the out-of-range marker, and decoded tails were silent. The [regression tests](../crates/recorder/src/mux/tests.rs) cover packet overlap, priming, gaps and the last partial block.
+
+### Game capture and GPU work
+
+- [OBS's hardware encoder guide](https://obsproject.com/kb/Hardware-Encoding) recommends using a dedicated video engine to save CPU. Reclip tries available hardware paths before falling back to CPU encoding at up to 720p30. GPU capture, scaling, encoding and gaming can still compete for resources.
+- [OBS's WGC implementation](https://github.com/obsproject/obs-studio/blob/master/libobs-winrt/winrt-capture.cpp#L30-L39) leaves timing headroom when limiting capture updates. [Reclip](../crates/video/src/win/capture.rs) requests a half-frame minimum interval on supported systems and selects frames by compositor timestamp. The two-frame pool favors the newest frame. At startup Reclip now waits up to two seconds for the [first asynchronous transform input request](https://learn.microsoft.com/en-us/windows/win32/medfound/asynchronous-mfts) before starting capture. A static window might supply only one frame. During play it still skips frames under backpressure.
+- The preferred path scales and converts a BGRA texture into NV12 in one D3D11 video processor operation. A [Media Foundation allocator](../crates/video/src/win/samples.rs) starts with two surfaces and can grow to eight. Reclip no longer requests shared textures when the manager uses the same device. [Microsoft describes the sharing attribute](https://learn.microsoft.com/en-us/windows/win32/medfound/mf-sa-d3d11-shared). [Chromium's encoder](https://chromium.googlesource.com/chromium/src/+/main/media/gpu/windows/media_foundation_video_encode_accelerator_win.cc#2631) illustrates the additional handling required across devices. Reclip keeps the NVIDIA-specific flush and rejects unexpected keyed-mutex textures. At 1080p, each NV12 image contains 3.11 MB before driver alignment. This arithmetic does not establish a change in VRAM use.
+- The [window picker](../crates/recorder/src/platform/desktop.rs) requests unrelated titles only while visible. A stable foreground and valid process and minimize state normally need a full inventory only once every six seconds. The tray keeps checking the foreground every 750 ms when watching for a game. The app skips window inventories when detection is off and there is no manual target or open picker. Save-key changes and thumbnail scheduling do not require a capture restart.
+- [Windows automatic stream routing](https://learn.microsoft.com/en-us/windows/win32/coreaudio/automatic-stream-routing) informed the **All apps** loopback change. If following the default output fails at startup, Reclip can use the current device. Game-only audio always stays restricted to the selected process tree. A device switch, especially one that changes sample rate, still needs testing on physical endpoints.
+
+### CPU conversion fallback
+
+If the D3D11 video processor is unavailable, [the Rust fallback](../crates/video/src/cpu.rs) now processes BGRA pixels in pairs and writes the two luma rows and shared chroma row together. It uses safe slices and the same integer BT.709 math. On [four input sizes](measurements/conversion.csv) targeting 1280 × 720 NV12, median conversion time dropped 32.6–34.0%. The 1920 × 1080 case went from 3.73 to 2.47 ms per frame. A separate differential test with 10,000 seeded, padded buffers found no pixel, margin or guard differences.
+
+This times only the conversion routine. A Linux x86-64 release harness used an aligned source pitch, reused destination storage, one pinned logical CPU, 15 alternating rounds and 25 conversions per timed round. The test excludes GPU readback, black prefill, initialization and encoding. Most drivers use the GPU video processor even when the encoder runs on the CPU.
+
+## Gallery playback
+
+[The gallery](../crates/gallery/src/editor.rs) requests a preview close to the displayed physical size, including display scaling and letterboxing. It rounds up in 128-pixel steps up to 1280 pixels and waits for 180 ms of stable size. [Windows playback](../crates/media/src/windows/preview.rs) reuses surfaces, closes them on replacement and can skip a readback while the UI still has an unconsumed frame. The decoder still handles the source resolution. GPUI still receives a CPU pixel buffer. Full-size playback and exports retain the original source as input.
+
+| Gallery window | Preview surface before → after | Pixel MB/s | Gallery + decoder CPU cores | Gallery RSS MiB |
+| --- | --- | ---: | ---: | ---: |
+| 1160 × 762 | 1280 × 720 → 896 × 504 | 110.53 → 54.17 | 1.42 → 1.32 | 168.1 → 161.7 |
+| 948 × 510 | 1280 × 720 → 512 × 288 | 110.52 → 17.69 | 1.01 → 0.75 | 165.4 → 153.5 |
+
+[All 24 local trials](measurements/playback.csv) compare optimized preview 2 and preview 3 playback code on the same 720p30 Sunset Run clip. Each cell reports the median of six runs, with version order reversed on alternate rounds. The player was allowed 0.7 seconds to settle. Each measurement then covered about 5.1 seconds and 32 resident memory samples. CPU cores are gallery plus FFmpeg video decoder process CPU seconds divided by elapsed time. RSS counts only the gallery. Traffic is the change in decoder bytes written per second, mainly BGRA pixels. Dividing by surface bytes gives approximately 30 delivered frames per second in all four conditions. This does not measure physical display presentation.
+
+The smaller window moved **84% fewer pixel bytes**, used **26% less measured CPU** and reduced gallery RSS by about 12 MiB. The larger window moved 51% fewer bytes and used about 7% less CPU. One-second idle measurements were near the sampling resolution. No idle improvement is claimed. These are Linux Xvfb and Mesa software rendering measurements. On Windows the API and GPU paths differ. Use the [Windows sampling procedure](testing.md#measure-a-game-locally) before drawing conclusions about game frame times.

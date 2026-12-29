@@ -1,0 +1,16 @@
+input,method,repetitions,simulated_s,packets_in,packets_retained,pcm_bytes,median_cpu_ms
+nonzero,prior,24,120,12000,12000,23040000,18.4371
+nonzero,scalar,24,120,12000,12000,23040000,18.1251
+nonzero,new,24,120,12000,12000,23040000,18.8445
+alternating,prior,24,120,12000,12000,23040000,18.3109
+alternating,scalar,24,120,12000,6000,11520000,17.7468
+alternating,new,24,120,12000,6000,11520000,10.0043
+unflagged_zeros,prior,24,120,12000,12000,23040000,18.2645
+unflagged_zeros,scalar,24,120,12000,0,0,16.529
+unflagged_zeros,new,24,120,12000,0,0,1.6752
+flagged_silent,prior,24,120,12000,0,0,0.4194
+flagged_silent,scalar,24,120,12000,0,0,0.4239
+flagged_silent,new,24,120,12000,0,0,0.4194
+last_sample_only,prior,24,120,12000,12000,23040000,18.3735
+last_sample_only,scalar,24,120,12000,12000,23040000,34.9637
+last_sample_only,new,24,120,12000,12000,23040000,20.0684

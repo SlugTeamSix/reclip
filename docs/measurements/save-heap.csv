@@ -1,0 +1,4 @@
+duration_s,mp4_bytes,audio_packets,preview2_peak_bytes,streamed_peak_bytes,preview2_allocations,streamed_allocations,preview2_cumulative_bytes,streamed_cumulative_bytes
+1,1538434,101,1852413,2107513,318,257,5379395,3893381
+30,46130417,3001,2529524,2132387,6548,4747,50934261,4721701
+120,184517317,12001,4565046,2207746,25800,18599,192306500,7289450
