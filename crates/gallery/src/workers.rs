@@ -1,0 +1,284 @@
+//! Bounded channels keep pipe writes, video decoding and file I/O off the UI thread.
+use std::{
+    io::{self, BufRead, Write},
+    path::PathBuf,
+    sync::Arc,
+    thread,
+};
+
+use async_channel::{Receiver, Sender, bounded};
+use gpui::{App, RenderImage};
+use reclip_core::{Command, Snapshot, library::Clip};
+use reclip_media::{Frame, Quality, card, export, thumbnails};
+
+pub const CELLS: u64 = 12;
+pub type Picture = Arc<RenderImage>;
+
+pub fn connect() -> io::Result<(Receiver<Snapshot>, Sender<Command>)> {
+    let (publish, snapshots) = bounded(8);
+    let (send, commands) = bounded::<Command>(32);
+    thread::Builder::new()
+        .name("recorder-updates".into())
+        .spawn(move || {
+            for line in io::stdin().lock().lines() {
+                let Ok(line) = line else { break };
+                let Ok(state) = serde_json::from_str(&line) else {
+                    eprintln!("Reclip received an invalid recorder update");
+                    continue;
+                };
+                if publish.send_blocking(state).is_err() {
+                    break;
+                }
+            }
+        })?;
+    thread::Builder::new()
+        .name("recorder-commands".into())
+        .spawn(move || {
+            while let Ok(command) = commands.recv_blocking() {
+                let Ok(mut line) = serde_json::to_vec(&command) else {
+                    continue;
+                };
+                line.push(b'\n');
+                let mut stdout = io::stdout().lock();
+                if stdout
+                    .write_all(&line)
+                    .and_then(|_| stdout.flush())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })?;
+    Ok((snapshots, send))
+}
+
+pub fn picture(frame: Frame) -> Option<Picture> {
+    let bytes = (frame.width as usize)
+        .checked_mul(frame.height as usize)?
+        .checked_mul(4)?;
+    if bytes == 0 || bytes != frame.bgra.len() {
+        return None;
+    }
+    // GPUI expects BGRA pixels in image's nominal RGBA container. Keep the
+    // decoder allocation and hand it directly to the renderer.
+    let pixels = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra)?;
+    Some(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Request {
+    Card(Clip),
+    Strip(Clip, u64),
+}
+
+pub struct Response {
+    request: Request,
+    duration: u64,
+    images: Vec<Picture>,
+}
+
+impl Request {
+    fn decode(self) -> Response {
+        let (duration, frames) = match &self {
+            Self::Card(clip) => match card(&clip.path, 400) {
+                Ok((info, image)) => (info.duration_ms, Ok(vec![image])),
+                Err(err) => (0, Err(err)),
+            },
+            Self::Strip(clip, duration) => {
+                let times = (0..CELLS)
+                    .map(|i| duration.saturating_mul(2 * i + 1) / (2 * CELLS))
+                    .collect::<Vec<_>>();
+                (*duration, thumbnails(&clip.path, &times, 176))
+            }
+        };
+        let images = frames
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(picture)
+            .collect();
+        Response {
+            request: self,
+            duration,
+            images,
+        }
+    }
+}
+
+/// Keep only the visible cards and current filmstrip. Dispatch one decode at
+/// a time so scrolling cannot queue stale files or duplicate in-flight work.
+pub struct Previews {
+    wanted: Vec<Request>,
+    cache: Vec<Response>,
+    busy: bool,
+    requests: Sender<Request>,
+    pub results: Receiver<Response>,
+}
+
+impl Previews {
+    pub fn start() -> io::Result<Self> {
+        let (requests, queue) = bounded::<Request>(1);
+        let (post, results) = bounded(1);
+        thread::Builder::new()
+            .name("clip-thumbnails".into())
+            .spawn(move || {
+                while let Ok(request) = queue.recv_blocking() {
+                    if post.send_blocking(request.decode()).is_err() {
+                        return;
+                    }
+                }
+            })?;
+        Ok(Self {
+            wanted: vec![],
+            cache: vec![],
+            busy: false,
+            requests,
+            results,
+        })
+    }
+
+    pub fn request(&mut self, wanted: Vec<Request>, cx: &mut App) {
+        if self.wanted == wanted {
+            return;
+        }
+        self.cache.retain(|item| {
+            if wanted.contains(&item.request) {
+                return true;
+            }
+            for image in &item.images {
+                cx.drop_image(image.clone(), None);
+            }
+            false
+        });
+        self.wanted = wanted;
+        self.schedule();
+    }
+
+    fn schedule(&mut self) {
+        if !self.busy
+            && let Some(request) = self
+                .wanted
+                .iter()
+                .find(|item| !self.cache.iter().any(|cached| cached.request == **item))
+        {
+            self.busy = self.requests.try_send(request.clone()).is_ok();
+        }
+    }
+
+    pub fn accept(&mut self, response: Response) {
+        self.busy = false;
+        if self.wanted.contains(&response.request) {
+            self.cache.push(response);
+        }
+        self.schedule();
+    }
+
+    pub fn card(&self, clip: &Clip) -> Option<(Picture, u64)> {
+        self.cache.iter().find_map(|item| {
+            if matches!(&item.request, Request::Card(c) if c == clip) {
+                Some((item.images.first()?.clone(), item.duration))
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn strip(&self) -> &[Picture] {
+        self.cache
+            .iter()
+            .find(|r| matches!(r.request, Request::Strip(..)))
+            .map_or(&[], |r| &r.images)
+    }
+}
+
+pub enum Export {
+    Progress(u8),
+    Done(Result<PathBuf, String>),
+}
+
+pub fn export_clip(
+    source: PathBuf,
+    folder: PathBuf,
+    start: u64,
+    end: u64,
+    quality: Quality,
+) -> io::Result<Receiver<Export>> {
+    let (post, receive) = bounded(1);
+    thread::Builder::new()
+        .name("mp4-export".into())
+        .spawn(move || {
+            let result = export(&source, &folder, start, end, quality, |pct| {
+                let _ = post.force_send(Export::Progress(pct));
+            });
+            let _ = post.force_send(Export::Done(result.map_err(|err| format!("{err:#}"))));
+        })?;
+    Ok(receive)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrolling_skips_queued_files_and_uses_an_active_decode_only_once() {
+        let request = |name: &str| {
+            Request::Card(Clip {
+                path: name.into(),
+                name: name.into(),
+                modified: std::time::SystemTime::UNIX_EPOCH,
+                bytes: 500,
+            })
+        };
+        let done = |name| Response {
+            request: request(name),
+            duration: 500,
+            images: vec![],
+        };
+        let (requests, queue) = bounded(1);
+        let mut previews = Previews {
+            wanted: vec![request("active"), request("old")],
+            cache: vec![],
+            busy: false,
+            requests,
+            results: bounded(1).1,
+        };
+        previews.schedule();
+        assert_eq!(queue.try_recv().unwrap(), request("active"));
+        previews.wanted = vec![request("active"), request("new")];
+        previews.schedule();
+        assert!(queue.is_empty());
+        previews.accept(done("active"));
+        assert_eq!(queue.try_recv().unwrap(), request("new"));
+        previews.wanted.clear();
+        previews.accept(done("new"));
+        assert!(queue.is_empty());
+        assert_eq!(previews.cache.len(), 1);
+        assert!(!previews.busy);
+    }
+
+    #[test]
+    fn image_adoption_validates_length_and_keeps_pixel_order() {
+        let image = picture(Frame {
+            width: 1,
+            height: 1,
+            bgra: vec![2, 5, 9, 255],
+        })
+        .unwrap();
+        assert_eq!(image.as_bytes(0).unwrap(), &[2, 5, 9, 255]);
+        assert!(
+            picture(Frame {
+                width: 2,
+                height: 1,
+                bgra: vec![0; 4]
+            })
+            .is_none()
+        );
+        assert!(
+            picture(Frame {
+                width: 0,
+                height: 0,
+                bgra: vec![]
+            })
+            .is_none()
+        );
+    }
+}

@@ -1,0 +1,362 @@
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex, mpsc},
+    thread,
+    time::Duration,
+};
+
+use super::{Frame, Info, backend, probe};
+
+#[derive(Debug, Default)]
+pub struct Snapshot {
+    pub info: Option<Info>,
+    pub position_ms: u64,
+    pub playing: bool,
+    /// A newly decoded image, transferred to the caller once. Keep the previous
+    /// image if this is `None` (for example, after changing the volume).
+    pub frame: Option<Frame>,
+    pub error: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) struct Requests {
+    seek_ms: Option<u64>,
+    playing: Option<bool>,
+    muted: Option<bool>,
+    volume: Option<f32>,
+    range: Option<(u64, u64, bool)>,
+    pub closed: bool,
+}
+
+/// Latest-state mailbox: repeated seeks replace each other while a decode is in
+/// flight. Both the frame queue and the wake-up queues are bounded to one.
+pub struct Player {
+    pending: Arc<Mutex<Requests>>,
+    wake: mpsc::SyncSender<()>,
+    state: Arc<Mutex<Snapshot>>,
+    changed: async_channel::Receiver<()>,
+}
+
+impl Player {
+    fn mailbox() -> (Self, Worker) {
+        let (wake, work) = mpsc::sync_channel(1);
+        let (notify, changed) = async_channel::bounded(1);
+        let pending = Arc::default();
+        let state = Arc::default();
+        let player = Self {
+            pending: Arc::clone(&pending),
+            wake: wake.clone(),
+            state: Arc::clone(&state),
+            changed,
+        };
+        let worker = Worker {
+            pending,
+            #[cfg(windows)]
+            wake,
+            work,
+            state,
+            notify,
+        };
+        (player, worker)
+    }
+
+    /// Open a paused preview. File access and decoding happen on a worker.
+    pub fn open(path: PathBuf, max_width: u32) -> Self {
+        let (player, worker) = Self::mailbox();
+        let notify = worker.notify.clone();
+        let result = thread::Builder::new()
+            .name("clip-preview".into())
+            .spawn(move || {
+                let result = probe(&path).and_then(|info| {
+                    if worker.closed() {
+                        return Ok(());
+                    }
+                    worker.state.lock().unwrap().info = Some(info.clone());
+                    let _ = worker.notify.try_send(());
+                    backend::play(&path, &info, info.preview_size(max_width), &worker)
+                });
+                if let Err(err) = result {
+                    let mut state = worker.state.lock().unwrap();
+                    state.playing = false;
+                    state.error = Some(format!("{err:#}"));
+                    drop(state);
+                    let _ = worker.notify.try_send(());
+                }
+            });
+        if let Err(err) = result {
+            player.state.lock().unwrap().error = Some(err.to_string());
+            let _ = notify.try_send(());
+        }
+        player
+    }
+
+    /// Await changes without holding a reference to the player. A notification
+    /// means `poll()` can read the latest state, regardless of how many updates
+    /// happened since the last poll.
+    pub fn notifications(&self) -> async_channel::Receiver<()> {
+        self.changed.clone()
+    }
+
+    pub fn poll(&self) -> Snapshot {
+        let mut state = self.state.lock().unwrap();
+        Snapshot {
+            info: state.info.clone(),
+            position_ms: state.position_ms,
+            playing: state.playing,
+            frame: state.frame.take(),
+            error: state.error.clone(),
+        }
+    }
+
+    fn request(&self, update: impl FnOnce(&mut Requests)) {
+        update(&mut self.pending.lock().unwrap());
+        let _ = self.wake.try_send(());
+    }
+
+    pub fn seek(&self, ms: u64) {
+        self.request(|r| r.seek_ms = Some(ms));
+    }
+
+    pub fn set_playing(&self, playing: bool) {
+        self.request(|r| r.playing = Some(playing));
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.request(|r| r.muted = Some(muted));
+    }
+
+    pub fn set_volume(&self, volume: f32) {
+        if volume.is_finite() {
+            self.request(|r| r.volume = Some(volume.clamp(0.0, 1.0)));
+        }
+    }
+
+    pub fn set_range(&self, start_ms: u64, end_ms: u64, looping: bool) {
+        self.request(|r| r.range = Some((start_ms, end_ms, looping)));
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.request(|r| r.closed = true);
+        self.changed.close();
+    }
+}
+
+pub(super) struct Worker {
+    pending: Arc<Mutex<Requests>>,
+    #[cfg(windows)]
+    pub wake: mpsc::SyncSender<()>,
+    work: mpsc::Receiver<()>,
+    state: Arc<Mutex<Snapshot>>,
+    notify: async_channel::Sender<()>,
+}
+
+impl Worker {
+    pub fn closed(&self) -> bool {
+        self.pending.lock().unwrap().closed
+    }
+
+    pub fn take(&self) -> Requests {
+        std::mem::take(&mut self.pending.lock().unwrap())
+    }
+
+    pub fn wait(&self, timeout: Option<Duration>) {
+        match timeout {
+            Some(duration) => {
+                let _ = self.work.recv_timeout(duration);
+            }
+            None => {
+                let _ = self.work.recv();
+            }
+        }
+    }
+
+    pub fn publish(&self, playback: &Playback, frame: Option<Frame>) {
+        let mut state = self.state.lock().unwrap();
+        if state.position_ms == playback.position
+            && state.playing == playback.playing
+            && frame.is_none()
+        {
+            return;
+        }
+        state.position_ms = playback.position;
+        state.playing = playback.playing;
+        // Free superseded pixel buffers and wake the UI outside the lock.
+        let discarded = frame.and_then(|new| state.frame.replace(new));
+        drop(state);
+        let _ = self.notify.try_send(());
+        drop(discarded);
+    }
+}
+
+/// One transport model for all backends. Paused scrubbing may inspect either
+/// side of a trim boundary. Playback is always inside the selection.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Playback {
+    pub position: u64,
+    pub playing: bool,
+    pub muted: bool,
+    pub volume: f32,
+    pub end: u64,
+    start: u64,
+    duration: u64,
+    looping: bool,
+}
+
+impl Playback {
+    pub fn new(duration: u64) -> Self {
+        Self {
+            position: 0,
+            playing: false,
+            muted: false,
+            volume: 1.0,
+            start: 0,
+            end: duration,
+            duration,
+            looping: false,
+        }
+    }
+
+    /// Return true when the decoder must reposition.
+    pub fn apply(&mut self, changes: Requests) -> bool {
+        if let Some((start, end, looping)) = changes.range {
+            self.start = start.min(self.duration - 1);
+            self.end = end.clamp(self.start + 1, self.duration);
+            self.looping = looping;
+        }
+        self.playing = changes.playing.unwrap_or(self.playing);
+        self.muted = changes.muted.unwrap_or(self.muted);
+        self.volume = changes.volume.unwrap_or(self.volume);
+        let previous = self.position;
+        if let Some(position) = changes.seek_ms {
+            self.position = position.min(self.duration);
+        }
+        if self.playing && !(self.start..self.end).contains(&self.position) {
+            self.position = self.start;
+        }
+        self.position != previous
+    }
+
+    /// Advance a running clock. Return true when reaching the trim boundary or
+    /// a decoder's end of stream, so the backend can pause or restart.
+    pub fn advance(&mut self, position: u64, ended: bool) -> bool {
+        if !self.playing {
+            return false;
+        }
+        if !ended && position < self.end {
+            self.position = position.max(self.start);
+            return false;
+        }
+        self.playing = self.looping;
+        self.position = if self.looping { self.start } else { self.end };
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bursty_seeks_and_slow_ui_only_retain_the_latest_update() {
+        let (player, worker) = Player::mailbox();
+        let changes = player.notifications();
+        for ms in 1..=1000 {
+            player.seek(ms);
+        }
+        player.set_volume(2.0);
+        player.set_volume(f32::NAN);
+        assert_eq!(worker.work.try_iter().count(), 1);
+        let request = worker.take();
+        assert_eq!(request.seek_ms, Some(1000));
+        assert_eq!(request.volume, Some(1.0));
+
+        let mut playback = Playback::new(20_000);
+        for i in 1..=100 {
+            playback.position = i;
+            worker.publish(
+                &playback,
+                Some(Frame {
+                    width: 1,
+                    height: 1,
+                    bgra: vec![0, i as u8, 0, 255],
+                }),
+            );
+        }
+        assert_eq!(changes.len(), 1);
+        let update = player.poll();
+        assert_eq!(update.position_ms, 100);
+        assert_eq!(update.frame.unwrap().bgra, [0, 100, 0, 255]);
+        assert!(player.poll().frame.is_none());
+        drop(player);
+        assert!(worker.closed());
+        assert!(changes.is_closed());
+    }
+
+    #[test]
+    fn missing_clip_reports_an_error_and_closes_the_notification_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let player = Player::open(dir.path().join("missing.mp4"), 400);
+        let changed = player.notifications();
+        changed.recv_blocking().unwrap();
+        let snapshot = player.poll();
+        assert!(snapshot.error.is_some());
+        assert!(snapshot.info.is_none() && snapshot.frame.is_none());
+        assert!(!snapshot.playing);
+        assert!(changed.recv_blocking().is_err());
+    }
+
+    #[test]
+    fn seeks_outside_the_trim_while_paused_then_restarts_inside() {
+        let mut p = Playback::new(10_000);
+        assert!(p.apply(Requests {
+            seek_ms: Some(6_000),
+            range: Some((3_000, 5_000, false)),
+            ..Default::default()
+        }));
+        assert_eq!(p.position, 6_000);
+        assert!(p.apply(Requests {
+            playing: Some(true),
+            ..Default::default()
+        }));
+        assert_eq!(p.position, 3_000);
+        assert!(!p.advance(4_999, false));
+        assert!(p.advance(5_003, false));
+        assert_eq!(p.position, 5_000);
+        assert!(!p.playing);
+        assert!(p.apply(Requests {
+            playing: Some(true),
+            ..Default::default()
+        }));
+        assert_eq!(p.position, 3_000);
+    }
+
+    #[test]
+    fn selection_loops_even_when_decoder_reaches_eof_a_frame_early() {
+        let mut p = Playback::new(8_000);
+        p.apply(Requests {
+            range: Some((100, u64::MAX, true)),
+            playing: Some(true),
+            ..Default::default()
+        });
+        assert!(p.advance(7_967, true));
+        assert!(p.playing);
+        assert_eq!(p.position, 100);
+        assert!(p.advance(8_000, false));
+        assert_eq!(p.position, 100);
+    }
+
+    #[test]
+    fn coalesced_range_and_seek_stay_within_media() {
+        let mut p = Playback::new(10_000);
+        p.apply(Requests {
+            range: Some((12_000, 1_000, true)),
+            seek_ms: Some(9_000),
+            playing: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(p.position, 9_999);
+        assert_eq!(p.end, 10_000);
+    }
+}

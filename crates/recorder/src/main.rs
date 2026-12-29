@@ -1,0 +1,53 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+#[cfg(windows)]
+mod check;
+mod config;
+mod controller;
+mod gallery;
+mod mux;
+mod platform;
+mod replay;
+mod selection;
+mod session;
+
+use anyhow::Result;
+use reclip_core::{Command, State};
+use std::{path::PathBuf, sync::mpsc};
+
+#[cfg_attr(not(windows), allow(dead_code))]
+enum Input {
+    Open,
+    Closed(u32),
+    TogglePause,
+    Folder,
+    Quit,
+    Command(Command),
+    Started(u64, State),
+    Audio(u64, Option<String>),
+    Ended(u64, Result<()>),
+    Saved(Result<PathBuf>),
+}
+
+fn run() -> Result<()> {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    #[cfg(windows)]
+    if args.iter().any(|a| a == "--check") {
+        return check::run();
+    }
+    let background = args.iter().any(|a| a == "--tray");
+    let exit = args.iter().any(|a| a == "--exit");
+    let (tx, rx) = mpsc::channel();
+    let Some(tray) = platform::Tray::start(tx.clone(), exit, background)? else {
+        return Ok(());
+    };
+    controller::run(tx, rx, tray, background)
+}
+
+fn main() -> std::process::ExitCode {
+    if let Err(error) = run() {
+        platform::show_error(&format!("{error:#}"));
+        return std::process::ExitCode::FAILURE;
+    }
+    std::process::ExitCode::SUCCESS
+}

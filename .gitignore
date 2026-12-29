@@ -1,5 +1,6 @@
 # Cargo build output and Rust backup files
 target/
+/dist/
 **/*.rs.bk
 
 # Local configuration
