@@ -1,28 +1,43 @@
-//! Shared palette, controls and vector glyphs. No files are loaded at runtime.
+//! Shared neutral surfaces, buttons and vector artwork. Only the playhead,
+//! live recording and actionable messages use color.
 use gpui::{
-    Background, Context, Div, ElementId, FontWeight, Role, SharedString, Stateful, Svg, Window,
-    div, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, svg,
+    Context, Div, ElementId, FontWeight, Role, SharedString, Stateful, Svg, Window, div,
+    prelude::*, px, rgb, svg,
 };
 
-pub const CANVAS: u32 = 0x18171f;
-pub const PANEL: u32 = 0x272532;
-pub const WELL: u32 = 0x1c1a25;
-pub const HOVER: u32 = 0x393646;
-pub const BORDER: u32 = 0x423e51;
-pub const VIOLET: u32 = 0x8051f0;
-pub const ACCENT: u32 = 0xb9a3ff;
-pub const TINT: u32 = 0x40325e;
-pub const TEXT: u32 = 0xf8f7ff;
-pub const MUTED: u32 = 0xb9b5c8;
-pub const GOOD: u32 = 0x61e2b5;
-pub const ALERT: u32 = 0xffca83;
+pub const CANVAS: u32 = 0x101010;
+pub const PANEL: u32 = 0x191919;
+pub const WELL: u32 = 0x101010;
+pub const HOVER: u32 = 0x292929;
+pub const BORDER: u32 = 0x373737;
+pub const TINT: u32 = 0x333333;
+pub const TEXT: u32 = 0xf4f4f4;
+pub const ACCENT: u32 = 0xeaeaea;
+pub const MUTED: u32 = 0xaaaaaa;
+pub const GUIDES: u32 = 0x8f8f8f;
+pub const PLAYHEAD: u32 = 0xff8547;
+pub const RECORDING: u32 = 0xff5858;
+pub const GOOD: u32 = 0x91d8aa;
+pub const ALERT: u32 = 0xffbf75;
 
-pub fn gradient(angle: f32, from: u32, to: u32) -> Background {
-    linear_gradient(
-        angle,
-        linear_color_stop(rgba(from), 0.0),
-        linear_color_stop(rgba(to), 1.0),
-    )
+pub fn mono(value: impl Into<SharedString>) -> Div {
+    div()
+        .font_family(if cfg!(windows) {
+            "Consolas"
+        } else {
+            "DejaVu Sans Mono"
+        })
+        .text_size(px(12.))
+        .whitespace_nowrap()
+        .child(value.into())
+}
+
+pub fn rule() -> Div {
+    div().h(px(1.)).w_full().flex_shrink_0().bg(rgb(BORDER))
+}
+
+pub fn divider() -> Div {
+    div().w(px(1.)).h(px(18.)).flex_shrink_0().bg(rgb(BORDER))
 }
 
 pub fn row() -> Div {
@@ -35,7 +50,7 @@ pub fn column() -> Div {
 
 pub fn title(value: impl Into<SharedString>) -> Div {
     div()
-        .text_size(px(15.))
+        .text_size(px(14.))
         .font_weight(FontWeight::SEMIBOLD)
         .child(value.into())
 }
@@ -54,7 +69,7 @@ pub fn spacer() -> Div {
 pub fn dot(color: u32) -> Div {
     div()
         .flex_shrink_0()
-        .size(px(8.))
+        .size(px(7.))
         .rounded_full()
         .bg(rgb(color))
 }
@@ -69,7 +84,7 @@ impl Render for Tip {
             .text_size(px(12.))
             .max_w(px(340.))
             .line_height(px(18.))
-            .rounded(px(9.))
+            .rounded(px(5.))
             .shadow_md()
             .px(px(10.))
             .py(px(6.))
@@ -102,43 +117,46 @@ pub fn control(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Butt
         .flex_shrink_0()
         .cursor_pointer()
         .whitespace_nowrap()
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::MEDIUM)
         .gap(px(7.))
-        .rounded_full()
-        .focus_visible(|s| s.border_1().border_color(rgb(ACCENT)))
-        .active(|s| s.opacity(0.75))
+        .rounded(px(5.))
+        .focus_visible(|s| s.border_1().border_color(rgb(TEXT)))
+        .active(|s| s.opacity(0.78))
 }
 
 pub fn action(id: impl Into<ElementId>, label: impl Into<SharedString>, primary: bool) -> Button {
     control(id, label)
-        .h(px(36.))
-        .px(px(15.))
+        .h(px(32.))
+        .px(px(12.))
         .when(primary, |b| {
-            b.bg(rgb(VIOLET))
-                .text_color(rgb(0xffffff))
-                .hover(|s| s.bg(rgb(0x9066ff)))
+            b.bg(rgb(TEXT))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(CANVAS))
+                .hover(|s| s.bg(rgb(0xdcdcdc)))
         })
         .when(!primary, |b| {
-            b.bg(rgb(HOVER)).hover(|s| s.bg(rgb(0x49455a)))
+            b.bg(rgb(0x262626))
+                .border_1()
+                .border_color(rgb(0x414141))
+                .hover(|s| s.bg(rgb(TINT)).border_color(rgb(0x565656)))
         })
 }
 
 pub fn small(id: impl Into<ElementId>, label: impl Into<SharedString>, glyph: Icon) -> Button {
     let label = label.into();
     control(id, label.clone())
-        .size(px(34.))
-        .text_color(rgb(MUTED))
-        .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+        .size(px(30.))
+        .hover(|s| s.bg(rgb(TINT)))
         .tooltip(hint(label))
-        .child(icon(glyph, 18.).text_color(rgb(0xd2cde1)))
+        .child(icon(glyph, 17.).text_color(rgb(0xd0d0d0)))
 }
 
 pub fn segment(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bool) -> Button {
     control(id, label)
         .flex_1()
-        .h(px(34.))
-        .rounded(px(9.))
-        .when(active, |b| b.bg(rgb(TINT)).text_color(rgb(0xd8caff)))
+        .h(px(29.))
+        .rounded(px(4.))
+        .when(active, |b| b.bg(rgb(0x393939)).text_color(rgb(TEXT)))
         .when(!active, |b| {
             b.text_color(rgb(MUTED))
                 .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
@@ -148,6 +166,10 @@ pub fn segment(id: impl Into<ElementId>, label: impl Into<SharedString>, active:
 #[derive(Clone, Copy)]
 pub enum Icon {
     Logo,
+    Expand,
+    Playhead,
+    InPoint,
+    OutPoint,
     Down,
     Close,
     Download,
@@ -156,12 +178,9 @@ pub enum Icon {
     CopyFile,
     Reveal,
     Settings,
-    Save,
     Refresh,
     Add,
     Check,
-    Window,
-    Cut,
     Play,
     Pause,
     Next,
@@ -172,9 +191,7 @@ pub enum Icon {
     Volume,
     Alert,
     Stop,
-    Gamepad,
     Film,
-    Clock,
     Info,
 }
 
@@ -191,8 +208,12 @@ pub fn icon(glyph: Icon, size: f32) -> Svg {
     use Icon::*;
     let shape = match glyph {
         Logo => stroke!(
-            r#"<path d="M3 10h18v8.5a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 18.5Z M3 10 2.3 6.7A1.5 1.5 0 0 1 3.5 5l15-3a1.4 1.4 0 0 1 1.7 1.2L21 6 3 10m3-5.5 3 4M12 3l3 4M10 13.5l4 2-4 2Z"/>"#
+            r#"<path d="M1 20 6.5 4h4L5 20zM8 20l5.5-16L23 12z" fill="black" stroke="none"/>"#
         ),
+        Expand => stroke!(r#"<path d="M3 9V4h5m8 0h5v5M3 15v5h5m8 0h5v-5"/>"#),
+        Playhead => stroke!(r#"<path d="M3 2h18v11l-9 9-9-9Z" fill="black" stroke="none"/>"#),
+        InPoint => stroke!(r#"<path d="M12 3H6v18h6M10 12h11"/>"#),
+        OutPoint => stroke!(r#"<path d="M12 3h6v18h-6M14 12H3"/>"#),
         Down => stroke!(r#"<path d="m6 9 6 6 6-6"/>"#),
         Close => stroke!(r#"<path d="m6 6 12 12M6 18 18 6"/>"#),
         Download => stroke!(r#"<path d="M12 3v12m-5-5 5 5 5-5M3 16v3q0 2 2 2h14q2 0 2-2v-3"/>"#),
@@ -209,20 +230,11 @@ pub fn icon(glyph: Icon, size: f32) -> Svg {
         Settings => stroke!(
             r#"<path d="m10 2-.7 2.6-2.1 1.2L4.6 5 2.4 8.7 4.2 11v2l-1.8 2.3L4.6 19l2.6-.8 2.1 1.2L10 22h4l.7-2.6 2.1-1.2 2.6.8 2.2-3.7-1.8-2.3v-2l1.8-2.3L19.4 5l-2.6.8-2.1-1.2L14 2Z"/><circle cx="12" cy="12" r="3.4"/>"#
         ),
-        Save => stroke!(
-            r#"<circle cx="12" cy="12" r="9.5"/><circle cx="12" cy="12" r="4" fill="black" stroke="none"/>"#
-        ),
         Refresh => stroke!(
             r#"<path d="M21 4v6h-6M3 20v-6h6M4 9a8.5 8.5 0 0 1 16.7 1M20 15a8.5 8.5 0 0 1-16.7-1"/>"#
         ),
         Add => stroke!(r#"<path d="M12 5v14M5 12h14"/>"#),
         Check => stroke!(r#"<path d="m4 13 5 5L20 6"/>"#),
-        Window => stroke!(
-            r#"<rect x="2" y="3" width="20" height="14" rx="2.5"/><path d="M8 21h8m-4-4v4"/>"#
-        ),
-        Cut => stroke!(
-            r#"<circle cx="6" cy="6" r="3.25"/><circle cx="6" cy="18" r="3.25"/><path d="M8.5 8.3 21 21M8.5 15.7 21 3"/>"#
-        ),
         Play => {
             stroke!(r#"<path fill="black" d="M6 4q0-1 1-.5l13 8q1 .5 0 1l-13 8q-1 .5-1-.5Z"/>"#)
         }
@@ -237,14 +249,10 @@ pub fn icon(glyph: Icon, size: f32) -> Svg {
         Volume => stroke!(r#"<path d="M2 9h4l6-5v16l-6-5H2Zm14-1q3 4 0 8m3-11q5 7 0 14"/>"#),
         Alert => stroke!(r#"<circle cx="12" cy="12" r="9.5"/><path d="M12 7v6m0 3v.5"/>"#),
         Stop => stroke!(r#"<rect x="5" y="5" width="14" height="14" rx="2" fill="black"/>"#),
-        Gamepad => stroke!(
-            r#"<path d="M8 5h8q4 0 5 6l1 5c.5 4-2.5 5-5 2l-2.5-2.5h-5L7 18c-2.5 3-5.5 2-5-2l1-5q1-6 5-6Z M6 10.5h4m-2-2v4m7-1v.1M17 9v.1"/>"#
-        ),
         Film => stroke!(
             r#"<rect x="2" y="3" width="20" height="18" rx="3"/><path d="M7 3v18M17 3v18M2 9h5m10 0h5M2 15h5m10 0h5M7 12h10"/>"#
         ),
         Info => stroke!(r#"<circle cx="12" cy="12" r="9.5"/><path d="M12 11v6m0-10v.4"/>"#),
-        Clock => stroke!(r#"<circle cx="12" cy="12" r="9.5"/><path d="M12 6v6l4 2"/>"#),
     };
     // GPUI's SVG renderer requires an explicit tint on the glyph itself.
     svg()

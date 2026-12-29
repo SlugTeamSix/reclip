@@ -1,8 +1,9 @@
 use std::{cell::Cell, rc::Rc};
 
 use gpui::{
-    Bounds, Context, MouseButton, MouseDownEvent, Pixels, Role, canvas, div, prelude::*, px,
-    relative, rgb,
+    AnyElement, App, Bounds, Context, CursorStyle, MouseButton, MouseDownEvent, Pixels, Point,
+    Role, ScrollHandle, UniformListDecoration, UniformListScrollHandle, WeakEntity, Window, canvas,
+    div, point, prelude::*, px, relative, rgb,
 };
 use reclip_core::{Command, MAX_SECONDS, MIN_SECONDS};
 
@@ -12,6 +13,8 @@ use crate::{
     timeline::{Marker, buffer_seconds},
 };
 
+pub const RULER_HEIGHT: f32 = 28.;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Track {
     Trim,
@@ -19,12 +22,120 @@ pub enum Track {
     Buffer,
 }
 
-#[derive(Clone, Copy)]
-pub struct Drag {
-    pub track: Track,
-    marker: Marker,
-    origin: f32,
-    width: f32,
+pub enum Drag {
+    Slider {
+        track: Track,
+        marker: Marker,
+        origin: f32,
+        width: f32,
+    },
+    Scroll {
+        handle: ScrollHandle,
+        origin: f32,
+        travel: f32,
+        extent: f32,
+    },
+}
+
+impl Drag {
+    pub fn cursor(&self) -> CursorStyle {
+        match self {
+            Self::Slider { .. } => CursorStyle::ResizeLeftRight,
+            Self::Scroll { .. } => CursorStyle::Arrow,
+        }
+    }
+}
+
+/// GPUI's uniform lists handle the wheel and virtualize their rows. Draw the
+/// scrollbar in the same layout pass so it follows scrolling without a timer.
+pub struct Scrollbar {
+    view: WeakEntity<Gallery>,
+    handle: ScrollHandle,
+}
+
+impl Scrollbar {
+    pub fn new(list: &UniformListScrollHandle, cx: &Context<Gallery>) -> Self {
+        Self {
+            view: cx.weak_entity(),
+            handle: list.0.borrow().base_handle.clone(),
+        }
+    }
+}
+
+impl UniformListDecoration for Scrollbar {
+    fn compute(
+        &self,
+        _: std::ops::Range<usize>,
+        bounds: Bounds<Pixels>,
+        offset: Point<Pixels>,
+        item_height: Pixels,
+        count: usize,
+        _: &mut Window,
+        _: &mut App,
+    ) -> AnyElement {
+        let height = f32::from(bounds.size.height);
+        let content = f32::from(item_height) * count as f32;
+        let extent = content - height;
+        if extent <= 0. || height <= 24. {
+            return div().into_any_element();
+        }
+        let thumb = (height * height / content).max(24.);
+        let travel = height - thumb;
+        let top = f32::from(bounds.origin.y - offset.y);
+        let position = f32::from(-offset.y).clamp(0., extent);
+        let start = position / extent * travel;
+        let view = self.view.clone();
+        let handle = self.handle.clone();
+        // Decorations start at the scrolled origin of the content.
+        div()
+            .relative()
+            .w(bounds.size.width)
+            .h(bounds.size.height)
+            .child(
+                div()
+                    .id("scrollbar")
+                    .absolute()
+                    .top(-offset.y)
+                    .right_0()
+                    .w(px(10.))
+                    .h(bounds.size.height)
+                    .occlude()
+                    .role(Role::ScrollBar)
+                    .aria_label("Scroll list")
+                    .aria_min_numeric_value(0.)
+                    .aria_max_numeric_value(f64::from(extent))
+                    .aria_numeric_value(f64::from(position))
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(start))
+                            .left(px(3.))
+                            .w(px(4.))
+                            .h(px(thumb))
+                            .rounded(px(2.))
+                            .bg(rgb(0x656565)),
+                    )
+                    .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                        let within = f32::from(event.position.y) - top - start;
+                        let grab = if (0. ..=thumb).contains(&within) {
+                            within
+                        } else {
+                            thumb * 0.5
+                        };
+                        let _ = view.update(cx, |app, cx| {
+                            app.drag = Some(Drag::Scroll {
+                                handle: handle.clone(),
+                                origin: top + grab,
+                                travel,
+                                extent,
+                            });
+                            app.drag_to(event.position, cx);
+                        });
+                        cx.stop_propagation();
+                    }),
+            )
+            .into_any_element()
+    }
 }
 
 impl Gallery {
@@ -48,7 +159,7 @@ impl Gallery {
             .tab_index(0)
             .role(Role::Slider)
             .aria_label(label)
-            .focus_visible(|s| s.rounded(px(10.)).border_1().border_color(rgb(ACCENT)))
+            .focus_visible(|s| s.rounded(px(3.)).border_1().border_color(rgb(ACCENT)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |app, event: &MouseDownEvent, _, cx| {
@@ -60,7 +171,11 @@ impl Gallery {
                     if track == Track::Trim {
                         app.pause_playback();
                         let Some(e) = &app.editor else { return };
-                        marker = e.trim.hit(x - origin, width);
+                        // The ruler is always seekable, including directly above
+                        // the handles of very short selections.
+                        if event.position.y >= area.origin.y + px(RULER_HEIGHT - 2.) {
+                            marker = e.trim.hit(x - origin, width);
+                        }
                         // Preserve the grab offset on either handle. A simple click
                         // on a handle must not edit the clip.
                         if marker != Marker::Head {
@@ -72,14 +187,15 @@ impl Gallery {
                             origin = x - width * e.trim.fraction(ms);
                         }
                     }
-                    app.drag = Some(Drag {
+                    app.drag = Some(Drag::Slider {
                         track,
                         origin,
                         width,
                         marker,
                     });
-                    app.drag_to(x, cx);
-                    cx.stop_propagation();
+                    app.drag_to(event.position, cx);
+                    // Allow GPUI to focus the pressed slider so the next
+                    // arrow key adjusts it instead of moving the playhead.
                 }),
             )
             .child(
@@ -91,8 +207,8 @@ impl Gallery {
 
     pub fn slider(&self, track: Track, value: f32, cx: &mut Context<Self>) -> Button {
         let large = track == Track::Buffer;
-        let radius = if large { 8. } else { 5. };
-        let bar = if large { 6. } else { 4. };
+        let radius = if large { 6. } else { 5. };
+        let bar = if large { 4. } else { 3. };
         let min = if large { MIN_SECONDS as f64 } else { 0. };
         let max = if large { MAX_SECONDS as f64 } else { 100. };
         self.track(track, cx)
@@ -101,22 +217,25 @@ impl Gallery {
             .aria_min_numeric_value(min)
             .aria_max_numeric_value(max)
             .aria_numeric_value(min + value as f64 * (max - min))
-            .on_key_down(cx.listener(move |app, event: &gpui::KeyDownEvent, _, cx| {
-                let step: i32 = match event.keystroke.key.as_str() {
-                    "left" | "down" => -1,
-                    "right" | "up" => 1,
-                    _ => return,
-                };
-                if large {
-                    let value = (app.snapshot.settings.buffer_seconds as i32 + step)
-                        .clamp(MIN_SECONDS as i32, MAX_SECONDS as i32);
-                    app.send(Command::SetBuffer(value as u32), cx);
-                } else {
-                    app.set_volume(app.volume + 0.05 * step as f32);
-                }
-                cx.notify();
-                cx.stop_propagation();
-            }))
+            .on_key_down(
+                cx.listener(move |app, event: &gpui::KeyDownEvent, window, cx| {
+                    let step: i32 = match event.keystroke.key.as_str() {
+                        "left" | "down" => -1,
+                        "right" | "up" => 1,
+                        _ => return,
+                    };
+                    if large {
+                        let value = (app.snapshot.settings.buffer_seconds as i32 + step)
+                            .clamp(MIN_SECONDS as i32, MAX_SECONDS as i32);
+                        app.send(Command::SetBuffer(value as u32), cx);
+                    } else {
+                        app.set_volume(app.volume + 0.05 * step as f32);
+                    }
+                    cx.notify();
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }),
+            )
             .child(
                 div()
                     .relative()
@@ -145,17 +264,35 @@ impl Gallery {
             )
     }
 
-    pub fn drag_to(&mut self, x: f32, cx: &mut Context<Self>) {
-        let Some(drag) = self.drag else { return };
-        let fraction = ((x - drag.origin) / drag.width).clamp(0., 1.);
-        match drag.track {
-            Track::Trim => {
-                if let Some(editor) = &mut self.editor {
-                    editor.move_marker(drag.marker, editor.trim.time_at(fraction));
+    pub fn drag_to(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        match &self.drag {
+            Some(Drag::Scroll {
+                handle,
+                origin,
+                travel,
+                extent,
+            }) => {
+                let fraction = ((f32::from(pos.y) - origin) / travel).clamp(0., 1.);
+                handle.set_offset(point(px(0.), px(-fraction * extent)));
+            }
+            Some(Drag::Slider {
+                track,
+                marker,
+                origin,
+                width,
+            }) => {
+                let fraction = ((f32::from(pos.x) - origin) / width).clamp(0., 1.);
+                match track {
+                    Track::Trim => {
+                        if let Some(editor) = &mut self.editor {
+                            editor.move_marker(*marker, editor.trim.time_at(fraction));
+                        }
+                    }
+                    Track::Volume => self.set_volume(fraction),
+                    Track::Buffer => self.buffer_preview = Some(buffer_seconds(fraction)),
                 }
             }
-            Track::Volume => self.set_volume(fraction),
-            Track::Buffer => self.buffer_preview = Some(buffer_seconds(fraction)),
+            None => return,
         }
         cx.notify();
     }

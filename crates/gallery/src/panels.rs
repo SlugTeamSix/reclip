@@ -1,23 +1,17 @@
 use gpui::{
-    Context, Div, ElementId, FontWeight, ObjectFit, PathPromptOptions, Role, Toggled, div, img,
-    prelude::*, px, rgb, rgba, uniform_list,
+    Context, Div, ElementId, FontWeight, PathPromptOptions, Role, Toggled, div, prelude::*, px,
+    relative, rgb, rgba, uniform_list,
 };
-use reclip_core::{
-    Audio, Command, GameWindow, MAX_SECONDS, MIN_SECONDS, Quality, State, library::Clip,
-};
+use reclip_core::{Audio, Command, GameWindow, MAX_SECONDS, MIN_SECONDS, Quality, State};
 
 use crate::{
     Gallery, Panel,
-    sliders::Track,
+    sliders::{Scrollbar, Track},
     theme::*,
-    timeline::{clock, file_size},
 };
 
 impl Gallery {
     pub fn quick_recorder(&self, compact: bool, cx: &mut Context<Self>) -> Button {
-        let mini = self.clips.len() == 2;
-        let first = self.clips.is_empty();
-        let (color, status) = self.status();
         let settings = &self.snapshot.settings;
         let (height, fps, _) = settings.quality.parameters();
         let audio = match settings.audio {
@@ -25,79 +19,51 @@ impl Gallery {
             Audio::System => "All apps",
             Audio::Off => "Off",
         };
-        let heading = row()
-            .gap(px(9.))
-            .flex_shrink_0()
-            .when(!compact || first, |r| {
-                r.child(icon(Icon::Save, 20.).text_color(rgb(ACCENT)))
-            })
-            .child(title("Recorder").text_size(px(17.)))
-            .child(spacer())
-            .child(self.pause_button(cx));
-        let current = row()
-            .gap(px(8.))
-            .flex_shrink_0()
-            .child(dot(color))
-            .child(muted(status).truncate().min_w(px(0.)));
-        let mut panel = column()
+        column()
             .id("quick")
-            .flex_1()
-            .min_h(px(0.))
-            .rounded(px(20.))
+            .w(px(if compact { 302. } else { 336. }))
+            .h_full()
+            .flex_shrink_0()
+            .border_l_1()
+            .border_color(rgb(BORDER))
             .bg(rgb(PANEL))
             .overflow_y_scroll()
-            .p(px(if compact {
-                12.
-            } else if mini {
-                15.
-            } else {
-                22.
-            }))
-            .gap(px(if compact || mini {
-                8.
-            } else if first {
-                18.
-            } else {
-                14.
-            }))
-            .child(heading)
-            .child(current);
-        if !mini {
-            panel = panel.child(line()).child(self.length_control(cx));
-            if !compact {
-                panel = panel
-                    .child(line())
-                    .child(summary("Video", format!("Up to {height}p · {fps} fps")))
-                    .child(summary("Audio", audio))
-                    .child(summary(
-                        "Game detection",
-                        if settings.auto { "Automatic" } else { "Manual" },
-                    ));
-            }
-            if first {
-                panel = panel.child(line()).child(self.storage(cx));
-            }
-        }
-        panel = panel.child(spacer());
-        if first {
-            panel = panel.child(
-                muted("Reclip stays in the system tray when you close the gallery.")
+            .p(px(if compact { 16. } else { 22. }))
+            .gap(px(if compact { 12. } else { 19. }))
+            .child(
+                row()
                     .flex_shrink_0()
-                    .line_height(px(19.))
-                    .text_size(px(12.)),
-            );
-        }
-        if compact && self.warning().is_some() && !first {
-            return panel;
-        }
-        panel.child(
-            action("quick-settings", "Recording settings", false)
-                .child(icon(Icon::Settings, 16.))
-                .child("Recording settings")
-                .on_click(cx.listener(|app, _, window, cx| {
-                    app.change_panel(Some(Panel::Recorder), window, cx)
-                })),
-        )
+                    .child(title("Recorder").text_size(px(16.)))
+                    .child(spacer())
+                    .child(self.pause_button(cx)),
+            )
+            .child(rule())
+            .child(self.length_control(cx))
+            .child(rule())
+            .child(summary("Video", format!("Up to {height}p · {fps} fps")))
+            .child(summary("Audio", audio))
+            .child(summary(
+                "Game detection",
+                if settings.auto { "Automatic" } else { "Manual" },
+            ))
+            .child(rule())
+            .child(self.storage(cx))
+            .child(spacer())
+            .when(!compact, |c| {
+                c.child(
+                    muted("Closing the gallery leaves the recorder in the system tray.")
+                        .flex_shrink_0()
+                        .line_height(px(18.))
+                        .text_size(px(12.)),
+                )
+            })
+            .child(
+                action("quick-settings", "Recording settings", false)
+                    .child("Recording settings")
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.change_panel(Some(Panel::Recorder), window, cx)
+                    })),
+            )
     }
 
     fn pause_button(&self, cx: &mut Context<Self>) -> Button {
@@ -130,48 +96,52 @@ impl Gallery {
         let seconds = self
             .buffer_preview
             .unwrap_or(self.snapshot.settings.buffer_seconds);
-        let fraction =
-            seconds.saturating_sub(MIN_SECONDS) as f32 / (MAX_SECONDS - MIN_SECONDS) as f32;
+        let fraction = |s: u32| {
+            (s.clamp(MIN_SECONDS, MAX_SECONDS) - MIN_SECONDS) as f32
+                / (MAX_SECONDS - MIN_SECONDS) as f32
+        };
         column()
             .flex_shrink_0()
-            .gap(px(6.))
             .child(
                 row()
-                    .gap(px(7.))
-                    .child(icon(Icon::Clock, 16.).text_color(rgb(ACCENT)))
-                    .child(title("Replay length").text_size(px(14.)))
+                    .mb(px(5.))
+                    .child(title("Replay length"))
                     .child(spacer())
-                    .child(title(format!("{seconds}s")).text_color(rgb(ACCENT))),
+                    .child(mono(format!("{seconds} s")).text_size(px(14.))),
             )
-            .child(self.slider(Track::Buffer, fraction.min(1.), cx).w_full())
-            .child(
-                row()
-                    .gap(px(4.))
-                    .children([20, 30, 60, 90, 120].into_iter().map(|preset: u32| {
-                        let label = format!("{preset}s");
-                        segment(("preset", preset), label.clone(), seconds == preset)
-                            .text_size(px(12.))
-                            .h(px(26.))
-                            .child(label)
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                app.send(Command::SetBuffer(preset), cx)
-                            }))
-                    })),
-            )
+            .child(self.slider(Track::Buffer, fraction(seconds), cx).w_full())
+            .child(div().relative().h(px(23.)).mx(px(10.)).children(
+                [20, 30, 60, 90, 120].into_iter().map(|preset: u32| {
+                    let label = format!("{preset}s");
+                    control(("preset", preset), format!("Keep {preset} seconds"))
+                        .absolute()
+                        .left(relative(fraction(preset)))
+                        .ml(px(if preset <= 30 { -12. } else { -17. }))
+                        .w(px(if preset <= 30 { 24. } else { 34. }))
+                        .h(px(23.))
+                        .text_size(px(12.))
+                        .text_color(rgb(if seconds == preset { TEXT } else { MUTED }))
+                        .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+                        .child(label)
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.send(Command::SetBuffer(preset), cx)
+                        }))
+                }),
+            ))
     }
 
     pub fn panel_view(&self, panel: Panel, height: f32, cx: &mut Context<Self>) -> Div {
         let library = panel == Panel::Library;
-        let heading = if library {
-            format!("Recent clips  ·  {}", self.clips.len())
-        } else {
-            "Recording settings".into()
-        };
+        let compact = height < 622.;
+        let heading = if library { "Clip library" } else { "Settings" };
         let header = row()
             .flex_shrink_0()
-            .gap(px(6.))
-            .h(px(46.))
+            .gap(px(8.))
+            .pl(px(24.))
+            .pr(px(14.))
+            .h(px(if compact { 48. } else { 58. }))
             .child(title(heading).text_size(px(20.)))
+            .when(library, |r| r.child(muted(self.clips.len().to_string())))
             .child(spacer())
             .when(library, |r| {
                 r.child(
@@ -188,21 +158,33 @@ impl Gallery {
                     .on_click(cx.listener(|app, _, window, cx| app.change_panel(None, window, cx))),
             );
         let tabs = row()
-            .gap(px(3.))
-            .p(px(4.))
-            .rounded(px(13.))
-            .bg(rgb(WELL))
+            .id("tabs")
+            .role(Role::TabList)
+            .px(px(24.))
+            .gap(px(24.))
             .flex_shrink_0()
             .children(
                 [
-                    (Panel::Recorder, "Recorder", Icon::Settings),
-                    (Panel::Games, "Known games", Icon::Gamepad),
-                    (Panel::Windows, "Open windows", Icon::Window),
+                    (Panel::Recorder, "Recorder"),
+                    (Panel::Games, "Known games"),
+                    (Panel::Windows, "Open windows"),
                 ]
                 .into_iter()
-                .map(|(tab, label, glyph)| {
-                    segment(label, label, panel == tab)
-                        .child(icon(glyph, 16.))
+                .map(|(tab, label)| {
+                    control(label, label)
+                        .role(Role::Tab)
+                        .aria_selected(panel == tab)
+                        .h(px(if compact { 33. } else { 37. }))
+                        .rounded(px(0.))
+                        .border_b_2()
+                        .when(panel == tab, |b| {
+                            b.border_color(rgb(TEXT)).font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .when(panel != tab, |b| {
+                            b.text_color(rgb(MUTED))
+                                .border_color(rgb(PANEL))
+                                .hover(|s| s.text_color(rgb(TEXT)).border_color(rgb(BORDER)))
+                        })
                         .child(label)
                         .on_click(cx.listener(move |app, _, window, cx| {
                             app.change_panel(Some(tab), window, cx)
@@ -210,7 +192,7 @@ impl Gallery {
                 }),
             );
         let body = match panel {
-            Panel::Recorder => self.recorder(cx).into_any_element(),
+            Panel::Recorder => self.recorder(compact, cx).into_any_element(),
             Panel::Games => self.games(cx).into_any_element(),
             Panel::Windows => self.windows(cx).into_any_element(),
             Panel::Library => self.library(cx).into_any_element(),
@@ -225,7 +207,7 @@ impl Gallery {
                     .absolute()
                     .inset_0()
                     .occlude()
-                    .bg(rgba(0x080610aa))
+                    .bg(rgba(0x000000ae))
                     .on_click(cx.listener(|app, _, window, cx| app.change_panel(None, window, cx))),
             )
             .child(
@@ -234,29 +216,25 @@ impl Gallery {
                     .track_focus(&self.panel_focus)
                     .tab_group()
                     .role(Role::Dialog)
-                    .aria_label(if library {
-                        "Recent clips"
-                    } else {
-                        "Recording settings"
-                    })
+                    .aria_label(heading)
                     .occlude()
-                    .w(px(if library { 642. } else { 610. }))
-                    .h(px((height - 42.).clamp(320., 712.)))
-                    .p(px(22.))
-                    .pt(px(14.))
-                    .gap(px(14.))
-                    .rounded(px(23.))
+                    .w(px(if library { 654. } else { 620. }))
+                    .h(px(
+                        (height - 40.).clamp(320., if library { 704. } else { 592. })
+                    ))
+                    .rounded(px(10.))
                     .bg(rgb(PANEL))
                     .border_1()
                     .border_color(rgb(BORDER))
                     .shadow_lg()
+                    .overflow_hidden()
                     .child(header)
-                    .when(!library, |dialog| dialog.child(tabs))
+                    .when(!library, |c| c.child(tabs).child(rule()))
                     .child(body),
             )
     }
 
-    fn recorder(&self, cx: &mut Context<Self>) -> Button {
+    fn recorder(&self, compact: bool, cx: &mut Context<Self>) -> Button {
         let state = &self.snapshot;
         let settings = &state.settings;
         let (color, label) = self.status();
@@ -272,17 +250,23 @@ impl Gallery {
                 let mode = if *hardware { "GPU" } else { "CPU" };
                 format!("{width} × {height} · {fps} fps · {mode} · {encoder}")
             }
-            State::Idle if settings.auto => "Capture starts when a known game opens.".into(),
+            State::Idle if self.detecting_games() => {
+                "Capture starts when a known game opens.".into()
+            }
             State::Idle => "Choose an open window to start buffering.".into(),
+            State::Paused if state.manual => "Resume to record the selected window again.".into(),
+            State::Paused if !self.detecting_games() => {
+                "Resume and choose a window to record.".into()
+            }
             State::Paused => "Resume to start buffering again.".into(),
             State::Suspended { game } => format!("Restore {game} to resume buffering."),
             State::Starting { .. } => "Preparing the video encoder…".into(),
             State::Error { .. } => "Try another window or check your settings.".into(),
         };
         let quality = row()
-            .p(px(4.))
-            .gap(px(4.))
-            .rounded(px(13.))
+            .p(px(3.))
+            .gap(px(3.))
+            .rounded(px(6.))
             .bg(rgb(WELL))
             .children(
                 [
@@ -294,11 +278,11 @@ impl Gallery {
                 .map(|(value, name)| {
                     let (height, fps, bps) = value.parameters();
                     segment(name, name, settings.quality == value)
-                        .h(px(52.))
+                        .h(px(if compact { 42. } else { 49. }))
                         .flex_col()
                         .gap(px(1.))
-                        .child(name)
-                        .child(muted(format!("{height}p · {fps} fps")).text_size(px(12.)))
+                        .child(format!("{height}p  ·  {fps} fps"))
+                        .child(muted(name).text_size(px(12.)))
                         .tooltip(hint(format!("Up to {height}p at {} Mbps", bps / 1_000_000)))
                         .on_click(cx.listener(move |app, _, _, cx| {
                             app.send(Command::SetQuality(value), cx)
@@ -307,10 +291,10 @@ impl Gallery {
             );
         let audio =
             row()
-                .p(px(4.))
-                .gap(px(4.))
-                .rounded(px(13.))
-                .bg(rgb(WELL))
+                .id("audio")
+                .role(Role::RadioGroup)
+                .aria_label("Audio source")
+                .gap(px(22.))
                 .children(
                     [
                         (Audio::Game, "Game only"),
@@ -319,7 +303,29 @@ impl Gallery {
                     ]
                     .into_iter()
                     .map(|(value, label)| {
-                        segment(label, label, settings.audio == value)
+                        let selected = settings.audio == value;
+                        control(label, label)
+                            .role(Role::RadioButton)
+                            .aria_toggled(if selected {
+                                Toggled::True
+                            } else {
+                                Toggled::False
+                            })
+                            .h(px(28.))
+                            .gap(px(8.))
+                            .text_color(rgb(if selected { TEXT } else { MUTED }))
+                            .hover(|s| s.text_color(rgb(TEXT)))
+                            .child(
+                                row()
+                                    .size(px(14.))
+                                    .border_1()
+                                    .border_color(rgb(if selected { TEXT } else { GUIDES }))
+                                    .rounded_full()
+                                    .justify_center()
+                                    .when(selected, |r| {
+                                        r.child(div().size(px(8.)).rounded_full().bg(rgb(TEXT)))
+                                    }),
+                            )
                             .child(label)
                             .on_click(cx.listener(move |app, _, _, cx| {
                                 app.send(Command::SetAudio(value), cx)
@@ -356,34 +362,103 @@ impl Gallery {
                         "Save a five-second clip of a test window with a quiet tone"
                     }))
                     .when(self.checking, |b| {
-                        b.opacity(0.6).aria_label("Recording check in progress")
+                        b.opacity(0.6)
+                            .tab_stop(false)
+                            .cursor(gpui::CursorStyle::Arrow)
+                            .aria_label("Recording check in progress")
                     })
                     .when(!self.checking, |b| {
                         b.on_click(cx.listener(|app, _, _, cx| app.recording_check(cx)))
                     }),
             )
         });
-        column().id("options").flex_1().min_h(px(0.)).overflow_y_scroll().gap(px(16.)).pr(px(2.))
-            .child(status
-                .when(state.manual, |r| r.child(
-                    action("stop-manual", "Stop manual capture", false).h(px(30.)).px(px(10.))
-                        .child(icon(Icon::Stop, 13.)).child("Stop")
-                        .tooltip(hint("Stop manual capture and return to game detection"))
-                        .on_click(cx.listener(|app, _, _, cx| app.send(Command::Stop, cx)))))
-                .child(self.pause_button(cx)))
-            .when_some(self.warning(), |c, text| c.child(muted(text.to_owned()).text_color(rgb(ALERT)).flex_shrink_0()))
-            .child(line())
+        let status = status
+            .when(state.manual, |r| {
+                r.child(
+                    action("stop-manual", "Stop manual capture", false)
+                        .h(px(30.))
+                        .px(px(10.))
+                        .child(icon(Icon::Stop, 13.))
+                        .child("Stop")
+                        .tooltip(hint(if settings.auto {
+                            "End manual capture and return to game detection"
+                        } else {
+                            "End manual capture"
+                        }))
+                        .on_click(cx.listener(|app, _, _, cx| app.send(Command::Stop, cx))),
+                )
+            })
+            .child(self.pause_button(cx));
+        let quality_label = row().gap(px(12.)).child(title("Recording quality")).when(
+            matches!(state.state, State::Recording { .. }),
+            |r| {
+                r.child(spacer()).child(
+                    muted("Save first. Changing quality or audio clears the replay.")
+                        .text_size(px(12.))
+                        .text_color(rgb(ALERT)),
+                )
+            },
+        );
+        let audio_hint = match settings.audio {
+            Audio::Game => "Includes the game and any apps it launches.",
+            Audio::System => "Includes calls and notifications on your default audio output.",
+            Audio::Off => "Clips will be saved without sound.",
+        };
+        let warning = self.warning();
+        let gap = match (compact, warning.is_some()) {
+            (true, true) => 5.,
+            (true, false) => 9.,
+            (false, true) => 13.,
+            (false, false) => 18.,
+        };
+        column()
+            .id("options")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .gap(px(gap))
+            .px(px(24.))
+            .py(px(if compact { 9. } else { 21. }))
+            .child(status)
+            .when_some(warning, |c, text| {
+                c.child(
+                    muted(text.to_owned())
+                        .text_color(rgb(ALERT))
+                        .flex_shrink_0()
+                        .truncate()
+                        .id("settings-warning")
+                        .tooltip(hint(text.to_owned())),
+                )
+            })
+            .child(rule())
             .child(self.length_control(cx))
-            .child(column().gap(px(7.)).flex_shrink_0().child(title("Recording quality")).child(quality))
-            .child(column().gap(px(7.)).flex_shrink_0().child(title("Audio source")).child(audio)
-                .child(muted(match settings.audio {
-                    Audio::Game => "Record sound from the game and any apps it launches.",
-                    Audio::System => "Records all sound on the default output, including calls and notifications.",
-                    Audio::Off => "Clips will be saved without sound.",
-                })))
-            .child(line())
-            .child(self.storage(cx))
-            .child(muted("The gallery follows this folder. Existing clips stay where they are.").flex_shrink_0())
+            .child(
+                column()
+                    .gap(px(8.))
+                    .flex_shrink_0()
+                    .child(quality_label)
+                    .child(quality),
+            )
+            .child(
+                column()
+                    .gap(px(4.))
+                    .flex_shrink_0()
+                    .child(title("Audio source"))
+                    .child(audio)
+                    .child(muted(audio_hint).text_size(px(12.))),
+            )
+            .child(rule())
+            .child(
+                column()
+                    .flex_shrink_0()
+                    .gap(px(6.))
+                    .child(self.storage(cx))
+                    .when(!compact, |c| {
+                        c.child(
+                    muted("The gallery shows the new folder. Existing clips stay where they are.")
+                        .text_size(px(12.)))
+                    }),
+            )
     }
 
     fn storage(&self, cx: &mut Context<Self>) -> Div {
@@ -421,47 +496,147 @@ impl Gallery {
     fn games(&self, cx: &mut Context<Self>) -> Div {
         let settings = &self.snapshot.settings;
         let auto = settings.auto;
-        column().gap(px(14.)).flex_1().min_h(px(0.))
-            .child(row().gap(px(10.)).flex_shrink_0().child(column().flex_1().gap(px(4.))
-                .child(title("Automatic game detection"))
-                .child(muted("Start buffering when a listed game opens and stop when it closes.")))
-                .child(control("auto", "Automatic game detection").role(Role::Switch)
-                    .aria_toggled(if auto { Toggled::True } else { Toggled::False })
-                    .bg(rgb(if auto { VIOLET } else { BORDER })).w(px(45.)).h(px(25.)).px(px(3.))
-                    .when(auto, |s| s.justify_end()).when(!auto, |s| s.justify_start())
-                    .child(div().size(px(19.)).bg(rgb(TEXT)).rounded_full())
-                    .on_click(cx.listener(move |app, _, _, cx| app.send(Command::SetAuto(!auto), cx)))))
-            .child(line())
-            .child(row().gap(px(10.)).flex_shrink_0()
-                .child(title(format!("Known games  ·  {}", settings.games.len()))).child(spacer())
-                .child(action("running", "Choose from open windows", false).child("Open windows")
-                    .on_click(cx.listener(|app, _, window, cx| app.change_panel(Some(Panel::Windows), window, cx))))
-                .child(action("browse-game", "Add a game executable", true)
-                    .child(icon(Icon::Add, 15.)).child("Add .exe")
-                    .on_click(cx.listener(|app, _, _, cx| app.pick_path(true, cx)))))
-            .child(muted("Matches the executable name in any folder. Choose the executable that runs the game."))
-            .child(column().id("known-games").flex_1().min_h(px(0.)).overflow_y_scroll().gap(px(5.))
-                .when(settings.games.is_empty(), |c| c.child(muted("No games added yet.").py(px(22.)).text_center()))
-                .children(settings.games.iter().cloned().map(|game| {
-                    row().flex_shrink_0().h(px(43.)).bg(rgb(WELL)).rounded(px(11.)).pl(px(12.)).pr(px(5.)).gap(px(11.))
-                        .child(icon(Icon::Gamepad, 17.).text_color(rgb(MUTED)))
-                        .child(div().flex_1().min_w(px(0.)).truncate().child(game.clone()))
-                        .child(small((ElementId::from("remove"), game.clone()), format!("Remove {game}"), Icon::Close)
-                            .on_click(cx.listener(move |app, _, _, cx| app.send(Command::RemoveGame(game.clone()), cx))))
-                })))
+        column()
+            .gap(px(16.))
+            .flex_1()
+            .min_h(px(0.))
+            .px(px(24.))
+            .pt(px(21.))
+            .pb(px(10.))
+            .child(
+                row()
+                    .gap(px(12.))
+                    .flex_shrink_0()
+                    .child(
+                        column()
+                            .flex_1()
+                            .gap(px(3.))
+                            .child(title("Automatic game detection"))
+                            .child(muted(
+                                "Start buffering when a listed game opens and stop when it closes.",
+                            )),
+                    )
+                    .child(
+                        control("auto", "Automatic game detection")
+                            .role(Role::Switch)
+                            .aria_toggled(if auto { Toggled::True } else { Toggled::False })
+                            .bg(rgb(if auto { TEXT } else { BORDER }))
+                            .w(px(40.))
+                            .h(px(22.))
+                            .px(px(3.))
+                            .rounded_full()
+                            .when(auto, |s| s.justify_end())
+                            .when(!auto, |s| s.justify_start())
+                            .child(
+                                div()
+                                    .size(px(16.))
+                                    .bg(rgb(if auto { CANVAS } else { TEXT }))
+                                    .rounded_full(),
+                            )
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.send(Command::SetAuto(!auto), cx)
+                            })),
+                    ),
+            )
+            .child(rule())
+            .child(
+                row()
+                    .gap(px(9.))
+                    .flex_shrink_0()
+                    .child(title("Known games"))
+                    .child(muted(settings.games.len().to_string()))
+                    .child(spacer())
+                    .child(
+                        action("running", "Choose from open windows", false)
+                            .child("Open windows")
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.change_panel(Some(Panel::Windows), window, cx)
+                            })),
+                    )
+                    .child(
+                        action("browse-game", "Add a game executable", true)
+                            .child(icon(Icon::Add, 15.).text_color(rgb(CANVAS)))
+                            .child("Add .exe")
+                            .on_click(cx.listener(|app, _, _, cx| app.pick_path(true, cx))),
+                    ),
+            )
+            .child(
+                muted("Choose the game’s .exe. Reclip matches its filename in any folder.")
+                    .flex_shrink_0(),
+            )
+            .when(settings.games.is_empty(), |c| {
+                c.child(muted("No games added yet.").py(px(22.)).text_center())
+            })
+            .child(
+                uniform_list(
+                    "known-games",
+                    settings.games.len(),
+                    cx.processor(|app, range: std::ops::Range<usize>, _, cx| {
+                        app.snapshot.settings.games[range]
+                            .iter()
+                            .map(|game| game_row(game, cx))
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(&self.games_scroll)
+                .with_decoration(Scrollbar::new(&self.games_scroll, cx))
+                .flex_1()
+                .w_full(),
+            )
     }
 
     fn windows(&self, cx: &mut Context<Self>) -> Div {
         let windows = &self.snapshot.windows;
-        column().gap(px(11.)).flex_1().min_h(px(0.))
-            .child(row().flex_shrink_0().gap(px(12.)).child(title("Choose a window")).child(spacer())
-                .child(action("reload-windows", "Refresh windows", false)
-                    .child(icon(Icon::Refresh, 15.)).child("Refresh")
-                    .on_click(cx.listener(|app, _, _, cx| app.send(Command::Refresh, cx)))))
-            .child(muted("Record starts a fresh buffer for this window. Use + to add its executable to known games.").flex_shrink_0())
-            .child(column().id("windows-list").flex_1().min_h(px(0.)).overflow_y_scroll().gap(px(7.))
-                .when(windows.is_empty(), |c| c.child(muted("Open a game and refresh to see its window.").py(px(32.)).text_center()))
-                .children(windows.iter().map(|window| self.window_row(window, cx))))
+        column()
+            .gap(px(13.))
+            .flex_1()
+            .min_h(px(0.))
+            .px(px(24.))
+            .pt(px(21.))
+            .pb(px(10.))
+            .child(
+                row()
+                    .flex_shrink_0()
+                    .gap(px(12.))
+                    .child(
+                        column()
+                            .flex_1()
+                            .gap(px(3.))
+                            .child(title("Record a window"))
+                            .child(muted(
+                                "Recording starts a new buffer. Use + to remember a game.",
+                            )),
+                    )
+                    .child(
+                        action("reload-windows", "Refresh windows", false)
+                            .child(icon(Icon::Refresh, 15.))
+                            .child("Refresh")
+                            .on_click(cx.listener(|app, _, _, cx| app.send(Command::Refresh, cx))),
+                    ),
+            )
+            .when(windows.is_empty(), |c| {
+                c.child(
+                    muted("Open a game and refresh to see its window.")
+                        .py(px(32.))
+                        .text_center(),
+                )
+            })
+            .child(
+                uniform_list(
+                    "windows-list",
+                    windows.len(),
+                    cx.processor(|app, range: std::ops::Range<usize>, _, cx| {
+                        app.snapshot.windows[range]
+                            .iter()
+                            .map(|window| app.window_row(window, cx))
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(&self.windows_scroll)
+                .with_decoration(Scrollbar::new(&self.windows_scroll, cx))
+                .flex_1()
+                .w_full(),
+            )
     }
 
     fn window_row(&self, target: &GameWindow, cx: &mut Context<Self>) -> Div {
@@ -476,11 +651,11 @@ impl Gallery {
         row()
             .gap(px(10.))
             .h(px(64.))
+            .w_full()
+            .pr(px(10.))
             .flex_shrink_0()
-            .px(px(13.))
-            .bg(rgb(WELL))
-            .rounded(px(12.))
-            .child(icon(Icon::Window, 18.).text_color(rgb(MUTED)))
+            .border_t_1()
+            .border_color(rgb(BORDER))
             .child(
                 column()
                     .flex_1()
@@ -508,7 +683,7 @@ impl Gallery {
                 action(
                     window_id("record", target),
                     format!("Record {}", selected.title),
-                    true,
+                    false,
                 )
                 .h(px(32.))
                 .child("Record")
@@ -519,7 +694,7 @@ impl Gallery {
             )
     }
 
-    fn pick_path(&mut self, game: bool, cx: &mut Context<Self>) {
+    pub(super) fn pick_path(&mut self, game: bool, cx: &mut Context<Self>) {
         let result = cx.prompt_for_paths(PathPromptOptions {
             files: game,
             directories: !game,
@@ -557,114 +732,76 @@ impl Gallery {
         column()
             .flex_1()
             .min_h(px(0.))
-            .gap(px(12.))
+            .pb(px(10.))
             .child(
-                muted(path)
+                muted(path.clone())
+                    .px(px(24.))
+                    .pb(px(13.))
                     .truncate()
                     .text_ellipsis_middle()
-                    .flex_shrink_0(),
+                    .flex_shrink_0()
+                    .id("library-path")
+                    .tooltip(hint(path)),
             )
-            .when(self.clips.is_empty(), |c| {
+            .child(rule())
+            .when_some(self.library_error.as_deref(), |c, msg| {
                 c.child(
-                    muted("No MP4 files in this folder yet.")
-                        .py(px(36.))
-                        .text_center(),
+                    muted(msg.to_owned())
+                        .text_color(rgb(ALERT))
+                        .px(px(24.))
+                        .py(px(12.))
+                        .flex_shrink_0(),
                 )
             })
-            .child(
-                uniform_list(
-                    "files",
-                    self.clips.len(),
-                    cx.processor(|app, range: std::ops::Range<usize>, _, cx| {
-                        // GPUI first measures one row. Schedule work only for the real viewport.
-                        if (range.len() > 1 || app.clips.len() == 1) && range != app.visible_rows {
-                            app.visible_rows = range.clone();
-                            app.request_previews(cx);
-                        }
-                        range
-                            .filter_map(|i| app.clips.get(i).map(|clip| app.file_row(clip, cx)))
-                            .collect::<Vec<_>>()
-                    }),
+            .when(self.clips.is_empty() && self.library_error.is_none(), |c| {
+                c.child(
+                    muted(if self.scanning {
+                        "Reading clips…"
+                    } else {
+                        "No MP4 files in this folder yet."
+                    })
+                    .py(px(36.))
+                    .text_center(),
                 )
-                .flex_1()
-                .w_full(),
-            )
+            })
+            .child(self.clip_list(true, cx))
     }
+}
 
-    fn file_row(&self, clip: &Clip, cx: &mut Context<Self>) -> Div {
-        let selected = self.editor.as_ref().is_some_and(|e| e.clip == *clip);
-        let image = self.previews.card(clip);
-        let duration = image.as_ref().map(|(_, d)| clock(*d));
-        let path = clip.path.clone();
-        let target = path.clone();
-        let row = row().h(px(82.)).w_full().gap(px(8.)).child(
-            control(clip_id("clip", &path), clip.name.clone())
+fn game_row(exe: &str, cx: &mut Context<Gallery>) -> Div {
+    let game = exe.to_owned();
+    row()
+        .w_full()
+        .h(px(42.))
+        .pr(px(10.))
+        .border_b_1()
+        .border_color(rgb(BORDER))
+        .gap(px(11.))
+        .child(
+            div()
                 .flex_1()
                 .min_w(px(0.))
-                .h(px(76.))
-                .tooltip(hint(clip.name.clone()))
-                .rounded(px(12.))
-                .px(px(8.))
-                .gap(px(14.))
-                .bg(rgb(if selected { TINT } else { WELL }))
-                .hover(|s| s.bg(rgb(HOVER)))
-                .child(
-                    row()
-                        .w(px(104.))
-                        .h(px(59.))
-                        .rounded(px(8.))
-                        .justify_center()
-                        .bg(rgb(CANVAS))
-                        .when(image.is_none(), |r| {
-                            r.child(icon(Icon::Film, 18.).text_color(rgb(MUTED)))
-                        })
-                        .when_some(image, |r, (frame, _)| {
-                            r.child(
-                                img(frame)
-                                    .size_full()
-                                    .object_fit(ObjectFit::Cover)
-                                    .rounded(px(8.)),
-                            )
-                        }),
-                )
-                .child(
-                    column()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .gap(px(6.))
-                        .child(div().truncate().child(clip.name.clone()))
-                        .child(
-                            muted(format!(
-                                "{}   ·   {}",
-                                duration.unwrap_or_else(|| "MP4".into()),
-                                file_size(clip.bytes)
-                            ))
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::NORMAL),
-                        ),
-                )
-                .when(selected, |r| {
-                    r.child(icon(Icon::Check, 17.).text_color(rgb(ACCENT)).mr(px(8.)))
-                })
-                .on_click(cx.listener(move |app, _, window, cx| {
-                    app.select_path(&target, cx);
-                    app.change_panel(None, window, cx);
-                })),
-        );
-        #[cfg(windows)]
-        let row = {
-            let file = path.clone();
-            row.child(
-                small(clip_id("copy", &path), "Copy MP4 file", Icon::CopyFile)
-                    .on_click(cx.listener(move |app, _, _, cx| app.copy_file(file.clone(), cx))),
+                .truncate()
+                .child(reclip_core::game_label(exe).to_owned()),
+        )
+        .child(
+            mono(game.clone())
+                .text_color(rgb(MUTED))
+                .max_w(px(276.))
+                .truncate()
+                .id((ElementId::from("exe-name"), game.clone()))
+                .tooltip(hint(game.clone())),
+        )
+        .child(
+            small(
+                (ElementId::from("remove"), game.clone()),
+                format!("Remove {game}"),
+                Icon::Close,
             )
-        };
-        row.child(
-            small(clip_id("reveal", &path), "Show in folder", Icon::Folder).on_click(
-                cx.listener(move |app, _, _, cx| app.open_folder(Some(path.clone()), cx)),
+            .on_click(
+                cx.listener(move |app, _, _, cx| app.send(Command::RemoveGame(game.clone()), cx)),
             ),
         )
-    }
 }
 
 // Windows can reorder while the user holds the mouse button. GPUI must
@@ -675,10 +812,6 @@ fn window_id(action: &'static str, window: &GameWindow) -> ElementId {
         window.pid.to_string(),
     )
         .into()
-}
-
-fn line() -> Div {
-    div().h(px(1.)).flex_shrink_0().bg(rgb(BORDER))
 }
 
 fn summary(name: &'static str, value: impl Into<gpui::SharedString>) -> Div {

@@ -1,14 +1,12 @@
-use gpui::{
-    Context, Div, FontWeight, ObjectFit, Task, div, img, prelude::*, px, relative, rgb, rgba,
-};
+use gpui::{Context, Div, ObjectFit, Task, div, img, prelude::*, px, relative, rgb, rgba};
 use reclip_core::library::Clip;
 use reclip_media::{Info, Player, Quality};
 
 use crate::{
     Gallery,
-    sliders::Track,
+    sliders::{RULER_HEIGHT, Track},
     theme::*,
-    timeline::{Marker, Timeline, file_size, precise},
+    timeline::{Marker, Timeline, file_size, precise, tick_label, tick_step},
     workers::{CELLS, Picture, picture},
 };
 
@@ -58,7 +56,7 @@ impl Editor {
         if playing {
             self.pending_seek = None;
             // Play after editing the end should preview the whole selection.
-            if self.trim.on_last_frame() {
+            if self.trim.restart_on_play() {
                 self.trim.position = self.trim.start;
                 self.player.seek(self.trim.start);
             }
@@ -121,7 +119,14 @@ impl Gallery {
         if editor.pending_seek == Some(update.position_ms) || editor.error.is_some() {
             editor.pending_seek = None;
         }
-        if editor.pending_seek.is_none() && !self.drag.is_some_and(|drag| drag.track == Track::Trim)
+        if editor.pending_seek.is_none()
+            && !matches!(
+                &self.drag,
+                Some(crate::sliders::Drag::Slider {
+                    track: Track::Trim,
+                    ..
+                })
+            )
         {
             editor.playing = update.playing;
             editor.trim.position = update.position_ms.min(editor.trim.duration);
@@ -199,18 +204,17 @@ impl Gallery {
     }
 
     pub fn trimmer(&self, editor: &Editor, compact: bool, cx: &mut Context<Self>) -> Div {
-        if let Some(reason) = &editor.error {
+        let path = editor.clip.path.clone();
+        let reveal = small("reveal", "Show clip in folder", Icon::Reveal)
+            .on_click(cx.listener(move |app, _, _, cx| app.open_folder(Some(path.clone()), cx)));
+        if editor.error.is_some() {
             return row()
                 .justify_center()
-                .h(px(80.))
-                .rounded(px(20.))
+                .h(px(66.))
+                .flex_shrink_0()
                 .bg(rgb(PANEL))
-                .gap(px(14.))
-                .child(
-                    muted("Can't play this clip")
-                        .id("error")
-                        .tooltip(hint(reason.clone())),
-                )
+                .gap(px(10.))
+                .child(reveal)
                 .child(
                     action("retry-preview", "Retry preview", false)
                         .child(icon(Icon::Refresh, 15.))
@@ -228,84 +232,76 @@ impl Gallery {
         let Some(info) = &editor.info else {
             return row()
                 .justify_center()
-                .h(px(80.))
-                .rounded(px(20.))
+                .h(px(66.))
+                .flex_shrink_0()
                 .bg(rgb(PANEL))
                 .child(muted("Reading video…"));
         };
         let trim = editor.trim;
         let bytes = self.quality.estimate_bytes(info, trim.start, trim.end);
+        let step = |forward: bool, cx: &mut Context<Self>| {
+            let (id, label, glyph) = if forward {
+                ("next", "Next frame (→)", Icon::Next)
+            } else {
+                ("previous", "Previous frame (←)", Icon::Previous)
+            };
+            small(id, label, glyph).on_click(cx.listener(move |app, _, _, cx| {
+                app.edit(
+                    Edit::Step {
+                        forward,
+                        coarse: false,
+                    },
+                    cx,
+                )
+            }))
+        };
         let controls = row()
-            .h(px(56.))
+            .h(px(if compact { 42. } else { 50. }))
+            .px(px(6.))
+            .gap(px(8.))
             .child(
                 row()
                     .flex_1()
-                    .gap(px(9.))
-                    .text_color(rgb(ACCENT))
-                    .child(icon(Icon::Cut, 18.).text_color(rgb(ACCENT)))
-                    .child(title("Trim selection").text_color(rgb(TEXT)))
-                    .id("trim-help").tooltip(hint("Drag the handles, or press I and O to set the start and end at the playhead.")),
-            )
-            .child(
-                row()
                     .gap(px(8.))
+                    .child(mono(precise(trim.position)).text_size(px(13.)))
+                    .child(mono("/").text_color(rgb(GUIDES)))
                     .child(
-                        small("previous", "Previous frame (←)", Icon::Previous).on_click(
-                            cx.listener(|app, _, _, cx| {
-                                app.edit(
-                                    Edit::Step {
-                                        forward: false,
-                                        coarse: false,
-                                    },
-                                    cx,
-                                )
-                            }),
-                        ),
-                    )
-                    .child(
-                        control("play", "Play or pause selection")
-                            .size(px(36.))
-                            .bg(rgb(TEXT))
-                            .text_color(rgb(CANVAS))
-                            .hover(|s| s.bg(rgb(0xd9cdff)))
-                            .tooltip(hint("Play or pause (Space)"))
-                            .child(
-                                icon(
-                                    if editor.playing {
-                                        Icon::Pause
-                                    } else {
-                                        Icon::Play
-                                    },
-                                    17.,
-                                )
-                                .text_color(rgb(CANVAS)),
-                            )
-                            .on_click(cx.listener(|app, _, _, cx| app.edit(Edit::Play, cx))),
-                    )
-                    .child(
-                        small("next", "Next frame (→)", Icon::Next).on_click(cx.listener(
-                            |app, _, _, cx| {
-                                app.edit(
-                                    Edit::Step {
-                                        forward: true,
-                                        coarse: false,
-                                    },
-                                    cx,
-                                )
-                            },
-                        )),
+                        mono(precise(trim.duration))
+                            .text_color(rgb(MUTED))
+                            .text_size(px(13.)),
                     ),
             )
+            .child(step(false, cx))
+            .child(
+                control("play", "Play or pause selection")
+                    .size(px(34.))
+                    .hover(|s| s.bg(rgb(TINT)))
+                    .tooltip(hint("Play or pause (Space)"))
+                    .child(icon(
+                        if editor.playing {
+                            Icon::Pause
+                        } else {
+                            Icon::Play
+                        },
+                        20.,
+                    ))
+                    .on_click(cx.listener(|app, _, _, cx| app.edit(Edit::Play, cx))),
+            )
+            .child(step(true, cx))
             .child(
                 row()
                     .flex_1()
                     .justify_end()
-                    .gap(px(4.))
+                    .gap(px(5.))
                     .when(info.has_audio, |r| {
                         r.child(
                             small(
                                 "mute",
-                                "Mute preview (M)",
+                                if self.muted {
+                                    "Unmute preview (M)"
+                                } else {
+                                    "Mute preview (M)"
+                                },
                                 if self.muted { Icon::Mute } else { Icon::Volume },
                             )
                             .on_click(cx.listener(|app, _, _, cx| app.edit(Edit::Mute, cx))),
@@ -316,138 +312,191 @@ impl Gallery {
                                 if self.muted { 0. } else { self.volume },
                                 cx,
                             )
-                            .w(px(if compact { 60. } else { 84. }))
-                            .mr(px(7.)),
+                            .w(px(if compact { 70. } else { 92. }))
+                            .ml(px(-6.))
+                            .mr(px(4.)),
                         )
                     })
                     .child(
                         small("loop", "Loop selection (L)", Icon::Loop)
-                            .when(editor.looping, |b| b.bg(rgb(TINT)).text_color(rgb(ACCENT)))
+                            .when(editor.looping, |b| b.bg(rgb(TINT)))
                             .on_click(cx.listener(|app, _, _, cx| app.edit(Edit::Loop, cx))),
                     )
-                    .child(
-                        small("reset", "Keep full clip (R)", Icon::Reset)
-                            .on_click(cx.listener(|app, _, _, cx| app.edit(Edit::Reset, cx))),
-                    ),
-            );
-        let footer = row()
-            .h(px(52.))
-            .gap(px(12.))
-            .child(
-                title(format!("{:.2} s selected", trim.length() as f64 / 1000.)).text_size(px(13.)),
-            )
-            .child(
-                muted(format!("{}  –  {}", precise(trim.start), precise(trim.end)))
-                    .text_size(px(12.))
-                    .whitespace_nowrap(),
-            )
-            .child(spacer())
-            .child(
-                row()
-                    .w(px(166.))
-                    .p(px(3.))
-                    .rounded(px(11.))
-                    .bg(rgb(WELL))
-                    .children(
-                        [
-                            (Quality::Source, "Source", "Keep the original dimensions"),
-                            (
-                                Quality::Compact,
-                                "Compact",
-                                "Limit to 720p and 30 fps for a smaller file",
-                            ),
-                        ]
-                        .into_iter()
-                        .map(|(quality, label, help)| {
-                            segment(label, label, self.quality == quality)
-                                .h(px(26.))
-                                .text_size(px(12.))
-                                .tooltip(hint(help))
-                                .child(label)
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    app.quality = quality;
-                                    cx.notify();
-                                }))
-                        }),
-                    ),
-            )
-            .child(
-                muted(format!("~{}", file_size(bytes)))
-                    .text_color(rgb(ACCENT))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .min_w(px(75.))
-                    .text_right(),
+                    .child(divider().mx(px(3.)))
+                    .child(reveal),
             );
         column()
-            .rounded(px(20.))
             .bg(rgb(PANEL))
-            .px(px(20.))
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .px(px(if compact { 12. } else { 16. }))
             .flex_shrink_0()
             .child(controls)
-            .child(self.filmstrip(trim, if compact { 54. } else { 72. }, cx))
-            .child(footer)
+            .child(self.filmstrip(trim, compact, cx))
+            .child(self.trim_options(trim, compact, bytes, cx))
     }
 
-    fn filmstrip(&self, trim: Timeline, height: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn trim_options(
+        &self,
+        trim: Timeline,
+        compact: bool,
+        bytes: u64,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let marker = |point: Marker, cx: &mut Context<Self>| {
+            let (id, help, glyph, pos) = match point {
+                Marker::In => ("In", "Set start at playhead (I)", Icon::InPoint, trim.start),
+                _ => ("Out", "Set end at playhead (O)", Icon::OutPoint, trim.end),
+            };
+            control(id, help)
+                .h(px(31.))
+                .px(px(6.))
+                .gap(px(5.))
+                .tooltip(hint(help))
+                .hover(|s| s.bg(rgb(HOVER)))
+                .child(icon(glyph, 16.).text_color(rgb(MUTED)))
+                .when(!compact, |b| b.child(muted(id).text_size(px(12.))))
+                .child(mono(precise(pos)))
+                .on_click(cx.listener(move |app, _, _, cx| app.edit(Edit::Mark(point), cx)))
+        };
+        let export_text = self.exporting.map_or_else(
+            || "Export MP4".to_owned(),
+            |pct| format!("Exporting {pct}%"),
+        );
+        let modes = row()
+            .w(px(158.))
+            .p(px(3.))
+            .rounded(px(6.))
+            .bg(rgb(WELL))
+            .children(
+                [
+                    (Quality::Source, "Source", "Keep the original dimensions"),
+                    (
+                        Quality::Compact,
+                        "Compact",
+                        "Limit to 720p and 30 fps for a smaller file",
+                    ),
+                ]
+                .into_iter()
+                .map(|(quality, label, help)| {
+                    segment(label, label, self.quality == quality)
+                        .h(px(26.))
+                        .text_size(px(12.))
+                        .tooltip(hint(help))
+                        .child(label)
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.quality = quality;
+                            cx.notify();
+                        }))
+                }),
+            );
+        row()
+            .h(px(if compact { 54. } else { 62. }))
+            .gap(px(if compact { 3. } else { 7. }))
+            .child(marker(Marker::In, cx))
+            .child(marker(Marker::Out, cx))
+            .child(
+                small("reset", "Restore full clip (R)", Icon::Reset)
+                    .on_click(cx.listener(|app, _, _, cx| app.edit(Edit::Reset, cx))),
+            )
+            .child(divider().mx(px(3.)))
+            .child(
+                muted(format!("{:.2} s", trim.length() as f64 / 1000.))
+                    .whitespace_nowrap()
+                    .text_size(px(12.))
+                    .id("duration")
+                    .tooltip(hint("Selection length. Drag either end to trim.")),
+            )
+            .child(spacer())
+            .child(modes)
+            .child(
+                muted(format!("~{}", file_size(bytes)))
+                    .whitespace_nowrap()
+                    .text_size(px(12.))
+                    .text_center()
+                    .min_w(px(71.)),
+            )
+            .child(
+                action("export", "Export MP4", true)
+                    .h(px(34.))
+                    .px(px(if compact { 10. } else { 14. }))
+                    .when(self.exporting.is_none(), |b| {
+                        b.child(icon(Icon::Download, 16.).text_color(rgb(CANVAS)))
+                    })
+                    .child(export_text)
+                    .tooltip(hint("Export the selection as a separate MP4 (Ctrl+E)"))
+                    .when(self.exporting.is_some(), |b| {
+                        b.opacity(0.65)
+                            .cursor(gpui::CursorStyle::Arrow)
+                            .tab_stop(false)
+                    })
+                    .when(self.exporting.is_none(), |b| {
+                        b.on_click(cx.listener(|app, _, _, cx| app.export(cx)))
+                    }),
+            )
+    }
+
+    fn filmstrip(&self, trim: Timeline, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let start = trim.fraction(trim.start);
         let end = trim.fraction(trim.end);
         let head = trim.fraction(trim.position);
+        let height = if compact { 48. } else { 64. };
         let images = self.previews.strip();
         let strip = row()
             .size_full()
-            .rounded(px(10.))
+            .rounded(px(3.))
             .overflow_hidden()
-            .gap(px(2.))
+            .gap(px(1.))
             .bg(rgb(WELL))
             .children((0..CELLS as usize).map(|i| {
-                let cell = div()
+                div()
                     .flex_1()
                     .min_w(px(0.))
                     .h_full()
                     .bg(rgb(HOVER))
-                    .overflow_hidden();
-                if let Some(image) = images.get(i) {
-                    cell.child(img(image.clone()).size_full().object_fit(ObjectFit::Cover))
-                } else {
-                    cell
-                }
+                    .overflow_hidden()
+                    .when_some(images.get(i), |cell, image| {
+                        cell.child(img(image.clone()).size_full().object_fit(ObjectFit::Cover))
+                    })
             }));
         let handle = |x| {
             row()
                 .absolute()
                 .left(relative(x))
-                .ml(px(-8.))
-                .top(px(-3.))
-                .bottom(px(-3.))
-                .w(px(16.))
-                .rounded(px(8.))
+                .ml(px(-7.))
+                .top(px(-2.))
+                .bottom(px(-2.))
+                .w(px(14.))
+                .rounded(px(3.))
                 .justify_center()
                 .bg(rgb(ACCENT))
                 .cursor(gpui::CursorStyle::ResizeLeftRight)
-                .child(div().rounded_full().h(px(21.)).w(px(3.)).bg(rgb(0x56368d)))
+                .child(div().rounded_full().h(px(17.)).w(px(2.)).bg(rgb(0x444444)))
         };
         self.track(Track::Trim, cx)
-            .h(px(height + 8.))
-            .py(px(4.))
+            .flex_col()
+            .h(px(height + RULER_HEIGHT + 4.))
             .px(px(10.))
+            .child(ruler(trim, compact))
             .child(
                 div()
                     .relative()
-                    .size_full()
+                    .w_full()
+                    .h(px(height))
                     .child(strip)
                     .child(
                         div()
                             .absolute()
                             .inset_0()
                             .right(relative(1. - start))
-                            .bg(rgba(0x1c1927bc)),
+                            .bg(rgba(0x000000a6)),
                     )
                     .child(
                         div()
                             .absolute()
                             .inset_0()
                             .left(relative(end))
-                            .bg(rgba(0x1c1927bc)),
+                            .bg(rgba(0x000000a6)),
                     )
                     .child(
                         div()
@@ -468,21 +517,60 @@ impl Gallery {
                             .left(relative(head))
                             .ml(px(-1.))
                             .w(px(2.))
-                            .top(px(-3.))
-                            .bottom(px(-3.))
-                            .bg(rgb(0xffffff))
-                            .shadow_sm()
+                            .top(px(-6.))
+                            .bottom(px(-6.))
+                            .bg(rgb(PLAYHEAD))
                             .child(
-                                div()
+                                icon(Icon::Playhead, 14.)
                                     .absolute()
-                                    .left(px(-4.))
-                                    .top(px(-3.))
-                                    .size(px(10.))
-                                    .rounded_full()
-                                    .bg(rgb(0xffffff))
-                                    .shadow_md(),
+                                    .left(px(-6.))
+                                    .top(px(-8.))
+                                    .text_color(rgb(PLAYHEAD)),
                             ),
                     ),
             )
     }
+}
+
+fn ruler(trim: Timeline, compact: bool) -> Div {
+    let step = tick_step(trim.duration, compact);
+    let span = trim.duration.max(1) as f64;
+    let intervals = trim.duration / step;
+    let ticks = (0..=(intervals + 1) * 5).filter_map(|i| {
+        let x = i as f64 * step as f64 / (5. * span);
+        if x > 1. {
+            return None;
+        }
+        let major = i % 5 == 0;
+        Some(
+            div()
+                .absolute()
+                .bottom(px(6.))
+                .left(relative(x as f32))
+                .w(px(1.))
+                .h(px(if major { 6. } else { 3. }))
+                .bg(rgb(if major { GUIDES } else { 0x525252 })),
+        )
+    });
+    let labels = (0..=intervals).map(|i| {
+        let ms = i * step;
+        let x = trim.fraction(ms);
+        mono(tick_label(ms, step))
+            .text_size(px(11.))
+            .line_height(px(14.))
+            .text_color(rgb(MUTED))
+            .absolute()
+            .top_0()
+            .left(relative(x))
+            .w(px(68.))
+            .when(i != 0 && x < 0.95, |t| t.text_center().ml(px(-34.)))
+            .when(x >= 0.95, |t| t.text_right().ml(px(-68.)))
+    });
+    div()
+        .relative()
+        .h(px(RULER_HEIGHT))
+        .w_full()
+        .flex_shrink_0()
+        .children(ticks)
+        .children(labels)
 }

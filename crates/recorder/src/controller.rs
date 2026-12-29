@@ -165,7 +165,10 @@ impl Controller {
         if self.stopping.is_some() {
             return Duration::from_millis(80);
         }
-        if self.gallery.is_some() || self.session.is_some() || self.manual.is_some() {
+        if self.gallery.is_some()
+            || self.session.is_some()
+            || (!self.paused && self.manual.is_some())
+        {
             return Duration::from_secs(1);
         }
         if self.paused || !self.state.settings.auto {
@@ -372,8 +375,9 @@ impl Controller {
         match command {
             Command::Save => return self.save(),
             Command::Pause => {
+                // Pause drops buffered data, but unlike Stop it retains the chosen
+                // window for this session. Resume revalidates its HWND, PID and exe.
                 self.paused = true;
-                self.manual = None;
                 self.stop_session();
             }
             Command::Resume => {

@@ -2,6 +2,7 @@
 
 #[cfg(windows)]
 mod clipboard;
+mod clips;
 mod editor;
 mod panels;
 mod sliders;
@@ -18,8 +19,8 @@ use std::{
 
 use async_channel::{Receiver, Sender};
 use gpui::{
-    App, Bounds, Context, FocusHandle, Task, TitlebarOptions, Window, WindowBounds, WindowOptions,
-    prelude::*, px, size,
+    App, Bounds, Context, FocusHandle, ScrollStrategy, Task, TitlebarOptions,
+    UniformListScrollHandle, Window, WindowBounds, WindowOptions, prelude::*, px, size,
 };
 use reclip_core::{
     Command, Snapshot, State,
@@ -46,6 +47,12 @@ struct Toast {
     _timeout: Task<()>,
 }
 
+#[derive(Default)]
+struct ClipList {
+    rows: Range<usize>,
+    scroll: UniformListScrollHandle,
+}
+
 struct Gallery {
     focus: FocusHandle,
     panel_focus: FocusHandle,
@@ -54,7 +61,12 @@ struct Gallery {
     connected: bool,
     commands: Sender<Command>,
     clips: Vec<Clip>,
-    visible_rows: Range<usize>,
+    library: ClipList,
+    sidebar: ClipList,
+    games_scroll: UniformListScrollHandle,
+    windows_scroll: UniformListScrollHandle,
+    sidebar_visible: bool,
+    library_error: Option<String>,
     previews: Previews,
     scanning: bool,
     refresh_queued: bool,
@@ -153,7 +165,12 @@ impl Gallery {
             connected: false,
             commands,
             clips: vec![],
-            visible_rows: 0..0,
+            library: ClipList::default(),
+            sidebar: ClipList::default(),
+            games_scroll: UniformListScrollHandle::new(),
+            windows_scroll: UniformListScrollHandle::new(),
+            sidebar_visible: false,
+            library_error: None,
             previews,
             scanning: false,
             refresh_queued: false,
@@ -195,6 +212,9 @@ impl Gallery {
         self.connected = true;
         self.snapshot = state;
         if folder_changed {
+            self.library_error = None;
+            self.sidebar = ClipList::default();
+            self.library = ClipList::default();
             self.clips.clear();
             self.select(None, cx);
         }
@@ -252,7 +272,7 @@ impl Gallery {
         self.drag = None;
         self.buffer_preview = None;
         self.panel = panel;
-        self.visible_rows = 0..0;
+        self.library.rows = 0..0;
         self.request_previews(cx);
         if panel == Some(Panel::Windows) {
             self.send(Command::Refresh, cx);
@@ -322,6 +342,7 @@ impl Gallery {
                 }
                 match result {
                     Ok(clips) => {
+                        app.library_error = None;
                         // Saving or refreshing must not interrupt an unsaved trim.
                         let current = app.editor.as_ref().map(|e| &e.clip);
                         let index = current
@@ -330,12 +351,15 @@ impl Gallery {
                         app.clips = clips;
                         app.select(index, cx);
                     }
-                    Err(err) => app.show(
-                        format!("Can't read your clips folder. {err}"),
-                        None,
-                        true,
-                        cx,
-                    ),
+                    Err(err) => {
+                        app.library_error = Some(match err.kind() {
+                            std::io::ErrorKind::PermissionDenied =>
+                                "Access denied. Choose a clips folder you can read and write to.".into(),
+                            std::io::ErrorKind::NotFound =>
+                                "Clips folder missing. Reconnect the drive or choose another folder.".into(),
+                            _ => format!("Can't read the clips folder. {err}"),
+                        });
+                    }
                 }
                 cx.notify();
             });
@@ -363,19 +387,16 @@ impl Gallery {
     // A new F8 save can reorder the gallery between paint and click.
     fn select_path(&mut self, path: &Path, cx: &mut Context<Self>) {
         if let Some(index) = self.clips.iter().position(|clip| clip.path == path) {
+            // Keep the highlighted item in view after switching between the
+            // sidebar and expanded library, even for clips far down the list.
+            self.sidebar
+                .scroll
+                .scroll_to_item(index, ScrollStrategy::Nearest);
+            self.library
+                .scroll
+                .scroll_to_item(index, ScrollStrategy::Nearest);
             self.select(Some(index), cx);
         }
-    }
-
-    fn recent(&self) -> impl Iterator<Item = &Clip> {
-        self.clips
-            .iter()
-            .filter(|clip| {
-                self.editor
-                    .as_ref()
-                    .is_none_or(|editor| editor.clip != **clip)
-            })
-            .take(2)
     }
 
     fn request_previews(&mut self, cx: &mut Context<Self>) {
@@ -385,17 +406,16 @@ impl Gallery {
         {
             requests.push(Request::Strip(editor.clip.clone(), editor.trim.duration));
         }
-        for clip in self.recent() {
-            requests.push(Request::Card(clip.clone()));
-        }
-        if self.panel == Some(Panel::Library) {
-            for clip in self.visible_rows.clone().filter_map(|i| self.clips.get(i)) {
-                let row = Request::Card(clip.clone());
-                if !requests.contains(&row) {
-                    requests.push(row);
-                }
-            }
-        }
+        // The expanded library and the sidebar can both be mounted. Only
+        // switch to the library once layout has measured its first real range.
+        let visible = if self.panel == Some(Panel::Library) && !self.library.rows.is_empty() {
+            self.library.rows.clone()
+        } else if self.sidebar_visible {
+            self.sidebar.rows.clone()
+        } else {
+            0..0
+        };
+        requests.extend(visible.filter_map(|i| self.clips.get(i).cloned().map(Request::Card)));
         self.previews.request(requests, cx);
     }
 
@@ -419,7 +439,7 @@ impl Gallery {
 
     fn export(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = &self.editor else { return };
-        if self.exporting.is_some() || editor.trim.length() == 0 {
+        if self.exporting.is_some() || editor.trim.length() == 0 || editor.error.is_some() {
             return;
         }
         let updates = match workers::export_clip(
@@ -552,7 +572,7 @@ fn start() -> Result<(), String> {
         })
         .detach();
         let min_size = size(px(740.), px(510.));
-        let mut dimensions = size(px(1160.), px(720.));
+        let mut dimensions = size(px(1160.), px(762.));
         if let Some(display) = cx.primary_display() {
             let available = display.visible_bounds().size;
             dimensions.width = dimensions

@@ -80,7 +80,7 @@ pub struct Response {
 impl Request {
     fn decode(self) -> Response {
         let (duration, frames) = match &self {
-            Self::Card(clip) => match card(&clip.path, 400) {
+            Self::Card(clip) => match card(&clip.path, 224) {
                 Ok((info, image)) => (info.duration_ms, Ok(vec![image])),
                 Err(err) => (0, Err(err)),
             },

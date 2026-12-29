@@ -82,6 +82,20 @@ pub const DEFAULT_GAMES: &[(&str, &str)] = &[
     ("Wow.exe", "World of Warcraft"),
 ];
 
+/// Show the same title in game detection, live status and clip filenames.
+pub fn game_label(exe: &str) -> &str {
+    if let Some((_, title)) = DEFAULT_GAMES
+        .iter()
+        .find(|(file, _)| file.eq_ignore_ascii_case(exe))
+    {
+        return title;
+    }
+    match exe.rsplit_once('.') {
+        Some((name, extension)) if extension.eq_ignore_ascii_case("exe") => name,
+        _ => exe,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Quality {
     Performance,

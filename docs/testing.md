@@ -24,6 +24,13 @@ The **Test recording** button in **Settings → Recorder** runs the same check w
 
 If the game fails to record, check whether the built-in test works, whether Windows can capture the game in windowed mode, and which encoder Reclip selected. Note the exact message, Windows edition, GPU and driver version, resolution and preset. Keep personal paths and unrelated window titles out of bug reports.
 
+## Check the gallery
+
+1. Open a folder with enough clips to scroll. Pick a clip near the end, press **Ctrl+L**, and pick another. The sidebar should follow your selection. Narrow the window until the sidebar collapses, then open **Clips**. Long filenames should truncate without pushing recording controls off screen.
+2. Drag both handles, then click the ruler just outside the selection. Press **I** or **O** to extend the cut. **Space** should play only the selection. Export, check the original file, and confirm that the notification leaves the trim controls accessible.
+3. In **Settings → Recorder**, drag the replay slider to 120 seconds and press the left arrow once. Check for 119 seconds. Try the 20-second preset and confirm all controls remain reachable at minimum window size.
+4. Disable automatic detection and select a window manually. Pause and resume with that window open. Pause again and close the window. Resuming should leave Reclip idle. Restore automatic detection if desired.
+
 ## Build from source on Windows
 
 Use current stable x64 Rust with the MSVC toolchain, the Visual Studio C++ desktop build tools and a Windows SDK with `fxc.exe`. These commands run locally from the repository root in a Developer PowerShell.
@@ -66,10 +73,10 @@ Non-Windows builds are a development environment for the gallery, media and repl
 - [Video](../crates/video/src/win) binds [Windows Graphics Capture to a window](https://learn.microsoft.com/en-us/windows/win32/api/windows.graphics.capture.interop/nf-windows-graphics-capture-interop-igraphicscaptureiteminterop-createforwindow). The preferred path scales the D3D11 texture into an NV12 surface for a hardware Media Foundation H.264 encoder. If the encoder falls behind, it skips frames to bound latency.
 - [Audio](../crates/recorder/src/platform/audio.rs) uses WASAPI [process loopback](https://learn.microsoft.com/en-us/windows/win32/api/audioclientactivationparams/ns-audioclientactivationparams-audioclient_process_loopback_params) or the default output. The recorder matches audio [packet timestamps](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiocaptureclient-getbuffer) to compositor timestamps.
 - [Replay](../crates/recorder/src/replay.rs) groups video packets by keyframe and bounds retained media by time, count and bytes. F8 takes a snapshot of shared packet references. A lower-priority [writer](../crates/recorder/src/mux.rs) encodes the saved audio to AAC, packages the existing H.264 stream and publishes the finished MP4 without overwriting an existing file. One additional save may wait behind the active write.
-- [The GPUI gallery](../crates/gallery/src) lives in its own process. It exchanges state and commands with the recorder over standard pipes. [Windows playback and editing](../crates/media/src/windows) use native media APIs. The gallery loads the selected clip and visible thumbnails on demand.
+- [The GPUI gallery](../crates/gallery/src) lives in its own process. It exchanges state and commands with the recorder over standard pipes. [Windows playback and editing](../crates/media/src/windows) use native media APIs. The gallery loads the selected clip and visible thumbnails on demand. The sidebar, expanded library, game list and window list render only the visible rows.
 
 ## Preview verification
 
-The preview was cross-compiled for Windows x64 on Linux. Local tests covered the replay and muxer, Linux editing and playback, and Windows executables under Wine. The Windows tests included D3D11 color conversion, real F8 registration and file clipboard transfer. A separate test build supplied prerecorded frames to check automatic start, F8, suspension, resume and game exit. The ZIP uses the standard GPUI Windows backend and the real capture implementation.
+The preview was cross-compiled for Windows x64 on Linux. Local tests covered the replay and muxer, Linux editing and playback, and Windows executables under Wine. The Windows tests included D3D11 color conversion, real F8 registration and file clipboard transfer. A separate test with a simulated window list verified manual pause, resume, stop and rejection of a reused handle. An earlier test build supplied prerecorded frames to check automatic start, F8, suspension, resume and game exit. The ZIP uses the standard GPUI Windows backend and the real capture implementation.
 
 A synthetic stress run fed 150 seconds of 1440p60 H.264 and stereo PCM through the buffer and writer. The last 120 seconds decoded successfully with 7,200 frames. This exercises storage and timing. It cannot establish the cost of live encoding or predict in-game frame rates. Wine lacks the Windows Graphics Capture, encoder and WinRT media behavior needed for a complete gaming test. The interactive checks above remain important.

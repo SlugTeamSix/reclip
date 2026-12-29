@@ -1,17 +1,22 @@
 use gpui::{
     Context, CursorStyle, Div, FontWeight, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, Role, Window, div, img, prelude::*, px, relative, rgb, rgba,
+    ObjectFit, Role, Window, div, img, prelude::*, px, rgb,
 };
-use reclip_core::{Command, State, library::Clip};
+use reclip_core::{Command, State};
 
 use crate::{
     Gallery, Panel, Toast,
+    clips::caption,
     editor::{Edit, Editor},
     theme::*,
-    timeline::{Marker, clock, precise},
+    timeline::Marker,
 };
 
 impl Gallery {
+    pub fn detecting_games(&self) -> bool {
+        self.snapshot.settings.auto && !self.snapshot.settings.games.is_empty()
+    }
+
     pub fn status(&self) -> (u32, String) {
         let snapshot = &self.snapshot;
         let seconds = snapshot.settings.buffer_seconds;
@@ -19,11 +24,12 @@ impl Gallery {
             return (MUTED, "Connecting…".into());
         }
         match &snapshot.state {
+            State::Paused if snapshot.manual => (ALERT, "Window paused".into()),
             State::Paused => (ALERT, "Paused".into()),
             State::Suspended { game } => (ALERT, format!("Game minimized · {game}")),
-            State::Idle if snapshot.settings.auto => (ACCENT, "Waiting for a game".into()),
+            State::Idle if self.detecting_games() => (MUTED, "Waiting for a game".into()),
             State::Idle => (MUTED, "Choose a window".into()),
-            State::Error { .. } => (ALERT, "Recorder needs attention".into()),
+            State::Error { .. } => (ALERT, "Recorder error".into()),
             State::Starting { game } => (ACCENT, format!("Starting {game}")),
             State::Recording { game, .. } => {
                 let buffered = (snapshot.buffered_ms / 1000).min(u64::from(seconds));
@@ -32,7 +38,7 @@ impl Gallery {
                 } else {
                     format!("{seconds}s")
                 };
-                (GOOD, format!("{time}  ·  {game}"))
+                (RECORDING, format!("{time}  ·  {game}"))
             }
         }
     }
@@ -46,534 +52,403 @@ impl Gallery {
     }
 
     pub fn warning(&self) -> Option<&str> {
+        if let Some(message) = &self.library_error {
+            return Some(message);
+        }
         if let State::Error { message } = &self.snapshot.state {
             Some(message)
         } else if let Some(warning) = self.snapshot.warning.as_deref() {
             Some(warning)
         } else if self.connected && !self.show_f8() {
-            Some("F8 is unavailable. Use Save replay here or from the tray.")
+            Some("F8 is unavailable. Use Save replay in the gallery or tray.")
         } else {
             None
         }
     }
 
-    fn header(&self, narrow: bool, cx: &mut Context<Self>) -> Div {
+    fn header(&self, sidebar: f32, width: f32, cx: &mut Context<Self>) -> Div {
         let (color, status) = self.status();
-        let can_export = self.exporting.is_none()
-            && self
-                .editor
-                .as_ref()
-                .is_some_and(|editor| editor.info.is_some());
-        let export_text = self.exporting.map_or_else(
-            || "Export MP4".to_owned(),
-            |pct| format!("Exporting {pct}%"),
-        );
+        let wide = sidebar > 0.;
+        let clip = self.editor.as_ref().map(|e| &e.clip);
+        let video = self.editor.as_ref().and_then(|e| e.info.as_ref());
+        let saving = self.snapshot.saving;
         row()
-            .h(px(if narrow { 60. } else { 72. }))
-            .gap(px(if narrow { 4. } else { 9. }))
+            .h(px(54.))
             .flex_shrink_0()
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .pr(px(14.))
+            .bg(rgb(PANEL))
             .child(
-                control("library", "Browse recent clips")
-                    .gap(px(10.))
-                    .h(px(42.))
-                    .rounded(px(13.))
-                    .pr(px(8.))
-                    .pl(px(4.))
-                    .ml(px(-4.))
-                    .hover(|s| s.bg(rgb(HOVER)))
+                row()
+                    .gap(px(9.))
+                    .pl(px(17.))
+                    .pr(px(12.))
+                    .h_full()
+                    .when(wide, |b| {
+                        b.w(px(sidebar))
+                            .flex_shrink_0()
+                            .border_r_1()
+                            .border_color(rgb(BORDER))
+                    })
+                    .child(icon(Icon::Logo, 26.))
                     .child(
-                        row()
-                            .size(px(34.))
-                            .justify_center()
-                            .rounded(px(11.))
-                            .bg(gradient(145., 0x9e71ffff, 0x6e39e9ff))
-                            .text_color(rgb(0xffffff))
-                            .child(icon(Icon::Logo, 21.)),
+                        title("Reclip")
+                            .text_size(px(18.))
+                            .font_weight(FontWeight::BOLD),
                     )
-                    .child(title(if narrow { "Clips" } else { "Recent clips" }).text_size(px(21.)))
-                    .child(icon(Icon::Down, 15.).text_color(rgb(MUTED)))
-                    .on_click(cx.listener(|app, _, window, cx| {
-                        app.change_panel(Some(Panel::Library), window, cx)
-                    })),
+                    .when(wide, |r| {
+                        r.child(spacer()).child(
+                            small(
+                                "browse-library",
+                                "Expand clip library (Ctrl+L)",
+                                Icon::Expand,
+                            )
+                            .on_click(cx.listener(|app, _, w, cx| {
+                                app.change_panel(Some(Panel::Library), w, cx)
+                            })),
+                        )
+                    }),
             )
+            .when(!wide, |r| {
+                r.child(
+                    control("library", "Browse clips (Ctrl+L)")
+                        .h(px(32.))
+                        .px(px(9.))
+                        .hover(|s| s.bg(rgb(HOVER)))
+                        .child("Clips")
+                        .child(icon(Icon::Down, 14.).text_color(rgb(MUTED)))
+                        .on_click(cx.listener(|app, _, w, cx| {
+                            app.change_panel(Some(Panel::Library), w, cx)
+                        })),
+                )
+            })
             .child(
-                small("folder", "Open clips folder (Ctrl+O)", Icon::Folder)
-                    .on_click(cx.listener(|app, _, _, cx| app.open_folder(None, cx))),
+                row()
+                    .min_w(px(0.))
+                    .flex_1()
+                    .pl(px(18.))
+                    .pr(px(10.))
+                    .gap(px(12.))
+                    .when_some(clip, |r, clip| {
+                        r.child(
+                            title(caption(&clip.name).0.to_owned())
+                                .min_w(px(0.))
+                                .truncate()
+                                .id("clip-name")
+                                .tooltip(hint(clip.name.clone())),
+                        )
+                    })
+                    .when(wide && width - sidebar >= 766., |r| {
+                        r.when_some(video, |r, v| {
+                            r.child(
+                                muted(format!(
+                                    "{} × {}   ·   {:.0} fps{}",
+                                    v.width,
+                                    v.height,
+                                    v.fps,
+                                    if v.has_audio { "" } else { "   ·   Silent" }
+                                ))
+                                .text_size(px(12.))
+                                .flex_shrink_0()
+                                .whitespace_nowrap(),
+                            )
+                        })
+                    }),
             )
-            .child(spacer())
             .child(
                 control("status", status.clone())
-                    .h(px(34.))
-                    .px(px(10.))
-                    .max_w(px(if narrow { 162. } else { 248. }))
-                    .text_size(px(12.))
-                    .bg(rgba(0xffffff0b))
+                    .h(px(32.))
+                    .px(px(9.))
+                    .mr(px(6.))
+                    .max_w(px(if wide && width - sidebar >= 766. {
+                        229.
+                    } else {
+                        154.
+                    }))
                     .text_color(rgb(MUTED))
                     .hover(|s| s.bg(rgb(HOVER)))
                     .tooltip(hint(format!("{status} · Recording settings")))
                     .child(dot(color))
                     .child(div().min_w(px(0.)).truncate().child(status))
-                    .on_click(cx.listener(|app, _, window, cx| {
+                    .on_click(cx.listener(|app, _, w, cx| {
                         let panel = if matches!(app.snapshot.state, State::Idle)
-                            && !app.snapshot.settings.auto
+                            && !app.detecting_games()
                         {
                             Panel::Windows
                         } else {
                             Panel::Recorder
                         };
-                        app.change_panel(Some(panel), window, cx)
+                        app.change_panel(Some(panel), w, cx)
                     })),
             )
             .child(
                 action(
                     "save",
                     "Save replay",
-                    self.editor.is_none() && self.can_save(),
+                    self.can_save() && self.editor.is_none(),
                 )
-                .px(px(13.))
+                .gap(px(9.))
+                .px(px(10.))
                 .when(!self.can_save(), |b| {
-                    b.opacity(0.48).tab_stop(false).cursor(CursorStyle::Arrow)
+                    b.opacity(0.54).tab_stop(false).cursor(CursorStyle::Arrow)
                 })
                 .when(self.can_save(), |b| {
                     b.on_click(cx.listener(|app, _, _, cx| app.send(Command::Save, cx)))
                 })
                 .tooltip(hint(format!(
-                    "Save the last {} seconds to your clips folder",
+                    "Save up to {} seconds of buffered video",
                     self.snapshot.settings.buffer_seconds
                 )))
-                .child(icon(Icon::Save, 16.))
-                .child(if self.snapshot.saving {
+                .child(if saving {
                     "Saving…"
-                } else if narrow {
-                    "Save"
-                } else {
+                } else if wide {
                     "Save replay"
+                } else {
+                    "Save"
                 })
                 .when(self.show_f8(), |b| {
                     b.child(
-                        div()
-                            .px(px(5.))
-                            .rounded(px(5.))
+                        mono("F8")
                             .text_size(px(11.))
-                            .bg(rgba(0xffffff1e))
-                            .child("F8"),
+                            .line_height(px(17.))
+                            .px(px(4.))
+                            .rounded(px(3.))
+                            .border_1()
+                            .border_color(rgb(0x666666)),
                     )
                 }),
             )
             .child(
-                small("settings", "Recording settings (Ctrl+,)", Icon::Settings).on_click(
-                    cx.listener(|app, _, window, cx| {
-                        app.change_panel(Some(Panel::Recorder), window, cx)
-                    }),
-                ),
+                small("settings", "Recording settings (Ctrl+,)", Icon::Settings)
+                    .ml(px(9.))
+                    .on_click(
+                        cx.listener(|app, _, w, cx| app.change_panel(Some(Panel::Recorder), w, cx)),
+                    ),
             )
-            .when(self.editor.is_some() || self.exporting.is_some(), |r| {
-                r.child(
-                    action("export", "Export MP4", true)
-                        .h(px(38.))
-                        .px(px(17.))
-                        .child(icon(Icon::Download, 16.))
-                        .child(export_text)
-                        .tooltip(hint("Export a separate MP4 in your clips folder (Ctrl+E)"))
-                        .when(!can_export, |b| {
-                            b.opacity(0.65).cursor(CursorStyle::Arrow).tab_stop(false)
-                        })
-                        .when(can_export, |b| {
-                            b.on_click(cx.listener(|app, _, _, cx| app.export(cx)))
-                        }),
-                )
-            })
     }
 
     fn preview(&self, editor: &Editor, cx: &mut Context<Self>) -> Div {
-        let timeline = editor.trim;
-        let path = editor.clip.path.clone();
-        let (caption, stamp) = caption(&editor.clip.name);
-        let metadata = editor.info.as_ref().map(|i| {
-            format!(
-                "{}{} × {}   ·   {:.0} fps{}",
-                stamp.map_or_else(String::new, |s| format!("{s}   ·   ")),
-                i.width,
-                i.height,
-                i.fps,
-                if i.has_audio { "" } else { "   ·   No audio" }
-            )
-        });
-        let mut screen = div()
+        let mut screen = column()
             .relative()
             .flex_1()
+            .min_h(px(0.))
             .min_w(px(0.))
-            .h_full()
-            .rounded(px(20.))
+            .items_center()
+            .justify_center()
             .overflow_hidden()
-            .bg(rgb(0x0a0910));
-        if editor.error.is_some() {
+            .bg(rgb(0x050505));
+        if let Some(reason) = &editor.error {
             screen = screen.child(
                 column()
-                    .size_full()
                     .items_center()
-                    .justify_center()
-                    .gap(px(10.))
-                    .px(px(32.))
-                    .pb(px(20.))
-                    .text_center()
-                    .child(icon(Icon::Alert, 30.).text_color(rgb(ALERT)))
-                    .child(title("Preview unavailable"))
-                    .child(muted(
-                        "This file may be damaged or use an unsupported video format.",
-                    )),
-            );
-        } else if let Some(image) = &editor.frame {
-            screen = screen.child(
-                img(image.clone())
-                    .absolute()
-                    .inset_0()
-                    .size_full()
-                    .object_fit(ObjectFit::Contain)
-                    .rounded(px(20.)),
-            );
-        } else {
-            screen = screen.child(
-                column()
-                    .size_full()
-                    .justify_center()
-                    .items_center()
-                    .gap(px(12.))
-                    .text_color(rgb(MUTED))
-                    .p(px(35.))
-                    .text_center()
-                    .child(icon(Icon::Film, 32.))
-                    .child("Opening clip…"),
-            );
-        }
-        if !editor.playing {
-            screen = screen.child(
-                row()
-                    .absolute()
-                    .bottom_0()
-                    .left_0()
-                    .right_0()
-                    .items_end()
-                    .rounded_b(px(20.))
-                    .bg(gradient(180., 0x0a071500, 0x090612ee))
-                    .pt(px(45.))
-                    .pb(px(17.))
-                    .px(px(19.))
+                    .gap(px(8.))
+                    .px(px(22.))
+                    .max_w(px(540.))
+                    .child(icon(Icon::Alert, 22.).text_color(rgb(ALERT)))
+                    .child(title("Can't preview this clip"))
                     .child(
-                        column()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .gap(px(4.))
-                            .mr(px(150.))
-                            .child(
-                                title(caption.to_owned())
-                                    .text_size(px(17.))
-                                    .truncate()
-                                    .text_color(rgb(0xffffff)),
-                            )
-                            .when_some(metadata, |c, text| {
-                                c.child(
-                                    muted(text)
-                                        .truncate()
-                                        .text_size(px(12.))
-                                        .text_color(rgb(0xe0ddec)),
-                                )
-                            }),
+                        muted("Check that the MP4 is complete and plays on this computer.")
+                            .text_center()
+                            .id("preview-error")
+                            .tooltip(hint(reason.clone())),
                     ),
             );
-        }
-        screen
-            .when(editor.error.is_none(), |s| {
-                s.child(
+        } else if let Some(image) = &editor.frame {
+            screen = screen
+                .child(
+                    img(image.clone())
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .object_fit(ObjectFit::Contain),
+                )
+                .child(
                     div()
                         .id("toggle-preview")
                         .absolute()
                         .inset_0()
                         .cursor_pointer()
                         .on_click(cx.listener(|app, _, _, cx| app.edit(Edit::Play, cx))),
-                )
-            })
-            .child(
-                small("reveal", "Show clip in folder", Icon::Reveal)
-                    .absolute()
-                    .right(px(14.))
-                    .top(px(14.))
-                    .bg(rgba(0x110f1acc))
-                    .text_color(rgb(TEXT))
-                    .on_click(
-                        cx.listener(move |app, _, _, cx| app.open_folder(Some(path.clone()), cx)),
-                    ),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .right(px(16.))
-                    .bottom(px(16.))
-                    .rounded_full()
-                    .bg(rgba(0x0c091cc4))
-                    .px(px(11.))
-                    .py(px(5.))
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!(
-                        "{} / {}",
-                        precise(timeline.position),
-                        clock(timeline.duration)
-                    )),
-            )
+                );
+        } else {
+            screen = screen.child(muted("Opening clip…"));
+        }
+        screen
     }
 
-    fn card(&self, clip: &Clip, cx: &mut Context<Self>) -> Button {
-        let path = clip.path.clone();
-        let image = self.previews.card(clip);
-        let (caption, stamp) = caption(&clip.name);
-        let duration = image.as_ref().map(|(_, d)| *d);
-        column()
-            .id(clip_id("recent", &path))
-            .tab_index(0)
-            .role(Role::Button)
-            .aria_label(clip.name.clone())
-            .relative()
+    fn clips_view(
+        &self,
+        editor: &Editor,
+        sidebar: f32,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        row()
             .flex_1()
             .min_h(px(0.))
-            .rounded(px(19.))
-            .overflow_hidden()
-            .bg(rgb(PANEL))
-            .cursor_pointer()
-            .items_center()
-            .justify_center()
-            .text_color(rgb(MUTED))
-            .child(icon(Icon::Film, 28.))
-            .when_some(image, |c, (frame, _)| {
-                c.child(
-                    img(frame)
-                        .absolute()
-                        .inset_0()
-                        .size_full()
-                        .rounded(px(19.))
-                        .object_fit(ObjectFit::Cover),
-                )
-            })
+            .when(sidebar > 0., |r| r.child(self.sidebar(sidebar, cx)))
             .child(
-                row()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .gap(px(10.))
-                    .px(px(15.))
-                    .pb(px(14.))
-                    .pt(px(38.))
-                    .text_color(rgb(0xffffff))
-                    .bg(gradient(180., 0x0a071500, 0x090612ee))
-                    .rounded_b(px(19.))
-                    .child(
-                        column()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .gap(px(2.))
-                            .child(title(caption.to_owned()).text_size(px(14.)).truncate())
-                            .when_some(stamp, |c, time| {
-                                c.child(
-                                    muted(time)
-                                        .truncate()
-                                        .text_size(px(11.))
-                                        .text_color(rgb(0xe0ddec)),
-                                )
-                            }),
-                    )
-                    .when_some(duration, |label, d| {
-                        label.child(
-                            div()
-                                .text_size(px(12.))
-                                .rounded_full()
-                                .px(px(9.))
-                                .py(px(4.))
-                                .bg(rgba(0x0a071699))
-                                .child(clock(d)),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .id("highlight")
-                    .absolute()
-                    .inset_0()
-                    .rounded(px(19.))
-                    .hover(|s| s.bg(rgba(0xffffff14))),
-            )
-            .focus_visible(|s| s.border_2().border_color(rgb(ACCENT)))
-            .tooltip(hint(clip.name.clone()))
-            .on_click(cx.listener(move |app, _, window, cx| {
-                app.select_path(&path, cx);
-                window.focus(&app.focus, cx);
-            }))
-    }
-
-    fn clips_view(&self, editor: &Editor, compact: bool, cx: &mut Context<Self>) -> Div {
-        let rail = column()
-            .w(relative(0.32))
-            .h_full()
-            .gap(px(12.))
-            .min_h(px(0.))
-            .children(self.recent().map(|clip| self.card(clip, cx)))
-            .when(self.clips.len() < 3, |r| {
-                r.child(self.quick_recorder(compact, cx))
-            });
-        column()
-            .flex_1()
-            .min_h(px(0.))
-            .gap(px(12.))
-            .child(
-                row()
+                column()
+                    .h_full()
                     .flex_1()
-                    .min_h(px(0.))
-                    .gap(px(12.))
+                    .min_w(px(0.))
                     .child(self.preview(editor, cx))
-                    .child(rail),
+                    .child(self.trimmer(editor, compact, cx)),
             )
-            .child(self.trimmer(editor, compact, cx))
     }
 
     fn empty(&self, compact: bool, cx: &mut Context<Self>) -> Div {
         let paused = matches!(self.snapshot.state, State::Paused);
-        let busy = self.scanning || !self.connected;
-        let heading = if busy {
-            "Opening your clips…"
-        } else if paused {
-            "Recording paused"
-        } else if matches!(self.snapshot.state, State::Suspended { .. }) {
-            "Game minimized"
-        } else if self.can_save() {
-            "Your replay is ready"
-        } else {
-            "Ready for your first clip"
-        };
+        let unavailable = self.library_error.is_some();
+        let busy = self.scanning || !self.connected || self.snapshot.saving;
         let trigger = if self.show_f8() {
             "press F8"
         } else {
             "choose Save replay"
         };
-        let action_text = if self.can_save() {
-            "Save replay"
-        } else if paused {
-            "Resume recording"
-        } else {
-            "Choose a window"
-        };
-        let explanation = if paused {
-            "Resume to start buffering games again.".into()
-        } else if let State::Suspended { game } = &self.snapshot.state {
-            format!("Restore {game} to resume buffering.")
-        } else if self.can_save() {
-            format!(
-                "During a game, {trigger} to keep the last {} seconds.",
-                self.snapshot.settings.buffer_seconds
+        let (heading, explanation, label) = if self.snapshot.saving {
+            ("Saving replay…", String::new(), "")
+        } else if busy {
+            ("Opening clips…", String::new(), "")
+        } else if unavailable {
+            (
+                "Clips folder unavailable",
+                self.library_error.clone().unwrap_or_default(),
+                "Change folder",
             )
-        } else if self.snapshot.settings.auto {
-            format!("Open a known game, then {trigger} to save a replay.")
+        } else if let State::Error { .. } = &self.snapshot.state {
+            (
+                "Recording unavailable",
+                "Choose a different window, or check the recorder settings.".into(),
+                "Choose a window",
+            )
+        } else if paused {
+            (
+                "Recording paused",
+                if self.snapshot.manual {
+                    "Resume to record the selected window again."
+                } else if self.detecting_games() {
+                    "Resume recording to start buffering games again."
+                } else {
+                    "Resume and choose a window to record."
+                }
+                .into(),
+                "Resume recording",
+            )
+        } else if let State::Suspended { game } = &self.snapshot.state {
+            (
+                "Game minimized",
+                format!("Restore {game} to resume buffering."),
+                "Choose a window",
+            )
+        } else if self.can_save() {
+            (
+                "Replay ready",
+                format!(
+                    "During a game, {trigger} to keep the last {} seconds.",
+                    self.snapshot.settings.buffer_seconds
+                ),
+                "Save replay",
+            )
+        } else if let State::Starting { game } | State::Recording { game, .. } =
+            &self.snapshot.state
+        {
+            (
+                "Starting replay buffer",
+                format!("Once {game} starts recording, {trigger} to save a clip."),
+                "Choose a window",
+            )
+        } else if self.detecting_games() {
+            (
+                "No clips yet",
+                format!(
+                    "Open a known game, then {trigger} to save the last {} seconds.",
+                    self.snapshot.settings.buffer_seconds
+                ),
+                "Choose a window",
+            )
         } else {
-            format!("Choose the game window to capture, then {trigger} to save a replay.")
+            (
+                "No clips yet",
+                format!("Choose a window, then {trigger} to save."),
+                "Choose a window",
+            )
         };
         row()
             .flex_1()
             .min_h(px(0.))
-            .gap(px(12.))
             .child(
                 column()
                     .flex_1()
                     .h_full()
-                    .rounded(px(22.))
-                    .p(px(28.))
+                    .min_w(px(0.))
+                    .px(px(22.))
                     .items_center()
                     .justify_center()
-                    .bg(gradient(148., 0x302747ff, 0x201d2aff))
-                    .border_1()
-                    .border_color(rgba(0xc7aaff13))
-                    .child(
-                        row()
-                            .size(px(84.))
-                            .justify_center()
-                            .rounded(px(27.))
-                            .bg(rgba(0xb69bff18))
-                            .border_1()
-                            .border_color(rgba(0xb69bff25))
-                            .text_color(rgb(ACCENT))
-                            .child(icon(Icon::Logo, 43.).text_color(rgb(ACCENT))),
-                    )
                     .child(
                         title(heading)
-                            .mt(px(24.))
-                            .text_size(px(25.))
-                            .line_height(px(32.))
+                            .text_size(px(22.))
+                            .line_height(px(29.))
                             .text_center(),
                     )
                     .when(!busy, |c| {
                         c.child(
                             muted(explanation)
-                                .mt(px(10.))
+                                .mt(px(9.))
                                 .text_size(px(14.))
                                 .line_height(px(21.))
-                                .max_w(px(350.))
+                                .max_w(px(320.))
                                 .text_center(),
                         )
                         .child(
                             row()
-                                .mt(px(24.))
+                                .mt(px(22.))
                                 .gap(px(9.))
+                                .child(action("first-clip", label, true).child(label).on_click(
+                                    cx.listener(|app, _, w, cx| {
+                                        if app.library_error.is_some() {
+                                            app.pick_path(false, cx);
+                                        } else if app.can_save() {
+                                            app.send(Command::Save, cx);
+                                        } else if matches!(app.snapshot.state, State::Paused) {
+                                            app.send(Command::Resume, cx);
+                                        } else {
+                                            app.change_panel(Some(Panel::Windows), w, cx);
+                                        }
+                                    }),
+                                ))
                                 .child(
-                                    action("first-clip", action_text, true)
-                                        .h(px(39.))
-                                        .child(icon(
-                                            if self.can_save() {
-                                                Icon::Save
-                                            } else if paused {
-                                                Icon::Play
+                                    action(
+                                        "manage",
+                                        if unavailable { "Retry" } else { "Known games" },
+                                        false,
+                                    )
+                                    .child(if unavailable { "Retry" } else { "Known games" })
+                                    .on_click(cx.listener(
+                                        |app, _, w, cx| {
+                                            if app.library_error.is_some() {
+                                                app.scan(cx);
                                             } else {
-                                                Icon::Window
-                                            },
-                                            17.,
-                                        ))
-                                        .child(action_text)
-                                        .on_click(cx.listener(|app, _, window, cx| {
-                                            if app.can_save() {
-                                                app.send(Command::Save, cx);
-                                            } else if matches!(app.snapshot.state, State::Paused) {
-                                                app.send(Command::Resume, cx);
-                                            } else {
-                                                app.change_panel(Some(Panel::Windows), window, cx);
+                                                app.change_panel(Some(Panel::Games), w, cx);
                                             }
-                                        })),
-                                )
-                                .child(
-                                    action("manage", "Known games", false)
-                                        .h(px(39.))
-                                        .child("Known games")
-                                        .on_click(cx.listener(|app, _, window, cx| {
-                                            app.change_panel(Some(Panel::Games), window, cx)
-                                        })),
+                                        },
+                                    )),
                                 ),
                         )
                     }),
             )
-            .child(
-                column()
-                    .w(relative(0.35))
-                    .min_w(px(284.))
-                    .h_full()
-                    .child(self.quick_recorder(compact, cx)),
-            )
+            .child(self.quick_recorder(compact, cx))
     }
 
     fn banner(&self, message: &str, cx: &mut Context<Self>) -> Button {
         control("warning", message.to_owned())
-            .h(px(38.))
-            .mb(px(12.))
+            .h(px(36.))
             .gap(px(10.))
-            .px(px(15.))
+            .px(px(16.))
             .justify_start()
-            .rounded(px(12.))
-            .bg(rgb(0x423429))
+            .rounded(px(0.))
+            .bg(rgb(HOVER))
             .text_color(rgb(ALERT))
             .tooltip(hint(message.to_owned()))
             .child(icon(Icon::Alert, 16.).text_color(rgb(ALERT)))
@@ -585,14 +460,10 @@ impl Gallery {
                     .child(message.to_owned()),
             )
             .child("Settings")
-            .on_click(
-                cx.listener(|app, _, window, cx| {
-                    app.change_panel(Some(Panel::Recorder), window, cx)
-                }),
-            )
+            .on_click(cx.listener(|app, _, w, cx| app.change_panel(Some(Panel::Recorder), w, cx)))
     }
 
-    fn notice(&self, toast: &Toast, cx: &mut Context<Self>) -> Div {
+    fn notice(&self, toast: &Toast, sidebar: f32, cx: &mut Context<Self>) -> Div {
         let (glyph, color) = if toast.error {
             (Icon::Alert, ALERT)
         } else if toast.file.is_some() {
@@ -602,8 +473,14 @@ impl Gallery {
         };
         row()
             .absolute()
-            .bottom(px(26.))
-            .left_0()
+            .top(px(if self.panel.is_some() {
+                8.
+            } else if self.warning().is_some() {
+                102.
+            } else {
+                66.
+            }))
+            .left(px(if self.panel.is_some() { 0. } else { sidebar }))
             .right_0()
             .justify_center()
             .child(
@@ -611,7 +488,7 @@ impl Gallery {
                     .id("toast")
                     .occlude()
                     .bg(rgb(WELL))
-                    .rounded(px(16.))
+                    .rounded(px(7.))
                     .border_1()
                     .border_color(rgb(BORDER))
                     .shadow_lg()
@@ -663,8 +540,32 @@ impl Gallery {
     // GPUI has painted the drag overlay, particularly on a busy GPU.
     fn finish_drag(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         if event.button == MouseButton::Left && self.drag.is_some() {
-            self.drag_to(event.position.x.into(), cx);
+            self.drag_to(event.position, cx);
             self.release(cx);
+            cx.stop_propagation();
+        }
+    }
+
+    // Let focused volume and replay sliders consume cursor keys first.
+    // Other shortcuts run in capture so Space still controls playback.
+    fn frame_keys(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        if self.panel.is_none()
+            && !mods.alt
+            && !mods.platform
+            && !mods.control
+            && matches!(key, "left" | "right")
+            && self.editor.is_some()
+        {
+            self.edit(
+                Edit::Step {
+                    forward: key == "right",
+                    coarse: mods.shift,
+                },
+                cx,
+            );
+            window.prevent_default();
             cx.stop_propagation();
         }
     }
@@ -706,12 +607,13 @@ impl Gallery {
             }
             match key {
                 "," => self.change_panel(Some(Panel::Recorder), window, cx),
+                "l" => self.change_panel(Some(Panel::Library), window, cx),
                 "o" => self.open_folder(None, cx),
                 "e" => self.export(cx),
                 _ => return,
             }
         } else {
-            if event.is_held && !matches!(key, "left" | "right") {
+            if event.is_held {
                 if key == "space" {
                     window.prevent_default();
                     cx.stop_propagation();
@@ -721,13 +623,6 @@ impl Gallery {
             match key {
                 "f5" => self.scan(cx),
                 "space" => self.edit(Edit::Play, cx),
-                "left" | "right" => self.edit(
-                    Edit::Step {
-                        forward: key == "right",
-                        coarse: mods.shift,
-                    },
-                    cx,
-                ),
                 "i" => self.edit(Edit::Mark(Marker::In), cx),
                 "o" => self.edit(Edit::Mark(Marker::Out), cx),
                 "home" => self.edit(Edit::Start, cx),
@@ -746,19 +641,25 @@ impl Gallery {
 impl Render for Gallery {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = window.viewport_size();
-        let narrow = viewport.width < px(945.);
-        let compact = narrow || viewport.height < px(650.);
-        let padding = if compact { 14. } else { 20. };
-        let mut content = column()
-            .size_full()
-            .px(px(padding))
-            .pb(px(padding))
-            .child(self.header(compact, cx));
-        if let Some(message) = self.warning() {
+        let width = f32::from(viewport.width);
+        let sidebar = if self.editor.is_some() && width >= 948. {
+            (width * 0.235).clamp(265., 318.)
+        } else {
+            0.
+        };
+        let compact = width - sidebar < 766. || viewport.height < px(640.);
+        if self.sidebar_visible != (sidebar > 0.) {
+            self.sidebar_visible = sidebar > 0.;
+            self.request_previews(cx);
+        }
+        let mut content = column().size_full().child(self.header(sidebar, width, cx));
+        if let Some(message) = self.warning()
+            && (self.library_error.is_none() || self.editor.is_some())
+        {
             content = content.child(self.banner(message, cx));
         }
         content = match &self.editor {
-            Some(editor) => content.child(self.clips_view(editor, compact, cx)),
+            Some(editor) => content.child(self.clips_view(editor, sidebar, compact, cx)),
             None => content.child(self.empty(compact, cx)),
         };
         column()
@@ -777,8 +678,9 @@ impl Render for Gallery {
             .text_size(px(13.))
             .line_height(px(19.))
             .text_color(rgb(TEXT))
-            .bg(gradient(123., 0x272338ff, 0x17161eff))
+            .bg(rgb(CANVAS))
             .capture_key_down(cx.listener(Self::keyboard))
+            .on_key_down(cx.listener(Self::frame_keys))
             .capture_any_mouse_up(cx.listener(Self::finish_drag))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::finish_drag))
             .child(content)
@@ -786,62 +688,24 @@ impl Render for Gallery {
                 r.child(self.panel_view(panel, viewport.height.into(), cx))
             })
             .when_some(self.toast.as_ref(), |r, toast| {
-                r.child(self.notice(toast, cx))
+                r.child(self.notice(toast, sidebar, cx))
             })
-            .when(self.drag.is_some(), |r| {
+            .when_some(self.drag.as_ref(), |r, drag| {
                 r.child(
                     div()
                         .id("drag")
                         .absolute()
                         .inset_0()
                         .occlude()
-                        .cursor(CursorStyle::ResizeLeftRight)
+                        .cursor(drag.cursor())
                         .on_mouse_move(cx.listener(|app, e: &MouseMoveEvent, _, cx| {
                             if e.dragging() {
-                                app.drag_to(e.position.x.into(), cx);
+                                app.drag_to(e.position, cx);
                             } else {
                                 app.release(cx);
                             }
                         })),
                 )
             })
-    }
-}
-
-/// Reclip filenames begin with local recording time. Preserve arbitrary MP4
-/// names exactly, including names whose first characters are multibyte UTF-8.
-fn caption(name: &str) -> (&str, Option<String>) {
-    let Some((prefix, game)) = name.split_at_checked(20) else {
-        return (name, None);
-    };
-    let valid = prefix.bytes().enumerate().all(|(i, byte)| match i {
-        4 | 7 | 13 | 16 => byte == b'-',
-        10 | 19 => byte == b' ',
-        _ => byte.is_ascii_digit(),
-    });
-    if !valid || game.is_empty() {
-        return (name, None);
-    }
-    let time = prefix[11..19].replace('-', ":");
-    (game, Some(format!("{time} · {}", &prefix[..10])))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::caption;
-
-    #[test]
-    fn captions_recognize_recordings_and_keep_imported_names() {
-        assert_eq!(
-            caption("2026-12-29 19-08-33 Rocket League (1)"),
-            ("Rocket League (1)", Some("19:08:33 · 2026-12-29".into()))
-        );
-        for name in [
-            "🎮🎲漢字☀️遊戲.mp4",
-            "Any old game name with spaces",
-            "test",
-        ] {
-            assert_eq!(caption(name), (name, None));
-        }
     }
 }

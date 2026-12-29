@@ -75,32 +75,55 @@ impl Timeline {
                 self.end = ms.clamp(self.start + self.frame, self.duration);
                 self.end - self.frame
             }
-            Marker::Head => ms.clamp(self.start, self.end),
+            Marker::Head => ms.min(self.duration),
         };
     }
 
-    pub fn on_last_frame(&self) -> bool {
-        self.position >= self.end.saturating_sub(self.frame)
+    pub fn restart_on_play(&self) -> bool {
+        self.position < self.start || self.position >= self.end.saturating_sub(self.frame)
     }
 
+    /// Paused scrubbing can inspect and recover frames outside the selection.
+    /// Only playback and export are limited by the in and out points.
     pub fn step(&mut self, forward: bool, coarse: bool) {
         if coarse {
             self.position = if forward {
-                self.position.saturating_add(1000).min(self.end)
+                self.position.saturating_add(1000).min(self.duration)
             } else {
-                self.position.saturating_sub(1000).max(self.start)
+                self.position.saturating_sub(1000)
             };
         } else if self.duration > 0 {
-            // Round only at the final conversion. Adding 17 ms each step
-            // would skip an entire frame about once a second at 60 fps.
-            let elapsed = self.position.saturating_sub(self.start);
-            let current = (elapsed as f64 / self.frame_period).round();
-            let next = (current + if forward { 1. } else { -1. }).max(0.);
-            self.position = self
-                .start
-                .saturating_add((next * self.frame_period).round() as u64)
-                .min(self.end);
+            // Keep a signed step count relative to the trim start. Adding
+            // rounded frame durations would drift by a frame per second at 60 fps.
+            let elapsed = self.position as f64 - self.start as f64;
+            let current = (elapsed / self.frame_period).round();
+            let next = current + if forward { 1. } else { -1. };
+            let ms = self.start as f64 + next * self.frame_period;
+            self.position = (ms.round() as u64).min(self.duration);
         }
+    }
+}
+
+/// Choose whole time divisions with room for the labels, independent of FPS.
+/// The recording presets use 5, 10 and 20 second intervals at desktop width.
+pub fn tick_step(duration: u64, compact: bool) -> u64 {
+    let min_step = duration.div_ceil(if compact { 6 } else { 8 });
+    [
+        1, 2, 5, 10, 20, 50, 100, 200, 500, 1_000, 2_000, 5_000, 10_000, 15_000, 20_000, 30_000,
+        60_000, 120_000, 300_000, 600_000, 1_800_000,
+    ]
+    .into_iter()
+    .find(|&step| step >= min_step)
+    .unwrap_or(min_step)
+}
+
+pub fn tick_label(ms: u64, step: u64) -> String {
+    if step < 100 {
+        format!("{}.{:03}", clock(ms), ms % 1000)
+    } else if step < 1000 {
+        format!("{}.{}", clock(ms), ms / 100 % 10)
+    } else {
+        clock(ms)
     }
 }
 
@@ -131,10 +154,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ruler_ticks_stay_readable_for_short_and_long_clips() {
+        assert_eq!(tick_step(12_000, false), 2_000);
+        assert_eq!(tick_step(30_000, true), 5_000);
+        assert_eq!(tick_step(120_000, true), 20_000);
+        assert_eq!(tick_label(90_000, 15_000), "01:30");
+        assert_eq!(tick_label(100, 100), "00:00.1");
+        assert_eq!(tick_label(45, 5), "00:00.045");
+        for duration in [0, 1, 22, 890, 29_011, 150_000, 13_555_000, u64::MAX] {
+            for compact in [true, false] {
+                let step = tick_step(duration, compact);
+                assert!(step > 0);
+                assert!(duration / step <= if compact { 6 } else { 8 });
+            }
+        }
+    }
+
+    #[test]
     fn crossing_handles_keep_a_previewable_frame() {
         for (duration, fps) in [(0, 0.), (3, 30.), (30_000, 60.), (120_000, f64::NAN)] {
             let mut t = Timeline::new(duration, fps);
-            for marker in [Marker::In, Marker::Out, Marker::Head] {
+            for marker in [Marker::In, Marker::Out] {
                 for ms in [10, 0, duration / 2, u64::MAX, duration, 1] {
                     t.apply(marker, ms);
                     assert!(t.start <= t.position && t.position <= t.end);
@@ -165,11 +205,32 @@ mod tests {
         t.step(true, false);
         assert_eq!(t.position, 2517);
         t.step(false, true);
-        assert_eq!(t.position, 2500);
+        assert_eq!(t.position, 1517);
         t.apply(Marker::Head, t.time_at(2.));
-        assert_eq!(t.position, 20_000);
+        assert_eq!(t.position, 30_000);
         t.step(true, false);
-        assert_eq!(t.position, 20_000);
+        assert_eq!(t.position, 30_000);
+    }
+
+    #[test]
+    fn extend_both_edges_by_scrubbing_without_resetting_the_trim() {
+        let mut t = Timeline::new(12_000, 30.);
+        t.apply(Marker::In, 2_000);
+        t.apply(Marker::Out, 10_000);
+        t.apply(Marker::Head, 1_000);
+        assert!(t.restart_on_play());
+        t.step(false, false);
+        assert_eq!(t.position, 967);
+        t.apply(Marker::In, t.position);
+        assert_eq!((t.start, t.end), (967, 10_000));
+        assert!(!t.restart_on_play());
+        t.apply(Marker::Head, 11_000);
+        assert!(t.restart_on_play());
+        t.apply(Marker::Out, t.position);
+        assert_eq!((t.start, t.end), (967, 11_000));
+        t.apply(Marker::Head, 500);
+        t.step(false, true);
+        assert_eq!(t.position, 0);
     }
 
     #[test]
@@ -184,7 +245,7 @@ mod tests {
         }
         assert_eq!(t.position, 0);
         t.apply(Marker::Out, 42_000);
-        assert!(t.on_last_frame());
+        assert!(t.restart_on_play());
     }
 
     #[test]

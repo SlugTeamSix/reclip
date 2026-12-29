@@ -14,18 +14,7 @@ pub fn same(a: &GameWindow, b: &GameWindow) -> bool {
 }
 
 pub fn label(window: &GameWindow) -> String {
-    let exe = &window.exe;
-    if let Some((_, name)) = reclip_core::DEFAULT_GAMES
-        .iter()
-        .find(|(file, _)| file.eq_ignore_ascii_case(exe))
-    {
-        return (*name).to_owned();
-    }
-    if exe.to_ascii_lowercase().ends_with(".exe") {
-        exe[..exe.len() - 4].to_owned()
-    } else {
-        exe.clone()
-    }
+    reclip_core::game_label(&window.exe).to_owned()
 }
 
 impl Desktop {
@@ -85,6 +74,34 @@ mod tests {
     fn filenames_use_stable_game_names_and_never_private_window_titles() {
         assert_eq!(label(&window(1, "Cs2.Exe")), "Counter-Strike 2");
         assert_eq!(label(&window(1, "New game.EXE")), "New game");
+    }
+
+    #[test]
+    fn manual_resume_requires_the_same_process_and_window_even_with_auto_off() {
+        let selected = window(7, "custom.exe");
+        let settings = Settings {
+            auto: false,
+            ..Settings::default()
+        };
+        let mut desktop = Desktop {
+            windows: vec![selected.clone()],
+            ..Default::default()
+        };
+        assert!(
+            desktop
+                .choose(&settings, true, Some(&selected), None)
+                .is_none()
+        );
+        assert_eq!(
+            desktop.choose(&settings, false, Some(&selected), None),
+            Some(&selected)
+        );
+        desktop.windows[0].pid += 1;
+        assert!(
+            desktop
+                .choose(&settings, false, Some(&selected), None)
+                .is_none()
+        );
     }
 
     #[test]

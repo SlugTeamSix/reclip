@@ -221,7 +221,7 @@ unsafe extern "system" fn paint(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             FillRect(dc, &rect, brush);
             DeleteObject(brush);
         };
-        fill(area, 0x1f1718);
+        fill(area, 0x101010);
         let left = (time % 2000) as i32 * (area.right - 68) / 2000;
         fill(
             RECT {
@@ -230,7 +230,7 @@ unsafe extern "system" fn paint(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 top: 0,
                 bottom: area.bottom,
             },
-            0xf05180,
+            0x4785ff,
         );
         // A shifting stripe and elapsed counter make dropped frames visible.
         let title: Vec<u16> = format!("RECLIP     {:02}.{:03} s", time / 1000, time % 1000)
