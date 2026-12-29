@@ -50,6 +50,10 @@ fn exercise(device: &ID3D11Device, hardware: bool) -> Result<()> {
         bitrate: 4_000_000,
     };
     let mut enc = Encoder::new(device, wide, format, hardware)?;
+    assert!(enc.ready_to_start(|| true, &mut |_| panic!(
+        "Unexpected output before first input"
+    ))?);
+    assert!(enc.transform.events.is_none() || enc.credits > 0);
     eprintln!("{:?}", enc.started(hardware));
     let frames = [
         (wide, painted(device, wide, 0xff3154d1)?),

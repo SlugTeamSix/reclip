@@ -44,15 +44,13 @@ fn allocator(
         ensure!(!ptr.is_null(), "Missing DXGI allocator");
         let pool = IMFVideoSampleAllocatorEx::from_raw(ptr);
         pool.SetDirectXManager(manager)?;
-        let attrs = attributes(3)?;
+        // Capture, scaling and encoding share this manager's device. Keep
+        // binding hints, but don't request cross-device shared resources.
+        // A keyed shared texture would require a mutex protocol with the MFT.
+        let attrs = attributes(1)?;
         let mut flags = D3D11_BIND_RENDER_TARGET.0 as u32;
         if let Some(hints) = hints {
             flags |= hints.GetUINT32(&MF_SA_D3D11_BINDFLAGS).unwrap_or_default();
-            for key in [MF_SA_D3D11_SHARED, MF_SA_D3D11_SHARED_WITHOUT_MUTEX] {
-                if let Ok(value) = hints.GetUINT32(&key) {
-                    attrs.SetUINT32(&key, value)?;
-                }
-            }
         }
         attrs.SetUINT32(
             &MF_SA_D3D11_BINDFLAGS,

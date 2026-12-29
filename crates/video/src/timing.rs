@@ -1,10 +1,35 @@
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, ensure};
 
 use crate::EncoderSettings;
 
 pub(crate) const SECOND: u64 = 10_000_000;
+
+/// Wait only at startup. Cancellation or a closed window ends the session,
+/// while a timeout or driver error lets the caller try another encoder.
+pub(crate) fn wait_for_input(
+    timeout: Duration,
+    mut running: impl FnMut() -> bool,
+    mut poll: impl FnMut() -> Result<bool>,
+) -> Result<bool> {
+    let start = Instant::now();
+    while running() {
+        if poll()? {
+            return Ok(running());
+        }
+        let remaining = timeout.saturating_sub(start.elapsed());
+        ensure!(
+            !remaining.is_zero(),
+            "The H.264 encoder did not request input"
+        );
+        std::thread::sleep(remaining.min(Duration::from_millis(5)));
+    }
+    Ok(false)
+}
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Size {
@@ -52,18 +77,20 @@ impl Format {
         // minimum frame size. The video processor fills any bars with black.
         canvas.width = canvas.width.max(128);
         canvas.height = canvas.height.max(128);
+        let (fps, bitrate) = if hardware {
+            (requested.fps, requested.bitrate)
+        } else {
+            (requested.fps.min(30), requested.bitrate.min(5_000_000))
+        };
+        // Spending the whole preset on a tiny capture can use more than
+        // one bit per pixel per frame. A 0.5 bpp ceiling leaves every
+        // standard preset intact, including 720p60 at 20 Mbps.
+        let pixels = u64::from(canvas.width) * u64::from(canvas.height);
+        let ceiling = (pixels * u64::from(fps) / 2).max(100_000);
         Self {
             size: canvas,
-            fps: if hardware {
-                requested.fps
-            } else {
-                requested.fps.min(30)
-            },
-            bitrate: if hardware {
-                requested.bitrate
-            } else {
-                requested.bitrate.min(5_000_000)
-            },
+            fps,
+            bitrate: u64::from(bitrate).min(ceiling) as u32,
         }
     }
 
@@ -166,6 +193,44 @@ mod tests {
     };
 
     #[test]
+    fn startup_polls_for_input_before_capture_begins() {
+        let mut polls = 0;
+        let ready = wait_for_input(
+            Duration::from_secs(2),
+            || true,
+            || {
+                polls += 1;
+                Ok(polls == 2)
+            },
+        )
+        .unwrap();
+        assert!(ready);
+        assert_eq!(polls, 2);
+        // An already queued request needs no sleep.
+        assert!(wait_for_input(Duration::ZERO, || true, || Ok(true)).unwrap());
+    }
+
+    #[test]
+    fn startup_cancellation_is_distinct_from_driver_failure() {
+        assert!(!wait_for_input(Duration::ZERO, || false, || panic!("already stopped")).unwrap());
+        let running = std::cell::Cell::new(true);
+        let ready = wait_for_input(
+            Duration::ZERO,
+            || running.get(),
+            || {
+                running.set(false);
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(!ready);
+        assert!(wait_for_input(Duration::ZERO, || true, || Ok(false)).is_err());
+        let error =
+            wait_for_input(Duration::ZERO, || true, || anyhow::bail!("driver failed")).unwrap_err();
+        assert_eq!(error.to_string(), "driver failed");
+    }
+
+    #[test]
     fn maps_quantized_missing_and_skipped_timestamps_to_capture_qpc() {
         let mut t = Timeline::default();
         let base = 10_234_567_890;
@@ -248,6 +313,62 @@ mod tests {
         let scaled = Format::for_window(small, SETTINGS, true).size;
         assert!(scaled.width <= small.width && scaled.height <= small.height);
         assert_eq!((scaled.width % 2, scaled.height % 2), (0, 0));
+    }
+
+    #[test]
+    fn small_windows_budget_bits_using_the_final_canvas_and_frame_rate() {
+        let game = Size {
+            width: 640,
+            height: 360,
+        };
+        let hardware = Format::for_window(game, SETTINGS, true);
+        assert_eq!(hardware.bitrate, 6_912_000);
+        let fallback = Format::for_window(game, SETTINGS, false);
+        assert_eq!(fallback.bitrate, 3_456_000);
+        let tiny = Format::for_window(
+            Size {
+                width: 8,
+                height: 4,
+            },
+            EncoderSettings { fps: 1, ..SETTINGS },
+            true,
+        );
+        assert_eq!(
+            (tiny.size.width, tiny.size.height, tiny.bitrate),
+            (128, 128, 100_000)
+        );
+        let odd = Format::for_window(
+            Size {
+                width: 855,
+                height: 481,
+            },
+            EncoderSettings {
+                bitrate: 20_000_000,
+                ..SETTINGS
+            },
+            true,
+        );
+        assert_eq!(odd.bitrate, 854 * 480 * 60 / 2);
+    }
+
+    #[test]
+    fn standard_capture_targets_keep_their_bitrates() {
+        for (width, height, fps, bitrate) in [
+            (1280, 720, 30, 5_000_000),
+            (1280, 720, 60, 12_000_000),
+            (1280, 720, 60, 20_000_000),
+            (1920, 1080, 60, 12_000_000),
+            (1920, 1080, 60, 20_000_000),
+            (2560, 1440, 60, 20_000_000),
+        ] {
+            let settings = EncoderSettings {
+                max_height: height,
+                fps,
+                bitrate,
+            };
+            let format = Format::for_window(Size { width, height }, settings, true);
+            assert_eq!(format.bitrate, bitrate);
+        }
     }
 
     #[test]

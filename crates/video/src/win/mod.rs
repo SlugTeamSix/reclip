@@ -95,7 +95,10 @@ pub(super) fn run(
             other => other?,
         };
         let mut cadence = Cadence::new(format.fps);
-        if stop.load(Ordering::Acquire) || !capture.running() {
+        if !encoder.ready_to_start(
+            || !stop.load(Ordering::Acquire) && capture.running(),
+            &mut emit,
+        )? {
             return Ok(());
         }
         capture.start(format.fps)?;

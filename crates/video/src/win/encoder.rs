@@ -2,7 +2,7 @@
 //! exactly one ProcessOutput per METransformHaveOutput. Never block on GetEvent,
 //! even if a driver stops sending events during minimize or device removal.
 
-use std::mem::ManuallyDrop;
+use std::{mem::ManuallyDrop, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use windows::Win32::{Graphics::Direct3D11::ID3D11Device, Media::MediaFoundation::*};
@@ -15,7 +15,7 @@ use super::{
 use crate::{
     Event,
     bitstream::AccessUnits,
-    timing::{Format, SECOND, Size, Timeline},
+    timing::{Format, SECOND, Size, Timeline, wait_for_input},
 };
 
 pub(super) struct Encoder {
@@ -60,6 +60,23 @@ impl Encoder {
             height: self.format.size.height,
             fps: self.format.fps,
         }
+    }
+
+    /// START_OF_STREAM is already sent. Wait for the first asynchronous
+    /// input credit before starting WGC, since a static window may send
+    /// only one frame. Never wait for credits during normal recording.
+    pub fn ready_to_start(
+        &mut self,
+        running: impl Fn() -> bool,
+        emit: &mut impl FnMut(Event),
+    ) -> Result<bool> {
+        if self.transform.events.is_none() {
+            return Ok(running());
+        }
+        wait_for_input(Duration::from_secs(2), running, || {
+            self.pump(emit)?;
+            Ok(self.credits > 0)
+        })
     }
 
     pub fn frame(&mut self, frame: Frame, emit: &mut impl FnMut(Event)) -> Result<()> {

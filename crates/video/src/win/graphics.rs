@@ -260,6 +260,7 @@ impl Scaler {
                 && info.Width == self.output.width
                 && info.Height == self.output.height
                 && info.MipLevels == 1
+                && info.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32 == 0
                 && index < info.ArraySize,
             "Unexpected encoder input texture"
         );
