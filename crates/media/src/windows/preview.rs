@@ -102,13 +102,22 @@ impl Drop for Preview {
     }
 }
 
-/// Reuse both surfaces for the lifetime of this clip. Full-resolution textures
+/// Reuse both surfaces until the display size changes. Full-resolution textures
 /// and the Windows media clock stay entirely inside MediaPlayer.
 struct Surfaces {
     gpu: VideoFrame,
     cpu: VideoFrame,
     width: u32,
     height: u32,
+}
+
+impl Drop for Surfaces {
+    fn drop(&mut self) {
+        // No CopyToAsync is pending. Release the WinRT frame resources now,
+        // including when the viewport shrinks or another clip replaces it.
+        let _ = self.cpu.Close();
+        let _ = self.gpu.Close();
+    }
 }
 
 impl Surfaces {
@@ -218,12 +227,18 @@ pub(crate) fn play(path: &Path, info: &Info, size: (u32, u32), worker: &Worker) 
         flags |= events.take()?;
     }
 
-    let surfaces = Surfaces::new(size).context("Can't create a Direct3D preview")?;
+    // A paused poster may be the only frame this clip ever needs. Allocate
+    // readback surfaces lazily on the first frame from the video server.
+    let mut size = size;
+    let mut surfaces: Option<Surfaces> = None;
     let mut cursor = Playback::new(info.duration_ms);
     let mut frame_available = false;
     let mut next_frame = Instant::now();
     let mut seeking: Option<Instant> = None;
     let mut queued_seek = false;
+    // Desired playback can change while a Windows seek is in flight.
+    // Keep the audio clock paused until the final seek settles.
+    let mut running = false;
     let mut poster_at = Some(next_frame + Duration::from_millis(180));
     let mut last_published = next_frame;
 
@@ -234,15 +249,28 @@ pub(crate) fn play(path: &Path, info: &Info, size: (u32, u32), worker: &Worker) 
         }
         let now = Instant::now();
         let old = cursor;
+        let resize = command.preview_width.map(|width| info.preview_size(width));
         let seek = cursor.apply(command);
+        if let Some(next) = resize
+            && next != size
+        {
+            if !cursor.playing && next.0 > size.0 {
+                // Redraw an enlarged paused image once. A smaller viewport
+                // can reuse the sharper still already held by the gallery.
+                poster_at = Some(now);
+            }
+            size = next;
+            surfaces = None;
+        }
         if old.volume != cursor.volume {
             player.SetVolume(f64::from(cursor.volume))?;
         }
         if old.muted != cursor.muted {
             player.SetIsMuted(cursor.muted)?;
         }
-        if old.playing && !cursor.playing {
+        if running && (!cursor.playing || seek) {
             player.Pause()?;
+            running = false;
         }
         if flags & SOUGHT != 0 || seeking.is_some_and(|until| now >= until) {
             seeking = None;
@@ -261,35 +289,44 @@ pub(crate) fn play(path: &Path, info: &Info, size: (u32, u32), worker: &Worker) 
             seeking = Some(now + SEEK_TIMEOUT);
             poster_at = seeking;
         }
-        if !old.playing && cursor.playing {
-            player.Play()?;
-            next_frame = now;
-        }
         frame_available |= flags & FRAME != 0;
-
-        if cursor.playing && seeking.is_none() {
+        if running {
             let ended = flags & ENDED != 0 && flags & SOUGHT == 0;
             if cursor.advance(millis(session.Position()?), ended) {
+                player.Pause()?;
+                running = false;
                 frame_available = false;
                 if cursor.playing {
+                    // Loop from In. Starting now could play sound beyond Out.
                     session.SetPosition(timespan(cursor.position))?;
-                    player.Play()?;
                     seeking = Some(now + SEEK_TIMEOUT);
-                } else {
-                    player.Pause()?;
+                    poster_at = seeking;
                 }
             }
+        } else if cursor.playing && seeking.is_none() {
+            player.Play()?;
+            running = true;
+            next_frame = now;
         }
 
         let mut frame = None;
         if seeking.is_none() && frame_available && (!cursor.playing || now >= next_frame) {
-            match surfaces.capture(player) {
-                Ok(image) => {
-                    frame = Some(image);
-                    poster_at = None;
+            // Don't pay for a GPU readback we would immediately overwrite
+            // if the UI is still busy. Never skip a seek or a paused poster.
+            if !cursor.playing || !old.playing || flags & SOUGHT != 0 || !worker.frame_pending() {
+                let surfaces = match &surfaces {
+                    Some(existing) => existing,
+                    None => surfaces
+                        .insert(Surfaces::new(size).context("Can't create a Direct3D preview")?),
+                };
+                match surfaces.capture(player) {
+                    Ok(image) => {
+                        frame = Some(image);
+                        poster_at = None;
+                    }
+                    Err(_) if !cursor.playing => poster_at = Some(now),
+                    Err(error) => return Err(error).context("Can't read the decoded video frame"),
                 }
-                Err(_) if !cursor.playing => poster_at = Some(now),
-                Err(error) => return Err(error).context("Can't read the decoded video frame"),
             }
             next_frame = (next_frame + FRAME_PERIOD).max(now + FRAME_PERIOD / 2);
             frame_available = false;

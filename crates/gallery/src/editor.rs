@@ -1,14 +1,35 @@
-use gpui::{Context, Div, ObjectFit, Task, div, img, prelude::*, px, relative, rgb, rgba};
+use std::time::Duration;
+
+use gpui::{Context, Div, ObjectFit, Task, canvas, div, img, prelude::*, px, relative, rgb, rgba};
 use reclip_core::library::Clip;
-use reclip_media::{Info, Player, Quality};
+use reclip_media::{Info, Player};
 
 use crate::{
     Gallery,
+    presets::{size_hint, size_label},
     sliders::{RULER_HEIGHT, Track},
     theme::*,
-    timeline::{Marker, Timeline, file_size, precise, tick_label, tick_step},
+    timeline::{History, Marker, Timeline, precise, tick_label, tick_step},
     workers::{CELLS, Picture, picture},
 };
+
+const PREVIEW_MAX: u32 = 1280;
+
+// Use device pixels so a HiDPI window keeps the same detail. Bound the width
+// by the actual image area (excluding letterboxing), rounded up in 128px
+// increments to avoid replacing textures for small layout changes.
+fn preview_width(width: f32, height: f32, scale: f32, aspect: f32) -> Option<u32> {
+    let displayed = width.min(height * aspect) * scale;
+    if displayed.is_finite() && displayed > 0. {
+        Some(
+            (displayed.ceil() as u32)
+                .clamp(256, PREVIEW_MAX)
+                .next_multiple_of(128),
+        )
+    } else {
+        None
+    }
+}
 
 pub struct Editor {
     pub clip: Clip,
@@ -16,16 +37,19 @@ pub struct Editor {
     pub info: Option<Info>,
     pub error: Option<String>,
     pub trim: Timeline,
+    pub history: History,
     pub playing: bool,
     looping: bool,
     pending_seek: Option<u64>,
     player: Player,
+    preview_width: u32,
+    resize: Option<Task<()>>,
     _watch: Task<()>,
 }
 
 impl Editor {
     pub fn open(clip: Clip, volume: f32, muted: bool, cx: &mut Context<Gallery>) -> Self {
-        let player = Player::open(clip.path.clone(), 1280);
+        let player = Player::open(clip.path.clone(), PREVIEW_MAX);
         player.set_volume(volume);
         player.set_muted(muted);
         let updates = player.notifications();
@@ -44,12 +68,63 @@ impl Editor {
             info: None,
             error: None,
             trim: Timeline::default(),
+            history: History::default(),
             playing: false,
             looping: false,
             pending_seek: None,
             player,
+            preview_width: PREVIEW_MAX,
+            resize: None,
             _watch: watch,
         }
+    }
+
+    pub fn measure_preview(&self, info: &Info, cx: &Context<Gallery>) -> impl IntoElement + use<> {
+        let view = cx.weak_entity();
+        let aspect = info.width as f32 / info.height as f32;
+        let previous = self.preview_width;
+        canvas(
+            move |bounds, window, cx| {
+                let Some(width) = preview_width(
+                    bounds.size.width.into(),
+                    bounds.size.height.into(),
+                    window.scale_factor(),
+                    aspect,
+                ) else {
+                    return;
+                };
+                if previous == width || !window.is_visible() {
+                    return;
+                }
+
+                cx.defer(move |cx| {
+                    let _ = view.update(cx, |gallery, cx| {
+                        let Some(editor) = &mut gallery.editor else {
+                            return;
+                        };
+                        if editor.preview_width == width {
+                            return;
+                        }
+                        editor.preview_width = width;
+                        // Replacing the task cancels the prior timer during a resize.
+                        let quiet = cx.background_executor().timer(Duration::from_millis(180));
+                        editor.resize = Some(cx.spawn(async move |view, cx| {
+                            quiet.await;
+                            let _ = view.update(cx, |app, _| {
+                                if let Some(editor) = &app.editor
+                                    && editor.preview_width == width
+                                {
+                                    editor.player.set_preview_width(width);
+                                }
+                            });
+                        }));
+                    });
+                });
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
     }
 
     fn set_playing(&mut self, playing: bool) {
@@ -93,7 +168,22 @@ pub enum Edit {
     End,
     Loop,
     Reset,
+    Undo,
+    Redo,
     Mute,
+}
+
+fn selection_length(trim: Timeline) -> Button {
+    muted(trim.duration_label())
+        .whitespace_nowrap()
+        .text_size(px(12.))
+        .id("duration")
+        .tooltip(move |w, cx| {
+            hint(format!(
+                "{} ms selected. Drag either end to trim.",
+                trim.length()
+            ))(w, cx)
+        })
 }
 
 impl Gallery {
@@ -158,7 +248,7 @@ impl Gallery {
         let Some(editor) = &mut self.editor else {
             return;
         };
-        if editor.info.is_none() || editor.error.is_some() {
+        if editor.info.is_none() || editor.error.is_some() || self.drag.is_some() {
             return;
         }
         match action {
@@ -182,7 +272,9 @@ impl Gallery {
             }
             Edit::Mark(marker) => {
                 editor.set_playing(false);
-                editor.move_marker(marker, editor.trim.position);
+                let before = editor.trim;
+                editor.move_marker(marker, before.position);
+                editor.history.record(before, editor.trim);
             }
             Edit::Start | Edit::End => {
                 editor.set_playing(false);
@@ -195,7 +287,21 @@ impl Gallery {
             }
             Edit::Reset => {
                 editor.set_playing(false);
+                let before = editor.trim;
                 editor.trim.reset();
+                editor.history.record(before, editor.trim);
+                editor.sync_range();
+                editor.seek();
+            }
+            Edit::Undo | Edit::Redo => {
+                let restored = if matches!(action, Edit::Undo) {
+                    editor.history.undo(editor.trim)
+                } else {
+                    editor.history.redo(editor.trim)
+                };
+                let Some(trim) = restored else { return };
+                editor.set_playing(false);
+                editor.trim = trim;
                 editor.sync_range();
                 editor.seek();
             }
@@ -238,7 +344,6 @@ impl Gallery {
                 .child(muted("Reading video…"));
         };
         let trim = editor.trim;
-        let bytes = self.quality.estimate_bytes(info, trim.start, trim.end);
         let step = |forward: bool, cx: &mut Context<Self>| {
             let (id, label, glyph) = if forward {
                 ("next", "Next frame (→)", Icon::Next)
@@ -269,7 +374,10 @@ impl Gallery {
                         mono(precise(trim.duration))
                             .text_color(rgb(MUTED))
                             .text_size(px(13.)),
-                    ),
+                    )
+                    .when(compact, |r| {
+                        r.child(divider()).child(selection_length(trim))
+                    }),
             )
             .child(step(false, cx))
             .child(
@@ -293,14 +401,14 @@ impl Gallery {
                     .flex_1()
                     .justify_end()
                     .gap(px(5.))
-                    .when(info.has_audio, |r| {
+                    .when(info.has_audio(), |r| {
                         r.child(
                             small(
                                 "mute",
                                 if self.muted {
-                                    "Unmute preview (M)"
+                                    "Unmute preview (M). This only affects playback."
                                 } else {
-                                    "Mute preview (M)"
+                                    "Mute preview (M). To share without sound, select Remove audio in the export menu."
                                 },
                                 if self.muted { Icon::Mute } else { Icon::Volume },
                             )
@@ -331,16 +439,20 @@ impl Gallery {
             .border_color(rgb(BORDER))
             .px(px(if compact { 12. } else { 16. }))
             .flex_shrink_0()
+            .when(info.audio_tracks > 1, |panel| {
+                let plan = self.export_options.estimate(info, trim.start, trim.end);
+                panel.child(self.track_notice(info.audio_tracks, plan, cx))
+            })
             .child(controls)
             .child(self.filmstrip(trim, compact, cx))
-            .child(self.trim_options(trim, compact, bytes, cx))
+            .child(self.trim_options(trim, compact, info, cx))
     }
 
     fn trim_options(
         &self,
         trim: Timeline,
         compact: bool,
-        bytes: u64,
+        info: &Info,
         cx: &mut Context<Self>,
     ) -> Div {
         let marker = |point: Marker, cx: &mut Context<Self>| {
@@ -359,79 +471,67 @@ impl Gallery {
                 .child(mono(precise(pos)))
                 .on_click(cx.listener(move |app, _, _, cx| app.edit(Edit::Mark(point), cx)))
         };
-        let export_text = self.exporting.map_or_else(
-            || "Export MP4".to_owned(),
-            |pct| format!("Exporting {pct}%"),
-        );
-        let modes = row()
-            .w(px(158.))
-            .p(px(3.))
-            .rounded(px(6.))
-            .bg(rgb(WELL))
-            .children(
-                [
-                    (Quality::Source, "Source", "Keep the original dimensions"),
-                    (
-                        Quality::Compact,
-                        "Compact",
-                        "Limit to 720p and 30 fps for a smaller file",
-                    ),
-                ]
-                .into_iter()
-                .map(|(quality, label, help)| {
-                    segment(label, label, self.quality == quality)
-                        .h(px(26.))
-                        .text_size(px(12.))
-                        .tooltip(hint(help))
-                        .child(label)
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            app.quality = quality;
-                            cx.notify();
-                        }))
-                }),
-            );
+        let output = self.export_options.estimate(info, trim.start, trim.end);
+        let ready = self.exporting.is_none() && output.is_some();
+        let export_text = if compact { "Export" } else { "Export MP4" };
         row()
             .h(px(if compact { 54. } else { 62. }))
             .gap(px(if compact { 3. } else { 7. }))
             .child(marker(Marker::In, cx))
             .child(marker(Marker::Out, cx))
             .child(
-                small("reset", "Restore full clip (R)", Icon::Reset)
-                    .on_click(cx.listener(|app, _, _, cx| app.edit(Edit::Reset, cx))),
+                small(
+                    "reset",
+                    "Restore full clip (R) • Undo trim (Ctrl+Z)",
+                    Icon::Reset,
+                )
+                .on_click(cx.listener(|app, _, _, cx| app.edit(Edit::Reset, cx))),
             )
-            .child(divider().mx(px(3.)))
-            .child(
-                muted(format!("{:.2} s", trim.length() as f64 / 1000.))
-                    .whitespace_nowrap()
-                    .text_size(px(12.))
-                    .id("duration")
-                    .tooltip(hint("Selection length. Drag either end to trim.")),
-            )
+            .when(!compact, |r| {
+                r.child(divider().mx(px(3.))).child(selection_length(trim))
+            })
             .child(spacer())
-            .child(modes)
             .child(
-                muted(format!("~{}", file_size(bytes)))
+                column()
+                    .id("export-estimate")
+                    .min_w(px(if compact { 73. } else { 88. }))
+                    .items_center()
+                    .line_height(px(16.))
                     .whitespace_nowrap()
-                    .text_size(px(12.))
-                    .text_center()
-                    .min_w(px(71.)),
+                    .when_some(output, |c, estimate| {
+                        let reclip_media::Estimate {height, fps, ..} = estimate;
+                        let source = info.clone();
+                        let options = self.export_options;
+                        c.tooltip(move |w, cx| hint(size_hint(options, &source, estimate))(w, cx))
+                        .child(div().text_size(px(12.)).child(size_label(estimate)))
+                        .child(muted(format!("{height}p · {fps:.0} fps")).text_size(px(11.)))
+                    })
+                    .when(output.is_none(), |c| {
+                        c.text_size(px(12.))
+                            .text_color(rgb(ALERT))
+                            .child("Trim shorter")
+                            .tooltip(hint("Shorten the selection or choose a larger file size."))
+                    }),
             )
+            .child(self.preset_button(compact, cx))
             .child(
                 action("export", "Export MP4", true)
                     .h(px(34.))
                     .px(px(if compact { 10. } else { 14. }))
-                    .when(self.exporting.is_none(), |b| {
-                        b.child(icon(Icon::Download, 16.).text_color(rgb(CANVAS)))
-                    })
+                    .child(icon(Icon::Download, 16.).text_color(rgb(CANVAS)))
                     .child(export_text)
-                    .tooltip(hint("Export the selection as a separate MP4 (Ctrl+E)"))
-                    .when(self.exporting.is_some(), |b| {
+                    .tooltip(hint(if cfg!(windows) {
+                        "Export selection (Ctrl+E). Shift+click or Ctrl+Shift+E also copies the finished file."
+                    } else {
+                        "Export the selection as a separate MP4 (Ctrl+E)"
+                    }))
+                    .when(!ready, |b| {
                         b.opacity(0.65)
                             .cursor(gpui::CursorStyle::Arrow)
                             .tab_stop(false)
                     })
-                    .when(self.exporting.is_none(), |b| {
-                        b.on_click(cx.listener(|app, _, _, cx| app.export(cx)))
+                    .when(ready, |b| {
+                        b.on_click(cx.listener(|app, event: &gpui::ClickEvent, _, cx| app.export(event.modifiers().shift, cx)))
                     }),
             )
     }
@@ -573,4 +673,21 @@ fn ruler(trim: Timeline, compact: bool) -> Div {
         .flex_shrink_0()
         .children(ticks)
         .children(labels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preview_width;
+
+    #[test]
+    fn preview_limits_respect_letterboxing_scale_and_the_fullscreen_cap() {
+        let wide = 16. / 9.;
+        assert_eq!(preview_width(887., 499., 1., wide), Some(896));
+        assert_eq!(preview_width(683., 280., 1., wide), Some(512));
+        assert_eq!(preview_width(683., 280., 2., wide), Some(1024));
+        assert_eq!(preview_width(887., 499., 1.5, wide), Some(1280));
+        assert_eq!(preview_width(3800., 1960., 1., wide), Some(1280));
+        assert_eq!(preview_width(887., 499., 1., 9. / 16.), Some(384));
+        assert_eq!(preview_width(0., 0., 1., wide), None);
+    }
 }

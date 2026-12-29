@@ -1,6 +1,8 @@
 //! The end time is exclusive. The trim region always covers at least one
 //! frame, even with short clips or when the handles overlap on screen.
 
+use std::collections::VecDeque;
+
 use reclip_core::{MAX_SECONDS, MIN_SECONDS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +20,41 @@ pub struct Timeline {
     pub position: u64,
     frame: u64,
     frame_period: f64,
+}
+
+/// A history belongs to one open clip. Record the original range once per
+/// gesture, even if the user drags a handle across hundreds of frames.
+#[derive(Default)]
+pub struct History {
+    undo: VecDeque<Timeline>,
+    redo: Vec<Timeline>,
+}
+
+impl History {
+    const LIMIT: usize = 20;
+
+    pub fn record(&mut self, before: Timeline, after: Timeline) {
+        if before.start == after.start && before.end == after.end {
+            return;
+        }
+        if self.undo.len() == Self::LIMIT {
+            self.undo.pop_front();
+        }
+        self.undo.push_back(before);
+        self.redo.clear();
+    }
+
+    pub fn undo(&mut self, current: Timeline) -> Option<Timeline> {
+        let previous = self.undo.pop_back()?;
+        self.redo.push(current);
+        Some(previous)
+    }
+
+    pub fn redo(&mut self, current: Timeline) -> Option<Timeline> {
+        let next = self.redo.pop()?;
+        self.undo.push_back(current);
+        Some(next)
+    }
 }
 
 impl Timeline {
@@ -39,6 +76,16 @@ impl Timeline {
 
     pub fn length(&self) -> u64 {
         self.end - self.start
+    }
+
+    /// Use the same hundredths shown on the two handles so their displayed
+    /// difference agrees with the duration. Export keeps millisecond precision.
+    pub fn duration_label(&self) -> String {
+        let ticks = self.end / 10 - self.start / 10;
+        if ticks == 0 && self.length() != 0 {
+            return "<0.01 s".into();
+        }
+        format!("{}.{:02} s", ticks / 100, ticks % 100)
     }
 
     pub fn fraction(&self, ms: u64) -> f32 {
@@ -154,6 +201,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn undo_a_whole_drag_and_branch_after_a_reset() {
+        let mut history = History::default();
+        let mut trim = Timeline::new(20_000, 60.);
+        trim.apply(Marker::Head, 5010);
+        let before = trim;
+        for start in 100..5100 {
+            trim.apply(Marker::In, start);
+        }
+        history.record(before, trim);
+        trim = history.undo(trim).unwrap();
+        assert_eq!((trim.start, trim.position), (0, 5010));
+        assert!(history.undo(trim).is_none());
+        let old = trim;
+        trim.apply(Marker::Head, 2000);
+        history.record(old, trim);
+        trim = history.redo(trim).unwrap();
+        assert_eq!((trim.start, trim.position), (5099, 5099));
+        let before = trim;
+        trim.reset();
+        history.record(before, trim);
+        trim = history.undo(trim).unwrap();
+        assert_eq!(trim.start, before.start);
+        trim.apply(Marker::Out, 8000);
+        history.record(before, trim);
+        assert!(history.redo(trim).is_none());
+    }
+
+    #[test]
+    fn trim_history_stays_bounded() {
+        let mut history = History::default();
+        let mut current = Timeline::new(15_000, 30.);
+        for start in 1..=100 {
+            let before = current;
+            current.apply(Marker::In, start);
+            history.record(before, current);
+        }
+        while let Some(previous) = history.undo(current) {
+            current = previous;
+        }
+        assert_eq!(current.start, 100 - History::LIMIT as u64);
+        while let Some(next) = history.redo(current) {
+            current = next;
+        }
+        assert_eq!(current.start, 100);
+    }
+
+    #[test]
     fn ruler_ticks_stay_readable_for_short_and_long_clips() {
         assert_eq!(tick_step(12_000, false), 2_000);
         assert_eq!(tick_step(30_000, true), 5_000);
@@ -246,6 +340,19 @@ mod tests {
         assert_eq!(t.position, 0);
         t.apply(Marker::Out, 42_000);
         assert!(t.restart_on_play());
+    }
+
+    #[test]
+    fn displayed_selection_matches_the_handles_without_moving_the_cut() {
+        let mut trim = Timeline::new(30_000, 60.);
+        trim.end = 2_289;
+        assert_eq!(precise(trim.end), "00:02.28");
+        assert_eq!(trim.duration_label(), "2.28 s");
+        trim.start = 1_019;
+        trim.end = 2_280;
+        assert_eq!(trim.duration_label(), "1.27 s");
+        assert_eq!(trim.length(), 1_261);
+        assert_eq!(Timeline::new(8, 120.).duration_label(), "<0.01 s");
     }
 
     #[test]

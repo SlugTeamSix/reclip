@@ -192,9 +192,12 @@ impl Gallery {
             let r = {
                 let file = path.clone();
                 r.child(
-                    small(clip_id("copy", &path), "Copy MP4 file", Icon::CopyFile).on_click(
-                        cx.listener(move |app, _, _, cx| app.copy_file(file.clone(), cx)),
-                    ),
+                    small(
+                        clip_id("copy", &path),
+                        "Copy the original MP4 with all audio tracks",
+                        Icon::CopyFile,
+                    )
+                    .on_click(cx.listener(move |app, _, _, cx| app.copy_file(file.clone(), cx))),
                 )
             };
             r.child(

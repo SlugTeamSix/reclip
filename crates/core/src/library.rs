@@ -14,6 +14,34 @@ pub struct Clip {
     pub bytes: u64,
 }
 
+impl Clip {
+    /// Check that the file still matches the gallery entry. Keep this handle
+    /// alive during export so Windows also blocks writes and replacement
+    /// between a metadata read, the render, and any size-limit retry.
+    pub fn open_for_export(&self) -> io::Result<fs::File> {
+        let mut options = fs::File::options();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 1;
+            options.share_mode(FILE_SHARE_READ);
+        }
+        let file = options.open(&self.path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file()
+            || meta.len() != self.bytes
+            || meta.modified().unwrap_or(SystemTime::UNIX_EPOCH) != self.modified
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The clip changed since it was opened",
+            ));
+        }
+        Ok(file)
+    }
+}
+
 pub fn scan(folder: &Path) -> io::Result<Vec<Clip>> {
     let mut clips = Vec::new();
     for entry in fs::read_dir(folder)?.flatten() {
@@ -91,6 +119,28 @@ fn spawn(command: &mut Command) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exporting_a_changed_clip_requires_a_refresh() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("fixture.mp4");
+        fs::write(&path, b"old video").unwrap();
+        let clip = scan(folder.path()).unwrap().pop().unwrap();
+        let lock = clip.open_for_export().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"old video");
+        #[cfg(windows)]
+        {
+            assert!(fs::write(&path, b"modified").is_err());
+            assert!(fs::remove_file(&path).is_err());
+        }
+        drop(lock);
+        let mut stale = clip.clone();
+        stale.modified = SystemTime::UNIX_EPOCH;
+        assert!(stale.open_for_export().is_err());
+        fs::write(&path, b"different video").unwrap();
+        assert!(clip.open_for_export().is_err());
+        assert!(scan(folder.path()).unwrap()[0].open_for_export().is_ok());
+    }
 
     #[test]
     fn gallery_ignores_unpublished_and_empty_files() {

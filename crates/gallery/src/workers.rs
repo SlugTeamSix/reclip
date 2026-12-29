@@ -9,7 +9,7 @@ use std::{
 use async_channel::{Receiver, Sender, bounded};
 use gpui::{App, RenderImage};
 use reclip_core::{Command, Snapshot, library::Clip};
-use reclip_media::{Frame, Quality, card, export, thumbnails};
+use reclip_media::{ExportControl, ExportOptions, Frame, card, thumbnails};
 
 pub const CELLS: u64 = 12;
 pub type Picture = Arc<RenderImage>;
@@ -110,6 +110,7 @@ pub struct Previews {
     wanted: Vec<Request>,
     cache: Vec<Response>,
     busy: bool,
+    visible: bool,
     requests: Sender<Request>,
     pub results: Receiver<Response>,
 }
@@ -131,6 +132,7 @@ impl Previews {
             wanted: vec![],
             cache: vec![],
             busy: false,
+            visible: true,
             requests,
             results,
         })
@@ -153,8 +155,16 @@ impl Previews {
         self.schedule();
     }
 
+    /// Let one in-flight request finish, then keep the cache warm until
+    /// the window is visible again. New saves can still change the wanted set.
+    pub fn set_visible(&mut self, visible: bool) {
+        self.visible = visible;
+        self.schedule();
+    }
+
     fn schedule(&mut self) {
-        if !self.busy
+        if self.visible
+            && !self.busy
             && let Some(request) = self
                 .wanted
                 .iter()
@@ -192,24 +202,45 @@ impl Previews {
 
 pub enum Export {
     Progress(u8),
-    Done(Result<PathBuf, String>),
+    Cancelled,
+    Done(Result<(PathBuf, Option<u64>), String>),
 }
 
 pub fn export_clip(
-    source: PathBuf,
+    source: Clip,
     folder: PathBuf,
     start: u64,
     end: u64,
-    quality: Quality,
+    options: ExportOptions,
+    control: Arc<ExportControl>,
 ) -> io::Result<Receiver<Export>> {
     let (post, receive) = bounded(1);
     thread::Builder::new()
         .name("mp4-export".into())
         .spawn(move || {
-            let result = export(&source, &folder, start, end, quality, |pct| {
+            let _source_guard = match source.open_for_export() {
+                Ok(file) => file,
+                Err(err) => {
+                    let _ = post.force_send(Export::Done(Err(format!(
+                        "Can't export this clip. Refresh with F5 and try again. {err}"
+                    ))));
+                    return;
+                }
+            };
+            let result = control.export(&source.path, &folder, start, end, options, |pct| {
                 let _ = post.force_send(Export::Progress(pct));
             });
-            let _ = post.force_send(Export::Done(result.map_err(|err| format!("{err:#}"))));
+            if control.cancelled() {
+                let _ = post.force_send(Export::Cancelled);
+                return;
+            }
+            // Metadata may live on a slow or network-mounted clips folder.
+            // A failed size lookup should not turn a finished export into an error.
+            let done = result.map(|path| {
+                let bytes = path.metadata().ok().map(|m| m.len());
+                (path, bytes)
+            });
+            let _ = post.force_send(Export::Done(done.map_err(|err| format!("{err:#}"))));
         })?;
     Ok(receive)
 }
@@ -238,6 +269,7 @@ mod tests {
             wanted: vec![request("active"), request("old")],
             cache: vec![],
             busy: false,
+            visible: true,
             requests,
             results: bounded(1).1,
         };
@@ -246,7 +278,10 @@ mod tests {
         previews.wanted = vec![request("active"), request("new")];
         previews.schedule();
         assert!(queue.is_empty());
+        previews.set_visible(false);
         previews.accept(done("active"));
+        assert!(queue.is_empty());
+        previews.set_visible(true);
         assert_eq!(queue.try_recv().unwrap(), request("new"));
         previews.wanted.clear();
         previews.accept(done("new"));

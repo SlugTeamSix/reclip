@@ -118,7 +118,15 @@ mod tests {
             r#"{"buffer_seconds":250,"games":["GAME.Exe","game.exe"]}"#,
         )
         .unwrap();
-        let pref = load(&path).unwrap();
+        let mut pref = load(&path).unwrap();
+        assert_eq!(pref.settings.save_key, reclip_core::SaveKey::F8);
+        for key in reclip_core::SaveKey::ALL {
+            pref.settings.save_key = key;
+            store(&path, &pref).unwrap();
+            assert_eq!(load(&path).unwrap(), pref);
+        }
+        fs::write(&path, r#"{"save_key":"F12"}"#).unwrap();
+        assert!(load(&path).is_err());
         assert_eq!(pref.settings.buffer_seconds, 120);
         assert_eq!(pref.settings.games, ["GAME.Exe"]);
         for name in [

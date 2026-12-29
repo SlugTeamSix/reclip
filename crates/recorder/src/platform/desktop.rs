@@ -107,8 +107,16 @@ unsafe extern "system" fn collect(hwnd: HWND, context: LPARAM) -> i32 {
 pub fn desktop(filter: Option<&[String]>) -> io::Result<Desktop> {
     let mut processes = process_names()?;
     if let Some(games) = filter {
-        // A hidden gallery doesn't need other applications' window titles.
+        // Only the open window picker needs unrelated application titles.
         processes.retain(|_, image| games.iter().any(|game| game.eq_ignore_ascii_case(image)));
+        if processes.is_empty() {
+            // The controller still needs the foreground for its cheap change
+            // check, but no window can match this set of executables.
+            return Ok(Desktop {
+                foreground: unsafe { GetForegroundWindow() as u64 },
+                ..Default::default()
+            });
+        }
     }
     let mut inventory = Inventory {
         processes,
@@ -127,16 +135,18 @@ pub fn desktop(filter: Option<&[String]>) -> io::Result<Desktop> {
     }
 }
 
-pub fn unchanged(foreground: u64, active: Option<&GameWindow>) -> bool {
+pub fn unchanged(foreground: u64, target: Option<(&GameWindow, bool)>) -> bool {
     unsafe {
         if GetForegroundWindow() as u64 != foreground {
             return false;
         }
-        if let Some(window) = active {
+        if let Some((window, minimized)) = target {
             let hwnd = window.hwnd as HWND;
             let mut pid = 0;
             GetWindowThreadProcessId(hwnd, &mut pid);
-            return pid == window.pid && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0;
+            return pid == window.pid
+                && IsWindowVisible(hwnd) != 0
+                && (IsIconic(hwnd) != 0) == minimized;
         }
     }
     true
@@ -162,5 +172,58 @@ pub fn focus_gallery(pid: u32) {
     }
     unsafe {
         EnumWindows(Some(focus), pid as LPARAM);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr::null_mut;
+    use windows_sys::core::w;
+
+    #[test]
+    #[ignore = "opens a window on an interactive test desktop"]
+    fn restore_invalidates_cached_window() {
+        // SAFETY: The class is a system class, the HWND is owned by this
+        // thread, and each test reads the current foreground just before use.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("Reclip visibility test"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                640,
+                480,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            let mut game = GameWindow {
+                hwnd: hwnd as u64,
+                pid: std::process::id(),
+                title: String::new(),
+                exe: String::new(),
+            };
+            let cached = |window: &GameWindow, minimized| {
+                unchanged(GetForegroundWindow() as u64, Some((window, minimized)))
+            };
+            assert!(cached(&game, false));
+            assert!(!cached(&game, true));
+            ShowWindow(hwnd, SW_MINIMIZE);
+            assert!(cached(&game, true));
+            assert!(!cached(&game, false));
+            ShowWindow(hwnd, SW_RESTORE);
+            assert!(cached(&game, false));
+            assert!(!cached(&game, true));
+            game.pid += 1;
+            assert!(!cached(&game, false));
+            game.pid -= 1;
+            DestroyWindow(hwnd);
+            assert!(!cached(&game, false));
+        }
     }
 }

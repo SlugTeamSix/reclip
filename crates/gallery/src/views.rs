@@ -31,6 +31,9 @@ impl Gallery {
             State::Idle => (MUTED, "Choose a window".into()),
             State::Error { .. } => (ALERT, "Recorder error".into()),
             State::Starting { game } => (ACCENT, format!("Starting {game}")),
+            State::Recording { game, .. } if snapshot.buffered_ms == 0 => {
+                (ALERT, format!("Waiting for frames · {game}"))
+            }
             State::Recording { game, .. } => {
                 let buffered = (snapshot.buffered_ms / 1000).min(u64::from(seconds));
                 let time = if buffered < u64::from(seconds) {
@@ -43,33 +46,25 @@ impl Gallery {
         }
     }
 
-    fn show_f8(&self) -> bool {
-        self.snapshot.hotkey_registered
-            || !matches!(
-                self.snapshot.state,
-                State::Starting { .. } | State::Recording { .. }
-            )
-    }
-
     pub fn warning(&self) -> Option<&str> {
         if let Some(message) = &self.library_error {
             return Some(message);
         }
         if let State::Error { message } = &self.snapshot.state {
             Some(message)
-        } else if let Some(warning) = self.snapshot.warning.as_deref() {
-            Some(warning)
-        } else if self.connected && !self.show_f8() {
-            Some("F8 is unavailable. Use Save replay in the gallery or tray.")
         } else {
-            None
+            self.snapshot.warning.as_deref()
         }
     }
 
     fn header(&self, sidebar: f32, width: f32, cx: &mut Context<Self>) -> Div {
         let (color, status) = self.status();
         let wide = sidebar > 0.;
-        let clip = self.editor.as_ref().map(|e| &e.clip);
+        let clip = self
+            .editor
+            .as_ref()
+            .filter(|_| self.exporting.is_none())
+            .map(|e| &e.clip);
         let video = self.editor.as_ref().and_then(|e| e.info.as_ref());
         let saving = self.snapshot.saving;
         row()
@@ -130,6 +125,36 @@ impl Gallery {
                     .pl(px(18.))
                     .pr(px(10.))
                     .gap(px(12.))
+                    .when_some(self.exporting.as_ref(), |r, task| {
+                        let stopping = task.control.cancelled();
+                        let finishing = task.control.publishing();
+                        let status = if stopping {
+                            "Cancelling…".to_owned()
+                        } else if finishing {
+                            "Finishing…".to_owned()
+                        } else {
+                            format!("Exporting {}%", task.percent)
+                        };
+                        r.child(title(status).whitespace_nowrap().flex_shrink_0())
+                            .when(wide, |r| {
+                                r.child(muted(task.name.clone()).truncate().min_w(px(0.)))
+                            })
+                            .when(!stopping && !finishing, |r| {
+                                r.child(
+                                    action("cancel-export", "Cancel export", false)
+                                        .h(px(30.))
+                                        .px(px(10.))
+                                        .child("Cancel")
+                                        .tooltip(hint(format!("Cancel export of {}", task.name)))
+                                        .on_click(cx.listener(|app, _, _, cx| {
+                                            if let Some(task) = &app.exporting {
+                                                task.control.cancel();
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                            })
+                    })
                     .when_some(clip, |r, clip| {
                         r.child(
                             title(caption(&clip.name).0.to_owned())
@@ -139,32 +164,37 @@ impl Gallery {
                                 .tooltip(hint(clip.name.clone())),
                         )
                     })
-                    .when(wide && width - sidebar >= 766., |r| {
-                        r.when_some(video, |r, v| {
-                            r.child(
-                                muted(format!(
-                                    "{} × {}   ·   {:.0} fps{}",
-                                    v.width,
-                                    v.height,
-                                    v.fps,
-                                    if v.has_audio { "" } else { "   ·   Silent" }
-                                ))
-                                .text_size(px(12.))
-                                .flex_shrink_0()
-                                .whitespace_nowrap(),
-                            )
-                        })
-                    }),
+                    .when(
+                        wide && width - sidebar >= 766. && self.exporting.is_none(),
+                        |r| {
+                            r.when_some(video, |r, v| {
+                                r.child(
+                                    muted(format!(
+                                        "{} × {}   ·   {:.0} fps{}",
+                                        v.width,
+                                        v.height,
+                                        v.fps,
+                                        if v.has_audio() { "" } else { "   ·   Silent" }
+                                    ))
+                                    .text_size(px(12.))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap(),
+                                )
+                            })
+                        },
+                    ),
             )
             .child(
                 control("status", status.clone())
                     .h(px(32.))
                     .px(px(9.))
                     .mr(px(6.))
-                    .max_w(px(if wide && width - sidebar >= 766. {
+                    .max_w(px(if width - sidebar >= 766. {
                         229.
-                    } else {
+                    } else if self.exporting.is_some() {
                         154.
+                    } else {
+                        180.
                     }))
                     .text_color(rgb(MUTED))
                     .hover(|s| s.bg(rgb(HOVER)))
@@ -207,9 +237,9 @@ impl Gallery {
                 } else {
                     "Save"
                 })
-                .when(self.show_f8(), |b| {
+                .when_some(self.snapshot.visible_key(), |b, key| {
                     b.child(
-                        mono("F8")
+                        mono(key)
                             .text_size(px(11.))
                             .line_height(px(17.))
                             .px(px(4.))
@@ -238,6 +268,9 @@ impl Gallery {
             .justify_center()
             .overflow_hidden()
             .bg(rgb(0x050505));
+        if let Some(info) = &editor.info {
+            screen = screen.child(editor.measure_preview(info, cx));
+        }
         if let Some(reason) = &editor.error {
             screen = screen.child(
                 column()
@@ -302,11 +335,10 @@ impl Gallery {
         let paused = matches!(self.snapshot.state, State::Paused);
         let unavailable = self.library_error.is_some();
         let busy = self.scanning || !self.connected || self.snapshot.saving;
-        let trigger = if self.show_f8() {
-            "press F8"
-        } else {
-            "choose Save replay"
-        };
+        let trigger = self
+            .snapshot
+            .visible_key()
+            .map_or_else(|| "choose Save replay".into(), |key| format!("press {key}"));
         let (heading, explanation, label) = if self.snapshot.saving {
             ("Saving replay…", String::new(), "")
         } else if busy {
@@ -460,7 +492,14 @@ impl Gallery {
                     .child(message.to_owned()),
             )
             .child("Settings")
-            .on_click(cx.listener(|app, _, w, cx| app.change_panel(Some(Panel::Recorder), w, cx)))
+            .on_click(cx.listener(|app, _, w, cx| {
+                let panel = if app.snapshot.shortcut_conflict() && app.library_error.is_none() {
+                    Panel::Shortcuts
+                } else {
+                    Panel::Recorder
+                };
+                app.change_panel(Some(panel), w, cx)
+            }))
     }
 
     fn notice(&self, toast: &Toast, sidebar: f32, cx: &mut Context<Self>) -> Div {
@@ -576,8 +615,9 @@ impl Gallery {
         if mods.alt || mods.platform {
             return;
         }
-        if key == "tab" {
-            if mods.shift {
+        let arrows = self.panel == Some(Panel::Export) && matches!(key, "up" | "down");
+        if key == "tab" || arrows {
+            if (key == "tab" && mods.shift) || key == "up" {
                 window.focus_prev(cx);
             } else {
                 window.focus_next(cx);
@@ -609,7 +649,10 @@ impl Gallery {
                 "," => self.change_panel(Some(Panel::Recorder), window, cx),
                 "l" => self.change_panel(Some(Panel::Library), window, cx),
                 "o" => self.open_folder(None, cx),
-                "e" => self.export(cx),
+                "e" => self.export(mods.shift, cx),
+                "z" if mods.shift => self.edit(Edit::Redo, cx),
+                "z" => self.edit(Edit::Undo, cx),
+                "y" => self.edit(Edit::Redo, cx),
                 _ => return,
             }
         } else {
@@ -621,6 +664,7 @@ impl Gallery {
                 return;
             }
             match key {
+                "f1" => self.change_panel(Some(Panel::Shortcuts), window, cx),
                 "f5" => self.scan(cx),
                 "space" => self.edit(Edit::Play, cx),
                 "i" => self.edit(Edit::Mark(Marker::In), cx),

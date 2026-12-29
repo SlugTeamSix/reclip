@@ -7,10 +7,10 @@ use std::{
 };
 
 use reclip_core::{MAX_SECONDS, MIN_SECONDS};
+pub use reclip_core::{PCM_FRAME, SAMPLE_RATE};
 
 pub const SECOND: u64 = 10_000_000; // QPC ticks in 100 ns units
-pub const SAMPLE_RATE: u32 = 48_000;
-pub const PCM_FRAME: usize = 4; // interleaved stereo, signed 16-bit little endian
+pub const AUDIO_JITTER_FRAMES: usize = SAMPLE_RATE as usize / 500; // 2 ms
 const FRAME_GAP: Duration = Duration::from_secs(3);
 const KEY_SLACK: u64 = 3 * SECOND;
 const VIDEO_BYTES: usize = 352 * 1024 * 1024;
@@ -76,10 +76,14 @@ pub struct Replay {
 
 impl Replay {
     pub fn new(seconds: u32) -> Self {
+        Self::empty(span(seconds))
+    }
+
+    fn empty(span: u64) -> Self {
         Self {
             width: 0,
             height: 0,
-            span: span(seconds),
+            span,
             received: None,
             groups: VecDeque::new(),
             video_bytes: 0,
@@ -107,10 +111,12 @@ impl Replay {
     }
 
     pub fn push_picture(&mut self, picture: Picture) {
+        let stale = self.stale();
         if self.width == 0
             || self.height == 0
+            || (stale && !picture.key)
             || picture.data.is_empty()
-            || picture.data.len() > VIDEO_BYTES
+            || picture.data.capacity() > VIDEO_BYTES
             || self.last().is_some_and(|last| last.pts >= picture.pts)
         {
             return;
@@ -126,7 +132,7 @@ impl Replay {
                 .groups
                 .back()
                 .is_some_and(|group| picture.parameters() != group.pictures[0].parameters());
-        if gap || changed || self.stale() {
+        if gap || changed || stale {
             self.start(self.width, self.height);
         }
         if picture.key {
@@ -140,8 +146,10 @@ impl Replay {
         if let Some(group) = self.groups.back_mut() {
             self.received = Some(Instant::now());
             self.video_count += 1;
-            self.video_bytes += picture.data.len();
-            group.bytes += picture.data.len();
+            // Count retained allocations, including any spare capacity left
+            // by the encoder, against the hard memory limits.
+            self.video_bytes += picture.data.capacity();
+            group.bytes += picture.data.capacity();
             group.pictures.push(Arc::new(picture));
             self.prune();
         }
@@ -150,13 +158,13 @@ impl Replay {
     pub fn push_sound(&mut self, sound: Sound) {
         if self.stale()
             || sound.pcm.is_empty()
-            || sound.pcm.len() > AUDIO_BYTES
+            || sound.pcm.capacity() > AUDIO_BYTES
             || !sound.pcm.len().is_multiple_of(PCM_FRAME)
             || self.sounds.back().is_some_and(|last| last.pts >= sound.pts)
         {
             return;
         }
-        self.audio_bytes += sound.pcm.len();
+        self.audio_bytes += sound.pcm.capacity();
         self.sounds.push_back(Arc::new(sound));
         self.prune_audio();
     }
@@ -193,8 +201,11 @@ impl Replay {
 
     fn prune_audio(&mut self) {
         let newest = self.sounds.back().map_or(0, |a| a.pts);
+        // Keep just enough preroll to cover a packet crossing the first IDR.
+        // An encoder that never produces one cannot build a full PCM history.
+        let history = if self.groups.is_empty() { 0 } else { self.span };
         let cutoff = newest
-            .saturating_sub(self.span + KEY_SLACK)
+            .saturating_sub(history + KEY_SLACK)
             .max(self.groups.front().map_or(0, |g| g.start));
         while self.sounds.front().is_some_and(|a| a.end() <= cutoff)
             || self.audio_bytes > AUDIO_BYTES
@@ -203,12 +214,28 @@ impl Replay {
             let Some(sound) = self.sounds.pop_front() else {
                 break;
             };
-            self.audio_bytes -= sound.pcm.len();
+            self.audio_bytes -= sound.pcm.capacity();
         }
     }
 
     pub fn stale(&self) -> bool {
         self.received.is_some_and(|last| last.elapsed() > FRAME_GAP)
+    }
+
+    /// Give the controller ownership of unusable packets so it can drop them
+    /// outside the replay lock. Keep the stale warning and reject audio and
+    /// delta frames until a new keyframe arrives.
+    pub fn take_stale(&mut self) -> Option<Self> {
+        if !self.stale() || (self.groups.is_empty() && self.sounds.is_empty()) {
+            return None;
+        }
+        let empty = Self {
+            width: self.width,
+            height: self.height,
+            received: self.received,
+            ..Self::empty(self.span)
+        };
+        Some(std::mem::replace(self, empty))
     }
 
     pub fn buffered_ms(&self) -> u64 {
@@ -297,6 +324,26 @@ mod tests {
     }
 
     #[test]
+    fn counts_spare_capacity_and_releases_it_when_pruning() {
+        let mut replay = Replay::new(20);
+        replay.start(1280, 720);
+        let mut first = frame(0, true);
+        first.data.reserve(4096);
+        let retained = first.data.capacity();
+        replay.push_picture(first);
+        let mut pcm = Vec::with_capacity(4096);
+        pcm.extend_from_slice(&[1; 4]);
+        let audio = pcm.capacity();
+        replay.push_sound(Sound { pts: 0, pcm });
+        assert_eq!((replay.video_bytes, replay.audio_bytes), (retained, audio));
+        for n in 1..=209 {
+            replay.push_picture(frame(n, n % 10 == 0));
+        }
+        assert_eq!(replay.buffered_ms(), 20_000);
+        assert_eq!((replay.video_bytes, replay.audio_bytes), (200 * 16, 0));
+    }
+
+    #[test]
     fn lost_keyframes_and_non_monotonic_times_never_create_invalid_snapshots() {
         let mut replay = Replay::new(20);
         replay.start(1280, 720);
@@ -345,6 +392,62 @@ mod tests {
         assert_eq!(replay.buffered_ms(), 100);
         replay.push_picture(frame(99, true));
         assert_eq!(replay.snapshot().unwrap().pictures.len(), 1);
+    }
+
+    #[test]
+    fn stale_history_is_detached_once_without_breaking_pending_saves() {
+        let mut replay = Replay::new(120);
+        replay.start(1280, 720);
+        replay.push_picture(frame(0, true));
+        replay.push_sound(Sound {
+            pts: 0,
+            pcm: vec![1; 480 * PCM_FRAME],
+        });
+        let pending = replay.snapshot().unwrap();
+        assert!(replay.take_stale().is_none());
+        replay.received = Some(Instant::now() - Duration::from_secs(4));
+        let expired = replay.take_stale().unwrap();
+        assert_eq!(
+            (replay.video_bytes, replay.video_count, replay.audio_bytes),
+            (0, 0, 0)
+        );
+        assert!(replay.groups.is_empty() && replay.sounds.is_empty());
+        assert!(replay.take_stale().is_none());
+        assert_eq!(Arc::strong_count(&pending.pictures[0]), 2);
+        drop(expired);
+        assert_eq!(Arc::strong_count(&pending.pictures[0]), 1);
+        assert_eq!(Arc::strong_count(&pending.sounds[0]), 1);
+        assert_eq!(pending.sounds[0].pcm[0], 1);
+        replay.push_picture(frame(40, false));
+        replay.push_sound(Sound {
+            pts: 4 * SECOND,
+            pcm: vec![1; PCM_FRAME],
+        });
+        assert!(replay.stale() && replay.audio_bytes == 0);
+        assert!(replay.snapshot().is_none());
+        replay.push_picture(frame(41, true));
+        assert!(!replay.stale());
+        assert_eq!(replay.span, 120 * SECOND);
+        let fresh = replay.snapshot().unwrap();
+        assert_eq!((fresh.width, fresh.height), (1280, 720));
+        assert_eq!(fresh.pictures.len(), 1);
+        assert!(fresh.sounds.is_empty());
+    }
+
+    #[test]
+    fn audio_preroll_is_bounded_while_waiting_for_the_first_keyframe() {
+        let mut replay = Replay::new(120);
+        replay.start(1280, 720);
+        for i in 0..=120 {
+            replay.push_sound(Sound {
+                pts: i * SECOND,
+                pcm: vec![1; PCM_FRAME],
+            });
+        }
+        assert_eq!(replay.sounds.len(), 4);
+        assert_eq!(replay.sounds.front().unwrap().pts, 120 * SECOND - KEY_SLACK);
+        replay.push_picture(frame(1200, true));
+        assert_eq!(replay.snapshot().unwrap().sounds.len(), 1);
     }
 
     #[test]

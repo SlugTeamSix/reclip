@@ -21,6 +21,7 @@ pub struct Snapshot {
 #[derive(Default)]
 pub(super) struct Requests {
     seek_ms: Option<u64>,
+    pub preview_width: Option<u32>,
     playing: Option<bool>,
     muted: Option<bool>,
     volume: Option<f32>,
@@ -117,6 +118,12 @@ impl Player {
         self.request(|r| r.seek_ms = Some(ms));
     }
 
+    /// Resize the presentation surface only. The clip, trim and decoder
+    /// clock stay on the original timeline.
+    pub fn set_preview_width(&self, max_width: u32) {
+        self.request(|r| r.preview_width = Some(max_width));
+    }
+
     pub fn set_playing(&self, playing: bool) {
         self.request(|r| r.playing = Some(playing));
     }
@@ -170,6 +177,11 @@ impl Worker {
                 let _ = self.work.recv();
             }
         }
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn frame_pending(&self) -> bool {
+        self.state.lock().unwrap().frame.is_some()
     }
 
     pub fn publish(&self, playback: &Playback, frame: Option<Frame>) {
@@ -257,6 +269,33 @@ impl Playback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_resize_keeps_only_the_last_size_and_does_not_seek() {
+        let (player, worker) = Player::mailbox();
+        let mut cursor = Playback::new(10_000);
+        cursor.playing = true;
+        cursor.position = 5143;
+        player.set_preview_width(512);
+        player.set_preview_width(896);
+        let request = worker.take();
+        assert_eq!(request.preview_width, Some(896));
+        assert!(!cursor.apply(request));
+        assert!(cursor.playing);
+        assert_eq!(cursor.position, 5143);
+        assert!(!worker.frame_pending());
+        worker.publish(
+            &cursor,
+            Some(Frame {
+                width: 1,
+                height: 1,
+                bgra: vec![255; 4],
+            }),
+        );
+        assert!(worker.frame_pending());
+        assert!(player.poll().frame.is_some());
+        assert!(!worker.frame_pending());
+    }
 
     #[test]
     fn bursty_seeks_and_slow_ui_only_retain_the_latest_update() {

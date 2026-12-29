@@ -11,12 +11,16 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
-use reclip_media::{Frame, Player, Quality, Snapshot, card, export, probe, thumbnails};
+use reclip_media::{
+    Estimate, ExportControl, ExportOptions, Frame, Player, Quality, Snapshot, card, export,
+    optional_encoders, probe, thumbnails,
+};
 
 enum Audio {
     Absent,
     Silent,
     Marker,
+    TwoTracks,
 }
 
 fn fixture(dir: &Path, audio: Audio) -> Result<PathBuf> {
@@ -31,10 +35,35 @@ fn fixture(dir: &Path, audio: Audio) -> Result<PathBuf> {
         Audio::Silent => Some("anullsrc=r=48000:cl=stereo:d=2"),
         // White noise starts exactly at the red/blue cut. Only used for
         // waveform checks, never played through a real output device.
-        Audio::Marker => Some("anoisesrc=r=48000:d=0.2:a=0.2:s=42,adelay=1000,apad=whole_dur=2"),
+        Audio::Marker | Audio::TwoTracks => {
+            Some("anoisesrc=r=48000:d=0.2:a=0.2:s=42,adelay=1000,apad=whole_dur=2")
+        }
     };
     if let Some(filter) = source {
-        ffmpeg.args(["-f", "lavfi", "-i", filter, "-ac", "2", "-c:a", "aac"]);
+        ffmpeg.args(["-f", "lavfi", "-i", filter]);
+    }
+    if matches!(audio, Audio::TwoTracks) {
+        // An inactive silent track comes first, then a default track with
+        // the audible marker. Removing audio must eliminate both.
+        ffmpeg.args([
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=stereo:d=2",
+            "-map",
+            "0:v",
+            "-map",
+            "2:a",
+            "-map",
+            "1:a",
+            "-disposition:a:0",
+            "0",
+            "-disposition:a:1",
+            "default",
+        ]);
+    }
+    if source.is_some() {
+        ffmpeg.args(["-ac", "2", "-c:a", "aac"]);
     }
     let status = ffmpeg
         .args([
@@ -110,7 +139,7 @@ fn preview_and_trim_mid_gop_preserve_duration_audio_and_original() -> Result<()>
     assert_eq!((poster.width, poster.height), (80, 44));
     assert!(red(&poster));
     assert_eq!((info.width, info.height), (320, 180));
-    assert!(info.duration_ms.abs_diff(2_000) <= 33 && info.has_audio);
+    assert!(info.duration_ms.abs_diff(2_000) <= 33 && info.has_audio());
     let frames = thumbnails(&path, &[0, 500, 1_500, 2_000], 160)?;
     assert_eq!((frames[0].width, frames[0].height), (160, 90));
     assert_eq!(
@@ -118,7 +147,14 @@ fn preview_and_trim_mid_gop_preserve_duration_audio_and_original() -> Result<()>
         [true, true, false, false]
     );
 
-    for quality in [Quality::Source, Quality::Compact] {
+    // The whole file fits easily. A size-limited selection still needs an
+    // accurate trim so that excluded audio and video cannot leak into a share.
+    for quality in [
+        Quality::Source,
+        Quality::Compact,
+        Quality::Fit10,
+        Quality::Fit20,
+    ] {
         let mut progress = vec![];
         let out = export(&path, dir.path(), 650, 1_450, quality, |pct| {
             progress.push(pct)
@@ -131,16 +167,291 @@ fn preview_and_trim_mid_gop_preserve_duration_audio_and_original() -> Result<()>
             info.duration_ms.abs_diff(800) <= 34,
             "unexpected duration {info:?}"
         );
-        assert!(info.has_audio);
+        assert!(info.has_audio());
         check_audio_sync(&out)?;
         let cuts = thumbnails(&out, &[100, 600], 128)?;
         assert!(red(&cuts[0]) && !red(&cuts[1]));
     }
-    let copy = export(&path, dir.path(), 0, u64::MAX, Quality::Source, |_| {})?;
-    assert_eq!(fs::read(copy)?, original);
+    for quality in [Quality::Source, Quality::Fit10, Quality::Fit20] {
+        let mut progress = vec![];
+        let copy = export(&path, dir.path(), 0, u64::MAX, quality, |p| {
+            progress.push(p)
+        })?;
+        assert_eq!(progress, [0, 100]);
+        assert_eq!(fs::read(copy)?, original);
+    }
     assert_eq!(fs::read(&path)?, original);
     assert!(export(&path, dir.path(), 900, 300, Quality::Compact, |_| {}).is_err());
-    assert_eq!(fs::read_dir(dir.path())?.count(), 4);
+    assert_eq!(fs::read_dir(dir.path())?.count(), 8);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs FFmpeg with libx264 for fixture generation"]
+fn cancelling_before_encoding_or_copy_leaves_the_original_alone() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = fixture(dir.path(), Audio::Silent)?;
+    let original = fs::read(&path)?;
+    for quality in [Quality::Source, Quality::Compact, Quality::Fit10] {
+        let control = ExportControl::default();
+        let result = control.export(&path, dir.path(), 0, u64::MAX, quality, |pct| {
+            assert_eq!(pct, 0);
+            assert!(control.cancel());
+        });
+        assert!(result.is_err() && control.cancelled());
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        assert_eq!(fs::read(&path)?, original);
+    }
+    let control = ExportControl::default();
+    let finished = control.export(&path, dir.path(), 0, u64::MAX, Quality::Source, |pct| {
+        if pct == 100 {
+            assert!(!control.cancel());
+        }
+    })?;
+    assert!(!control.cancelled());
+    assert_eq!(fs::read(finished)?, original);
+    Ok(())
+}
+
+#[test]
+#[cfg(not(windows))]
+#[ignore = "needs FFmpeg with libx264 for fixture generation and progress events"]
+fn cancelling_during_a_real_render_removes_the_staged_file() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = fixture(dir.path(), Audio::Marker)?;
+    let control = ExportControl::default();
+    let result = control.export(&path, dir.path(), 100, 1_800, Quality::Fit10, |pct| {
+        assert!(pct < 100);
+        if pct > 0 {
+            control.cancel();
+        }
+    });
+    assert!(result.is_err() && control.cancelled());
+    assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs FFmpeg with libx264 for fixture generation"]
+fn exported_trim_does_not_hide_excluded_frames_in_an_mp4_edit_list() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = fixture(dir.path(), Audio::Absent)?;
+    // Every red frame must be gone even for a recipient who ignores MP4
+    // edit lists. A copy starting at the preceding keyframe fails here.
+    for quality in [Quality::Source, Quality::Fit10] {
+        let out = export(&path, dir.path(), 1_100, 1_500, quality, |_| {})?;
+        let decoded = Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-ignore_editlist", "1", "-i"])
+            .arg(&out)
+            .args([
+                "-map",
+                "0:v:0",
+                "-an",
+                "-vf",
+                "scale=2:2",
+                "-fps_mode",
+                "passthrough",
+                "-pix_fmt",
+                "rgb24",
+                "-threads",
+                "1",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ])
+            .output()?;
+        assert!(decoded.status.success());
+        assert_eq!(decoded.stdout.len() % 12, 0);
+        assert!((11..=13).contains(&(decoded.stdout.len() / 12)));
+        assert!(
+            decoded
+                .stdout
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .all(|rgb| rgb[2] > 200 && rgb[0] < 20)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs FFmpeg, ffprobe and optional encoder/decoder pairs"]
+fn optional_exports_keep_the_requested_codec_and_trimmed_audio() -> Result<()> {
+    let support = optional_encoders();
+    let dir = tempfile::tempdir()?;
+    let path = fixture(dir.path(), Audio::Marker)?;
+    let original = fs::read(&path)?;
+    let silent_dir = tempfile::tempdir()?;
+    let silent = fixture(silent_dir.path(), Audio::Absent)?;
+    for (quality, codec, status) in [
+        (Quality::Hevc, "hevc", support.hevc),
+        (Quality::Av1, "av1", support.av1),
+    ] {
+        if let Err(reason) = status {
+            eprintln!("{codec} skipped. {reason}");
+            assert!(reason.contains("Compact"));
+            continue;
+        }
+        let mut progress = vec![];
+        let out = export(&path, dir.path(), 650, 1_450, quality, |p| progress.push(p))?;
+        assert_eq!(progress.first(), Some(&0));
+        assert_eq!(progress.last(), Some(&100));
+        assert!(progress.windows(2).all(|w| w[0] < w[1]));
+        let streams = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_name,channels,sample_rate",
+                "-of",
+                "default=nw=1",
+            ])
+            .arg(&out)
+            .output()?;
+        assert!(streams.status.success());
+        let streams = String::from_utf8(streams.stdout)?;
+        let expected = format!("codec_name={codec}");
+        assert!(streams.lines().any(|s| s == expected));
+        assert!(streams.contains("codec_name=aac"));
+        assert!(streams.contains("channels=2") && streams.contains("sample_rate=48000"));
+        let info = probe(&out)?;
+        assert!(info.duration_ms.abs_diff(800) <= 34 && info.has_audio());
+        check_audio_sync(&out)?;
+        let frames = thumbnails(&out, &[100, 600], 128)?;
+        assert!(red(&frames[0]) && !red(&frames[1]));
+
+        let copy = export(&silent, dir.path(), 0, u64::MAX, quality, |_| {})?;
+        assert!(!probe(&copy)?.has_audio());
+        assert_ne!(fs::read(copy)?, fs::read(&silent)?);
+    }
+    assert_eq!(fs::read(path)?, original);
+    Ok(())
+}
+
+#[test]
+#[cfg(not(windows))]
+#[ignore = "needs FFmpeg with libx264 for fixture generation"]
+fn rounded_cuts_keep_the_first_and_last_selected_frames() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = fixture(dir.path(), Audio::Marker)?;
+    for (start, expect_red) in [(967, true), (1_000, false), (1_967, false)] {
+        let out = export(&path, dir.path(), start, start + 33, Quality::Fit10, |_| {})?;
+        let info = probe(&out)?;
+        assert!(info.has_audio());
+        assert!(info.duration_ms.abs_diff(33) <= 1, "{info:?}");
+        assert_eq!(red(&thumbnails(&out, &[0], 128)?[0]), expect_red);
+    }
+    // Frame 29 starts at 966.667 ms and is displayed as 967 ms. Moving
+    // the out point must not discard that last red frame at the in point.
+    for end in [1_033, 1_234] {
+        let out = export(&path, dir.path(), 967, end, Quality::Source, |_| {})?;
+        let info = probe(&out)?;
+        assert!(info.duration_ms.abs_diff(end - 967) <= 3, "{info:?}");
+        let frames = thumbnails(&out, &[0, 33, info.duration_ms - 1], 128)?;
+        assert_eq!(
+            frames.iter().map(red).collect::<Vec<_>>(),
+            [true, false, false]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs FFmpeg with libx264 for fixture generation"]
+fn multi_track_copies_keep_every_track_and_renders_use_the_first() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = fixture(dir.path(), Audio::TwoTracks)?;
+    let info = probe(&path)?;
+    assert_eq!(info.audio_tracks, 2);
+    for quality in [Quality::Source, Quality::Fit10] {
+        let copied = export(&path, dir.path(), 0, info.duration_ms, quality, |_| {})?;
+        assert_eq!(fs::read(&copied)?, fs::read(&path)?);
+        assert_eq!(probe(&copied)?.audio_tracks, 2);
+    }
+    for (quality, start, end) in [
+        (Quality::Source, 650, 1450),
+        (Quality::Compact, 0, info.duration_ms),
+    ] {
+        let output = export(&path, dir.path(), start, end, quality, |_| {})?;
+        assert_eq!(probe(&output)?.audio_tracks, 1);
+        // Only the second (default) track contains the noise marker.
+        // Check the decoded signal independently of container metadata.
+        let decoded = Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-i"])
+            .arg(output)
+            .args([
+                "-map", "0:a:0", "-f", "s16le", "-ac", "1", "-ar", "48000", "pipe:1",
+            ])
+            .output()?;
+        assert!(decoded.status.success());
+        let (samples, rest) = decoded.stdout.as_chunks::<2>();
+        assert!(rest.is_empty() && samples.len() >= 35_000);
+        assert!(
+            samples
+                .iter()
+                .all(|sample| i16::from_le_bytes(*sample).unsigned_abs() < 64)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs FFmpeg with libx264 for fixture generation"]
+fn remove_audio_strips_the_track_on_full_and_trimmed_exports() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = fixture(dir.path(), Audio::TwoTracks)?;
+    let original = fs::read(&path)?;
+    let tracks = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=index",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&path)
+        .output()?;
+    assert!(tracks.status.success());
+    assert_eq!(String::from_utf8_lossy(&tracks.stdout).lines().count(), 2);
+    let source = probe(&path)?;
+    assert_eq!(source.audio_tracks, 2);
+    for (quality, start, end) in [
+        (Quality::Source, 0, source.duration_ms),
+        (Quality::Fit10, 0, source.duration_ms),
+        (Quality::Fit20, 650, 1450),
+        (Quality::Compact, 650, 1450),
+    ] {
+        let options = ExportOptions {
+            remove_audio: true,
+            ..quality.into()
+        };
+        let Estimate { direct_copy, .. } = options.estimate(&source, start, end).unwrap();
+        assert!(!direct_copy);
+        let output = export(&path, dir.path(), start, end, options, |_| {})?;
+        let info = probe(&output)?;
+        assert!(!info.has_audio());
+        assert!(info.duration_ms.abs_diff(end - start) <= 35);
+        // Independent check on both Windows and Linux, including extra tracks.
+        let tracks = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a",
+                "-show_entries",
+                "stream=index",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(output)
+            .output()?;
+        assert!(tracks.status.success() && tracks.stdout.is_empty());
+    }
+    assert_eq!(fs::read(&path)?, original);
     Ok(())
 }
 
@@ -149,8 +460,85 @@ fn preview_and_trim_mid_gop_preserve_duration_audio_and_original() -> Result<()>
 fn silent_trim_has_no_audio_track() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = fixture(dir.path(), Audio::Absent)?;
-    let out = export(&path, dir.path(), 110, 1_120, Quality::Compact, |_| {})?;
-    assert!(!probe(&out)?.has_audio);
+    for quality in [Quality::Compact, Quality::Fit10] {
+        let out = export(&path, dir.path(), 110, 1_120, quality, |_| {})?;
+        assert!(!probe(&out)?.has_audio());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs FFmpeg with libx264 for fixture generation"]
+fn size_limited_exports_keep_duration_and_audio_and_stay_within_budget() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("Moving.mp4");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=640x360:r=60:d=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "anoisesrc=r=48000:d=24:a=0.05:s=125:c=pink",
+            "-ac",
+            "2",
+            "-c:a",
+            "aac",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-threads",
+            "2",
+            "-bf",
+            "0",
+            "-g",
+            "60",
+            "-b:v",
+            "8M",
+            "-maxrate",
+            "8M",
+            "-bufsize",
+            "4M",
+            "-x264-params",
+            "nal-hrd=cbr",
+        ])
+        .arg(&path)
+        .status()?;
+    ensure!(status.success(), "Failed to generate the moving fixture");
+    let original = fs::read(&path)?;
+    assert!(original.len() > 20_000_000);
+    let src = probe(&path)?;
+    for (quality, limit) in [(Quality::Fit10, 10_000_000), (Quality::Fit20, 20_000_000)] {
+        let mut progress = vec![];
+        let out = export(&path, dir.path(), 0, u64::MAX, quality, |p| {
+            progress.push(p)
+        })?;
+        let info = probe(&out)?;
+        assert!(info.bytes > 0 && info.bytes <= limit, "{info:?}");
+        assert!(info.has_audio());
+        assert!(info.duration_ms.abs_diff(src.duration_ms) < 80, "{info:?}");
+        let Estimate {
+            width: w,
+            height: h,
+            fps,
+            ..
+        } = ExportOptions::from(quality)
+            .estimate(&src, 0, u64::MAX)
+            .unwrap();
+        assert_eq!((info.width, info.height), (w, h));
+        assert!((info.fps - fps).abs() < 0.1, "{info:?}");
+        assert_eq!(progress.first(), Some(&0));
+        assert_eq!(progress.last(), Some(&100));
+        assert!(progress.windows(2).all(|w| w[0] < w[1]));
+    }
+    assert_eq!(fs::read(path)?, original);
+    assert_eq!(fs::read_dir(dir.path())?.count(), 3);
     Ok(())
 }
 
@@ -220,11 +608,23 @@ fn preview_seeks_steps_loops_and_pauses_at_selection_end() -> Result<()> {
         s.position_ms == 1_500 && s.frame.as_ref().is_some_and(|f| !red(f))
     })?;
     assert!(!seek.playing);
+
+    // Enlarging a paused preview should refresh the same image, without
+    // starting playback. A shrink takes effect on the next decoded frame.
+    player.set_preview_width(320);
+    let enlarged = wait_for(&player, |s| {
+        s.frame.as_ref().is_some_and(|f| f.width == 320 && !red(f))
+    })?;
+    assert_eq!(enlarged.position_ms, 1_500);
+    assert!(!enlarged.playing);
+    player.set_preview_width(128);
     player.set_volume(0.3);
     player.set_range(500, 1_400, true);
     player.set_playing(true);
     wait_for(&player, |s| {
-        s.playing && s.position_ms >= 1_000 && s.frame.as_ref().is_some_and(|f| !red(f))
+        s.playing
+            && s.position_ms >= 1_000
+            && s.frame.as_ref().is_some_and(|f| f.width == 128 && !red(f))
     })?;
     wait_for(&player, |s| {
         s.playing && (500..1_000).contains(&s.position_ms) && s.frame.as_ref().is_some_and(red)

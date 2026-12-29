@@ -53,7 +53,7 @@ impl Gallery {
             .spawn(move || {
                 for line in BufReader::new(input).lines().map_while(Result::ok) {
                     if let Ok(command) = serde_json::from_str(&line)
-                        && tx.send(Input::Command(command)).is_err()
+                        && tx.send(Input::GalleryCommand(pid, command)).is_err()
                     {
                         return;
                     }

@@ -117,16 +117,37 @@ pub fn run() -> Result<()> {
             "No sound detected. Check Windows audio output and process loopback support.".to_owned()
         })
     };
+    let saving = Instant::now();
     let path = mux::save(&clip, &settings.folder, "Reclip check", Local::now())?;
+    let save_ms = saving.elapsed().as_millis();
     let file = std::fs::File::open(&path)?;
     let len = file.metadata()?.len();
     let header = mp4::Mp4Reader::read_header(file, len).context("Cannot reopen the test MP4")?;
     if header.duration() < Duration::from_secs(4) {
         bail!("The test clip was unexpectedly short.");
     }
+    let track = header
+        .tracks()
+        .get(&1)
+        .context("Missing test video track")?;
+    let encoding = crate::check_stats::video_summary(track)?;
+    let count = track.sample_count() as usize;
+    if count != clip.pictures.len() {
+        bail!("The saved test clip is missing video frames.");
+    }
+    let fps = count as f64 / track.duration().as_secs_f64();
+    let longest = clip
+        .pictures
+        .windows(2)
+        .map(|pair| pair[1].pts.saturating_sub(pair[0].pts))
+        .max()
+        .unwrap_or(0);
+    let gap_ms = longest as f64 / 10_000.;
+    let mb = len as f64 / 1_000_000.;
     let summary = format!(
-        "Saved a five-second test clip\n\n{video}\n{} video frames · {sound}\n\n{}\n\nShow the clip in Explorer?",
-        clip.pictures.len(),
+        "Saved a five-second test clip\n\n{video}\n{encoding}\n\
+         {count} frames · {fps:.1} fps average · longest gap {gap_ms:.1} ms\n\
+         {sound}\n{mb:.1} MB · saved in {save_ms} ms\n\n{}\n\nShow the clip in Explorer?",
         path.display()
     );
     let text: Vec<u16> = summary.encode_utf16().chain([0]).collect();

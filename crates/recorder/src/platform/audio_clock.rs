@@ -1,11 +1,29 @@
 //! Some endpoints briefly stop providing valid QPC timestamps. Backdate the
 //! entire batch drained after one event so a late wake preserves every sample.
-use crate::replay::{SAMPLE_RATE, SECOND, Sound};
+use crate::replay::{AUDIO_JITTER_FRAMES, PCM_FRAME, SAMPLE_RATE, SECOND, Sound};
 
 pub struct Packet {
     pub timestamp: Option<u64>,
     pub frames: u32,
     pub pcm: Vec<u8>,
+}
+
+/// A producer can write literal zeroes without marking a packet silent.
+/// Keep the duration in the batch so a missing timestamp still backdates
+/// correctly. Only skip exact silence. Even one low bit is real audio.
+pub fn take_pcm(pcm: &mut Vec<u8>, silent: bool) -> Vec<u8> {
+    // Keep short unflagged gaps that the writer could mistake for clock
+    // jitter. Allow for jitter at both ends of a gap.
+    let long_enough = pcm.len() > 2 * AUDIO_JITTER_FRAMES * PCM_FRAME;
+    // Fixed-size comparisons let the compiler check multiple samples at once.
+    let (blocks, tail) = pcm.as_chunks::<64>();
+    if silent
+        || (long_enough && blocks.iter().all(|b| *b == [0; 64]) && tail.iter().all(|&b| b == 0))
+    {
+        Vec::new()
+    } else {
+        std::mem::take(pcm)
+    }
 }
 
 pub fn deliver(batch: &mut Vec<Packet>, now: u64, push: &mut impl FnMut(Sound)) {
@@ -29,6 +47,57 @@ pub fn deliver(batch: &mut Vec<Packet>, now: u64, push: &mut impl FnMut(Sound)) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silent_buffers_are_reused_without_gating_quiet_sound() {
+        let mut pcm = vec![0; 480 * 4];
+        let ptr = pcm.as_ptr();
+        assert!(take_pcm(&mut pcm, false).is_empty());
+        assert_eq!(pcm.as_ptr(), ptr);
+        pcm[1919] = 1;
+        assert!(take_pcm(&mut pcm, true).is_empty());
+        assert_eq!(pcm.as_ptr(), ptr);
+        pcm[1919] = 0;
+        pcm[1918] = 1;
+        let audio = take_pcm(&mut pcm, false);
+        assert_eq!(audio.as_ptr(), ptr);
+        assert_eq!(audio[1918], 1);
+        assert!(pcm.is_empty());
+    }
+
+    #[test]
+    fn zero_detection_covers_every_channel_and_partial_block() {
+        let mut short = vec![0; 2 * AUDIO_JITTER_FRAMES * PCM_FRAME];
+        assert!(!take_pcm(&mut short, false).is_empty());
+        for frames in [193, 207, 208, 209, 479, 480, 481] {
+            let mut pcm = vec![0; frames * PCM_FRAME];
+            assert!(take_pcm(&mut pcm, false).is_empty());
+            for index in 0..pcm.len() {
+                pcm[index] = 1;
+                pcm = take_pcm(&mut pcm, false);
+                assert_eq!(pcm.len(), frames * PCM_FRAME);
+                assert_eq!(pcm[index], 1);
+                pcm[index] = 0;
+            }
+        }
+    }
+
+    #[test]
+    fn zero_pcm_advances_the_fallback_clock_without_storing_sound() {
+        let mut batch = [1, 0, 1, 0]
+            .into_iter()
+            .map(|level| Packet {
+                timestamp: None,
+                frames: 480,
+                pcm: take_pcm(&mut vec![level; 480 * 4], false),
+            })
+            .collect();
+        let mut times = Vec::new();
+        deliver(&mut batch, SECOND, &mut |sound| {
+            times.push(SECOND - sound.pts)
+        });
+        assert_eq!(times, [400_000, 200_000]);
+    }
 
     #[test]
     fn late_wake_retains_packet_spacing_and_prefers_real_qpc() {

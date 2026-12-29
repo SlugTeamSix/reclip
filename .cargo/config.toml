@@ -1,0 +1,5 @@
+# The MinGW release linker can delay-load Windows media only with
+# short-format import libraries. Use LLVM's dlltool and linker together
+# for every binary so GNU ld never interprets the short import records.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "dlltool=llvm-dlltool", "-C", "link-arg=-fuse-ld=lld"]

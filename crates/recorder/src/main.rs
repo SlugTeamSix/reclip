@@ -2,6 +2,8 @@
 
 #[cfg(windows)]
 mod check;
+#[cfg(any(windows, test))]
+mod check_stats;
 mod config;
 mod controller;
 mod gallery;
@@ -23,6 +25,7 @@ enum Input {
     Folder,
     Quit,
     Command(Command),
+    GalleryCommand(u32, Command),
     Started(u64, State),
     Audio(u64, Option<String>),
     Ended(u64, Result<()>),
@@ -31,12 +34,18 @@ enum Input {
 
 fn run() -> Result<()> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let exit = args.iter().any(|a| a == "--exit");
     #[cfg(windows)]
-    if args.iter().any(|a| a == "--check") {
-        return check::run();
+    {
+        let test = args.iter().any(|arg| arg == "--check");
+        if test || !exit {
+            platform::require_media()?;
+        }
+        if test {
+            return check::run();
+        }
     }
     let background = args.iter().any(|a| a == "--tray");
-    let exit = args.iter().any(|a| a == "--exit");
     let (tx, rx) = mpsc::channel();
     let Some(tray) = platform::Tray::start(tx.clone(), exit, background)? else {
         return Ok(());

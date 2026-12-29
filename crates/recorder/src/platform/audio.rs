@@ -1,12 +1,22 @@
 //! Event-driven WASAPI loopback. Process capture includes the target's children
 //! only. Failure never broadens the capture scope to system audio.
 use anyhow::{Context, Result, ensure};
+use reclip_core::Audio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use wasapi::{AudioClient, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
-use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use wasapi::{
+    AudioCaptureClient, AudioClient, DeviceEnumerator, Direction, Handle, SampleType, StreamMode,
+    WaveFormat,
+};
+use windows_sys::Win32::System::{
+    Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
+    Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
+};
 
-use super::audio_clock::{Packet, deliver};
-use windows_sys::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use super::{
+    audio_clock::{Packet, deliver, take_pcm},
+    audio_route::{self, Route},
+};
+use crate::replay::{PCM_FRAME, SAMPLE_RATE, SECOND, Sound};
 
 struct Apartment;
 
@@ -16,29 +26,27 @@ impl Drop for Apartment {
     }
 }
 
-use crate::replay::{PCM_FRAME, SAMPLE_RATE, SECOND, Sound};
-use reclip_core::Audio;
+struct Stream {
+    // Release the capture service before its client, then close the event.
+    packets: AudioCaptureClient,
+    client: AudioClient,
+    event: Handle,
+}
 
-pub fn capture_audio(
-    pid: u32,
-    scope: Audio,
-    stop: &AtomicBool,
-    mut push: impl FnMut(Sound),
-) -> Result<()> {
-    let result = unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) };
-    ensure!(result >= 0, "Cannot initialize audio COM (0x{result:08X})");
-    let _apartment = Apartment;
-    let mut client = match scope {
-        Audio::Game => AudioClient::new_application_loopback_client(pid, true)
+fn start_stream(route: Route, stop: &AtomicBool) -> Result<Option<Stream>> {
+    let mut client = match route {
+        Route::Game(pid) => AudioClient::new_application_loopback_client(pid, true)
             .join()
             .context("Game audio requires a Windows version with process loopback")?,
-        Audio::System => DeviceEnumerator::new()?
+        // Activate the render interface class so Windows can move this shared
+        // loopback stream when the user changes the default playback device.
+        Route::FollowDefault => AudioClient::new_default_device_client(Direction::Render).join()?,
+        Route::FixedDefault => DeviceEnumerator::new()?
             .get_default_device(Direction::Render)?
             .get_iaudioclient()?,
-        Audio::Off => return Ok(()),
     };
     if stop.load(Ordering::Acquire) {
-        return Ok(());
+        return Ok(None);
     }
     let format = WaveFormat::new(16, 16, SampleType::Int, SAMPLE_RATE as usize, 2, None);
     let mode = StreamMode::EventsShared {
@@ -47,28 +55,54 @@ pub fn capture_audio(
     };
     client.initialize_client(&format, Direction::Capture, mode, None)?;
     let event = client.set_get_eventhandle()?;
-    let packets = client.get_audiocaptureclient()?;
+    let stream = Stream {
+        packets: client.get_audiocaptureclient()?,
+        client,
+        event,
+    };
+    if stop.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    stream.client.start_stream()?;
+    Ok(Some(stream))
+}
+
+pub fn capture_audio(
+    pid: u32,
+    scope: Audio,
+    stop: &AtomicBool,
+    mut push: impl FnMut(Sound),
+) -> Result<()> {
+    if scope == Audio::Off || stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let result = unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) };
+    ensure!(result >= 0, "Cannot initialize audio COM (0x{result:08X})");
+    let _apartment = Apartment;
     let mut frequency = 0i64;
     ensure!(
         unsafe { QueryPerformanceFrequency(&mut frequency) } != 0 && frequency > 0,
         "Cannot read audio clock"
     );
+    let Some(stream) = audio_route::start(pid, scope, stop, |route| start_stream(route, stop))?
+    else {
+        return Ok(());
+    };
     let mut batch = Vec::with_capacity(8);
     let mut pcm = Vec::new();
-    client.start_stream()?;
     while !stop.load(Ordering::Acquire) {
         // A silent output need not signal. Poll once on timeout too, since
         // invalidated devices may stop signaling without sending a final event.
-        let _ = event.wait_for_event(200);
+        let _ = stream.event.wait_for_event(200);
         let mut total = 0;
         while !stop.load(Ordering::Acquire) && total < SAMPLE_RATE {
-            let frames = packets.get_next_packet_size()?.unwrap_or(0);
+            let frames = stream.packets.get_next_packet_size()?.unwrap_or(0);
             if frames == 0 {
                 break;
             }
             ensure!(frames <= SAMPLE_RATE, "Invalid loopback packet size");
             pcm.resize(frames as usize * PCM_FRAME, 0);
-            let (read, info) = packets.read_from_device(&mut pcm)?;
+            let (read, info) = stream.packets.read_from_device(&mut pcm)?;
             if read == 0 {
                 break;
             }
@@ -76,11 +110,7 @@ pub fn capture_audio(
             batch.push(Packet {
                 timestamp: (!info.flags.timestamp_error).then_some(info.timestamp),
                 frames: read,
-                pcm: if info.flags.silent {
-                    Vec::new()
-                } else {
-                    std::mem::take(&mut pcm)
-                },
+                pcm: take_pcm(&mut pcm, info.flags.silent),
             });
             total += read;
         }
@@ -94,6 +124,6 @@ pub fn capture_audio(
             deliver(&mut batch, tick, &mut push);
         }
     }
-    client.stop_stream()?;
+    stream.client.stop_stream()?;
     Ok(())
 }

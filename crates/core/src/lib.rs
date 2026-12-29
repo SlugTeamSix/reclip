@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 
 pub const MIN_SECONDS: u32 = 20;
 pub const MAX_SECONDS: u32 = 120;
+pub const SAMPLE_RATE: u32 = 48_000;
+pub const PCM_FRAME: usize = 4; // interleaved stereo, signed 16-bit little endian
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -18,6 +20,20 @@ pub struct Settings {
     pub games: Vec<String>,
     pub quality: Quality,
     pub audio: Audio,
+    pub save_key: SaveKey,
+}
+
+impl Settings {
+    /// Nominal payload of the unsaved replay. The extra keyframe and any GPU
+    /// surfaces, encoder allocations and saves in progress are separate.
+    pub fn replay_bytes(&self, seconds: u32) -> u64 {
+        let (_, _, video_bps) = self.quality.parameters();
+        let pcm = match self.audio {
+            Audio::Off => 0,
+            _ => u64::from(SAMPLE_RATE) * PCM_FRAME as u64,
+        };
+        (u64::from(video_bps / 8) + pcm) * u64::from(seconds)
+    }
 }
 
 impl Default for Settings {
@@ -40,6 +56,7 @@ impl Default for Settings {
                 .collect(),
             quality: Quality::Balanced,
             audio: Audio::Game,
+            save_key: SaveKey::F8,
         }
     }
 }
@@ -121,6 +138,43 @@ pub enum Audio {
     Off,
 }
 
+/// One global shortcut while capturing. F5 is used by the gallery and F12
+/// is reserved by Windows. A fixed list keeps ordinary typing keys available.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SaveKey {
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    Off,
+}
+
+impl SaveKey {
+    pub const ALL: [Self; 7] = [
+        Self::F6,
+        Self::F7,
+        Self::F8,
+        Self::F9,
+        Self::F10,
+        Self::F11,
+        Self::Off,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::F6 => "F6",
+            Self::F7 => "F7",
+            Self::F8 => "F8",
+            Self::F9 => "F9",
+            Self::F10 => "F10",
+            Self::F11 => "F11",
+            Self::Off => "Off",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameWindow {
     pub hwnd: u64,
@@ -169,6 +223,19 @@ pub struct Snapshot {
     pub hotkey_registered: bool,
 }
 
+impl Snapshot {
+    pub fn shortcut_conflict(&self) -> bool {
+        self.settings.save_key != SaveKey::Off
+            && !self.hotkey_registered
+            && matches!(self.state, State::Starting { .. } | State::Recording { .. })
+    }
+
+    pub fn visible_key(&self) -> Option<&'static str> {
+        let key = self.settings.save_key;
+        (key != SaveKey::Off && !self.shortcut_conflict()).then(|| key.label())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
     Save,
@@ -179,9 +246,48 @@ pub enum Command {
     SetAuto(bool),
     SetBuffer(u32),
     SetAudio(Audio),
+    SetSaveKey(SaveKey),
     SetQuality(Quality),
     SetFolder(PathBuf),
     AddGame(String),
     RemoveGame(String),
+    /// Send a live list of open windows only while the picker is visible.
+    WatchWindows(bool),
     Refresh,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcut_conflicts_only_apply_when_a_key_is_expected() {
+        let mut state = Snapshot::default();
+        assert_eq!(state.visible_key(), Some("F8"));
+        state.state = State::Starting {
+            game: "Test".into(),
+        };
+        assert!(state.shortcut_conflict());
+        assert_eq!(state.visible_key(), None);
+        state.hotkey_registered = true;
+        state.settings.save_key = SaveKey::F11;
+        assert_eq!(state.visible_key(), Some("F11"));
+        state.hotkey_registered = false;
+        state.settings.save_key = SaveKey::Off;
+        assert!(!state.shortcut_conflict());
+        assert_eq!(state.visible_key(), None);
+    }
+
+    #[test]
+    fn replay_estimate_includes_live_length_and_uncompressed_audio() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.replay_bytes(settings.buffer_seconds), 50_760_000);
+        settings.quality = Quality::High;
+        settings.audio = Audio::System;
+        assert_eq!(settings.replay_bytes(120), 323_040_000);
+        settings.audio = Audio::Off;
+        assert_eq!(settings.replay_bytes(120), 300_000_000);
+        settings.quality = Quality::Performance;
+        assert_eq!(settings.replay_bytes(20), 12_500_000);
+    }
 }

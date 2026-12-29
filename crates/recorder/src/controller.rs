@@ -9,7 +9,9 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{DateTime, Local};
-use reclip_core::{Command, GameWindow, MAX_SECONDS, MIN_SECONDS, Snapshot, State, library};
+use reclip_core::{
+    Command, GameWindow, MAX_SECONDS, MIN_SECONDS, Settings, Snapshot, State, library,
+};
 
 use crate::{
     Input,
@@ -35,11 +37,56 @@ struct Retry {
     message: String,
 }
 
+// The gallery displays whole seconds but a partial first second is already
+// savable. Keep the recorder's exact times off the wire between UI changes.
+fn displayed_buffer(ms: u64) -> u64 {
+    match ms {
+        0 => 0,
+        1..1000 => 1,
+        _ => ms / 1000 * 1000,
+    }
+}
+
+/// Only the open picker needs unrelated applications' window titles. While
+/// paused, even an empty picker doesn't invalidate the pinned game. Resume
+/// always checks that the handle, PID and executable still match.
+fn inventory(
+    watch_windows: bool,
+    paused: bool,
+    settings: &Settings,
+    manual: &mut Option<GameWindow>,
+    mut scan: impl FnMut(Option<&[String]>) -> std::io::Result<Desktop>,
+) -> std::io::Result<Desktop> {
+    let auto = settings.auto && !settings.games.is_empty();
+    let desktop = if watch_windows {
+        scan(None)?
+    } else if paused {
+        return Ok(Desktop::default());
+    } else if let Some(window) = manual.as_ref() {
+        let pinned = scan(Some(std::slice::from_ref(&window.exe)))?;
+        if auto && pinned.find(window).is_none() {
+            // The pinned window closed. Check already running games now.
+            scan(Some(&settings.games))?
+        } else {
+            pinned
+        }
+    } else if auto {
+        scan(Some(&settings.games))?
+    } else {
+        return Ok(Desktop::default());
+    };
+    if !paused && manual.as_ref().is_some_and(|w| desktop.find(w).is_none()) {
+        *manual = None;
+    }
+    Ok(desktop)
+}
+
 struct Controller {
     tx: Sender<Input>,
     writer: SyncSender<Save>,
     tray: Tray,
     gallery: Option<Gallery>,
+    watch_windows: bool,
     sent: Option<Snapshot>,
     config_path: PathBuf,
     state: Snapshot,
@@ -92,6 +139,7 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
         writer,
         tray,
         gallery: None,
+        watch_windows: false,
         sent: None,
         config_path: path,
         state: Snapshot {
@@ -165,34 +213,65 @@ impl Controller {
         if self.stopping.is_some() {
             return Duration::from_millis(80);
         }
-        if self.gallery.is_some()
+        if self.watch_windows
+            || self.state.notice.is_some()
             || self.session.is_some()
             || (!self.paused && self.manual.is_some())
         {
             return Duration::from_secs(1);
         }
-        if self.paused || !self.state.settings.auto {
+        if self.paused || !self.state.settings.auto || self.state.settings.games.is_empty() {
             return Duration::from_secs(60);
         }
-        Duration::from_millis(750)
+        if self.gallery.is_some() {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_millis(750)
+        }
     }
 
     fn timer(&mut self) {
-        // An unchanged foreground needs only a cheap HWND check in tray
-        // mode. Periodic full scans catch games that open in the background.
+        // During teardown the 80 ms timer checks for thread completion.
+        // Keep picker refreshes at their normal cadence if shutdown is slow.
+        if let Some(session) = &self.stopping
+            && !session.finished()
+            && (!self.watch_windows || self.last_scan.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        // With the picker closed, an unchanged foreground needs only a
+        // cheap HWND check. Periodic scans catch games launched in the background.
         // Commands, encoder errors and window-close events bypass this cache.
-        if self.gallery.is_none()
+        if !self.watch_windows
             && self.stopping.is_none()
-            && matches!(self.state.state, State::Idle | State::Recording { .. })
             && self.last_scan.elapsed() < Duration::from_secs(6)
-            && platform::unchanged(
-                self.desktop.foreground,
-                self.session.as_ref().map(|s| &s.window),
-            )
+            && self.windows_unchanged()
         {
             return;
         }
         self.tick();
+    }
+
+    fn windows_unchanged(&self) -> bool {
+        let target = match self.state.state {
+            State::Idle => None,
+            State::Recording { .. } => self.session.as_ref().map(|s| (&s.window, false)),
+            // Minimize releases the session. Check the last chosen HWND and
+            // PID directly so restoring it wakes capture on the next tick.
+            State::Suspended { .. } => {
+                let Some(window) = self.desktop.choose(
+                    &self.state.settings,
+                    self.paused,
+                    self.manual.as_ref(),
+                    None,
+                ) else {
+                    return false;
+                };
+                Some((window, true))
+            }
+            _ => return false,
+        };
+        platform::unchanged(self.desktop.foreground, target)
     }
 
     fn open(&mut self) -> Result<()> {
@@ -200,6 +279,8 @@ impl Controller {
             return Ok(());
         }
         self.gallery = Some(Gallery::open(self.tx.clone())?);
+        self.watch_windows = false;
+        self.state.windows.clear();
         self.sent = None;
         Ok(())
     }
@@ -221,32 +302,39 @@ impl Controller {
         self.state.manual = self.manual.is_some();
         self.state.saving = self.saves > 0;
         let (buffered_ms, stale) = self.session.as_ref().map_or((0, false), |session| {
-            let replay = session.replay.lock();
-            (replay.buffered_ms(), replay.stale())
+            let mut replay = session.replay.lock();
+            let expired = replay.take_stale();
+            let status = (replay.buffered_ms(), replay.stale());
+            drop(replay);
+            // Free the old packets without holding up the capture threads.
+            drop(expired);
+            status
         });
-        self.state.buffered_ms = buffered_ms;
+        self.state.buffered_ms = displayed_buffer(buffered_ms);
         self.state.hotkey_registered = self.tray.publish(
             &self.state.state,
+            self.state.settings.save_key,
             self.state.buffered_ms > 0,
             self.state.saving,
         );
-        let hotkey_problem = !self.state.hotkey_registered && self.session.is_some();
+        let hotkey_issue = self.state.shortcut_conflict().then(|| {
+            format!(
+                "{} is in use. Choose another key in Settings → Shortcuts.",
+                self.state.settings.save_key.label()
+            )
+        });
         self.state.warning = self
             .settings_issue
             .clone()
             .or_else(|| stale.then(|| "Waiting for fresh frames from the game window.".into()))
             .or_else(|| self.audio_issue.clone())
-            .or_else(|| {
-                hotkey_problem.then(|| "F8 is in use. Save from Reclip or the tray.".into())
-            });
-        // Once per failure transition, including when F8 is already owned
+            .or_else(|| hotkey_issue.clone());
+        // Once per failure transition, including when the key is already owned
         // by another application. Do not repeat on each automatic retry.
         if self.gallery.is_none() {
             let issue = match &self.state.state {
                 State::Error { message } => Some(message.as_str()),
-                State::Recording { .. } if hotkey_problem => {
-                    Some("F8 is in use. Save from Reclip or the tray.")
-                }
+                State::Recording { .. } => hotkey_issue.as_deref(),
                 _ => None,
             };
             if let Some(text) = issue {
@@ -258,12 +346,11 @@ impl Controller {
                 self.background_alert = None;
             }
         }
-        if let Some(editor) = self.gallery.as_ref() {
-            self.state.windows.clone_from(&self.desktop.windows);
-            if self.sent.as_ref() != Some(&self.state) {
-                editor.send(&self.state);
-                self.sent = Some(self.state.clone());
-            }
+        if let Some(editor) = self.gallery.as_ref()
+            && self.sent.as_ref() != Some(&self.state)
+        {
+            editor.send(&self.state);
+            self.sent = Some(self.state.clone());
         }
     }
 
@@ -278,17 +365,38 @@ impl Controller {
                     gallery.close();
                 }
                 self.sent = None;
+                self.watch_windows = false;
                 self.state.windows.clear();
                 self.desktop = Desktop::default();
                 self.tick();
             }
-            Input::Folder => library::open_folder(&self.state.settings.folder)?,
+            Input::Folder => {
+                // Select the last completed replay for drag-and-drop sharing.
+                // Do no folder scanning or file checks until the tray click.
+                let folder = &self.state.settings.folder;
+                let last = self
+                    .state
+                    .saved
+                    .as_deref()
+                    .filter(|p| p.parent() == Some(folder));
+                if !last.is_some_and(|file| library::reveal(file).is_ok()) {
+                    library::open_folder(folder)?;
+                }
+            }
             Input::TogglePause => self.command(if self.paused {
                 Command::Resume
             } else {
                 Command::Pause
             })?,
             Input::Command(cmd) => self.command(cmd)?,
+            // Closing an editor and immediately reopening it can leave
+            // pending commands in the old reader's queue. In particular a
+            // late WatchWindows(true) must not reactivate title collection.
+            Input::GalleryCommand(pid, cmd)
+                if self.gallery.as_ref().is_some_and(|g| g.pid() == pid) =>
+            {
+                self.command(cmd)?
+            }
             Input::Started(id, state) if self.active(id) => {
                 if let State::Recording {
                     hardware: false, ..
@@ -369,6 +477,7 @@ impl Controller {
     }
 
     fn command(&mut self, command: Command) -> Result<()> {
+        let key_only = matches!(command, Command::SetSaveKey(_));
         let old = self.state.settings.clone();
         let was_paused = self.paused;
         let settings = &mut self.state.settings;
@@ -390,9 +499,8 @@ impl Controller {
             }
             Command::Record(target) => {
                 // Never trust a stale selection or resolve by title alone.
-                self.desktop = platform::desktop(None)?;
-                let current = self
-                    .desktop
+                let desktop = platform::desktop(Some(std::slice::from_ref(&target.exe)))?;
+                let current = desktop
                     .find(&target)
                     .context("That window is no longer available")?;
                 self.manual = Some(current.clone());
@@ -400,6 +508,7 @@ impl Controller {
                 self.paused = false;
             }
             Command::SetAuto(enabled) => settings.auto = enabled,
+            Command::SetSaveKey(key) => settings.save_key = key,
             Command::SetAudio(audio) => {
                 settings.audio = audio;
                 self.retry = None;
@@ -429,6 +538,13 @@ impl Controller {
                 }
             }
             Command::RemoveGame(exe) => settings.games.retain(|s| !s.eq_ignore_ascii_case(&exe)),
+            Command::WatchWindows(enabled) => {
+                self.watch_windows = enabled && self.gallery.is_some();
+                if !self.watch_windows {
+                    self.state.windows.clear();
+                    self.desktop = Desktop::default();
+                }
+            }
             Command::Refresh => {}
         }
         if self.state.settings != old || was_paused != self.paused {
@@ -442,7 +558,11 @@ impl Controller {
                 self.settings_issue = None;
             }
         }
-        self.tick();
+        // A shortcut change needs only the next tray publication. Leave the
+        // capture session and any game selection completely undisturbed.
+        if !key_only {
+            self.tick();
+        }
         Ok(())
     }
 
@@ -454,21 +574,6 @@ impl Controller {
         self.audio_issue = None;
     }
 
-    fn inventory(&self) -> std::io::Result<Desktop> {
-        if self.gallery.is_some() {
-            return platform::desktop(None);
-        }
-        if let Some(window) = &self.manual {
-            let desktop = platform::desktop(Some(std::slice::from_ref(&window.exe)))?;
-            if !self.state.settings.auto || desktop.find(window).is_some() {
-                return Ok(desktop);
-            }
-            // The pinned window closed. Look for an already running game
-            // now, even if the foreground didn't change during this scan.
-        }
-        platform::desktop(Some(&self.state.settings.games))
-    }
-
     fn tick(&mut self) {
         if self.stopping.as_ref().is_some_and(Session::finished)
             && let Some(session) = self.stopping.take()
@@ -476,29 +581,32 @@ impl Controller {
             session.join();
         }
 
-        if self.gallery.is_some()
-            || (!self.paused && (self.state.settings.auto || self.manual.is_some()))
-        {
-            match self.inventory() {
-                Ok(desktop) => {
-                    self.desktop = desktop;
-                    self.last_scan = Instant::now();
+        match inventory(
+            self.watch_windows,
+            self.paused,
+            &self.state.settings,
+            &mut self.manual,
+            platform::desktop,
+        ) {
+            Ok(desktop) => {
+                if self.watch_windows && desktop.windows != self.state.windows {
+                    self.state.windows.clone_from(&desktop.windows);
                 }
-                Err(error) => {
-                    self.stop_session();
-                    self.state.state = State::Error {
-                        message: format!("Cannot read game windows. {error}"),
-                    };
-                    return;
-                }
+                self.desktop = desktop;
+                self.last_scan = Instant::now();
             }
-        }
-        if self
-            .manual
-            .as_ref()
-            .is_some_and(|window| self.desktop.find(window).is_none())
-        {
-            self.manual = None;
+            Err(error) => {
+                // Throttle picker retries during teardown, too. A failed scan
+                // leaves the manual pin intact but its old list is unusable.
+                self.last_scan = Instant::now();
+                self.state.windows.clear();
+                self.desktop = Desktop::default();
+                self.stop_session();
+                self.state.state = State::Error {
+                    message: format!("Cannot read game windows. {error}"),
+                };
+                return;
+            }
         }
         let target = self
             .desktop
@@ -559,5 +667,105 @@ impl Controller {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn game(pid: u32) -> GameWindow {
+        GameWindow {
+            hwnd: 42,
+            pid,
+            title: "Round 1".into(),
+            exe: "manual.exe".into(),
+        }
+    }
+
+    #[test]
+    fn only_the_picker_requests_unfiltered_windows() {
+        let mut settings = Settings {
+            games: vec!["game.exe".into()],
+            ..Default::default()
+        };
+        let mut manual = None;
+        let mut scans = vec![];
+        let mut scan = |filter: Option<&[String]>| {
+            scans.push(filter.map(<[_]>::to_vec));
+            Ok(Desktop::default())
+        };
+        inventory(false, true, &settings, &mut manual, &mut scan).unwrap();
+        inventory(true, true, &settings, &mut manual, &mut scan).unwrap();
+        inventory(false, false, &settings, &mut manual, &mut scan).unwrap();
+        settings.auto = false;
+        inventory(false, false, &settings, &mut manual, &mut scan).unwrap();
+        inventory(true, false, &settings, &mut manual, &mut scan).unwrap();
+        assert_eq!(scans, [None, Some(settings.games), None]);
+    }
+
+    #[test]
+    fn closing_the_gallery_while_paused_preserves_the_pin_until_resume() {
+        let settings = Settings {
+            auto: false,
+            ..Default::default()
+        };
+        let mut manual = Some(game(10));
+        inventory(true, true, &settings, &mut manual, |_| {
+            Ok(Desktop::default())
+        })
+        .unwrap();
+        inventory(false, true, &settings, &mut manual, |_| {
+            panic!("unexpected scan")
+        })
+        .unwrap();
+        assert_eq!(manual, Some(game(10)));
+        for pid in [10, 11] {
+            let desktop = inventory(false, false, &settings, &mut manual, |filter| {
+                assert_eq!(filter.unwrap(), ["manual.exe"]);
+                Ok(Desktop {
+                    windows: vec![game(pid)],
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+            // A reused HWND with another PID is no longer the selected game.
+            assert_eq!(manual, (pid == 10).then(|| game(10)));
+            assert_eq!(
+                desktop.choose(&settings, false, manual.as_ref(), None),
+                manual.as_ref()
+            );
+        }
+    }
+
+    #[test]
+    fn missing_pin_falls_back_to_watch_list_only_after_a_successful_scan() {
+        let settings = Settings::default();
+        let mut manual = Some(game(10));
+        assert!(
+            inventory(false, false, &settings, &mut manual, |_| {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            })
+            .is_err()
+        );
+        assert_eq!(manual, Some(game(10)));
+        let mut scans = vec![];
+        inventory(false, false, &settings, &mut manual, |filter| {
+            scans.push(filter.unwrap().to_vec());
+            Ok(Desktop::default())
+        })
+        .unwrap();
+        assert_eq!(scans, [vec![game(10).exe], settings.games]);
+        assert!(manual.is_none());
+    }
+
+    #[test]
+    fn gallery_updates_preserve_save_readiness_and_visible_seconds() {
+        for ms in [0, 1, 16, 999, 1000, 1001, 29999, 30000, 120000] {
+            assert_eq!(displayed_buffer(ms) > 0, ms > 0);
+            assert_eq!(displayed_buffer(ms) / 1000, ms / 1000);
+        }
+        assert_eq!(displayed_buffer(16), displayed_buffer(999));
+        assert_eq!(displayed_buffer(1010), displayed_buffer(1999));
     }
 }

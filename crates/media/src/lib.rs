@@ -12,7 +12,9 @@ mod backend;
 mod export;
 mod player;
 
-pub use export::{Quality, export};
+pub use export::{
+    Estimate, ExportControl, ExportOptions, OptionalEncoders, Quality, export, optional_encoders,
+};
 pub use player::{Player, Snapshot};
 
 #[derive(Clone, Debug)]
@@ -22,10 +24,15 @@ pub struct Info {
     pub height: u32,
     pub fps: f64,
     pub bytes: u64,
-    pub has_audio: bool,
+    /// Tracks reported by the source, including inactive audio.
+    pub audio_tracks: u32,
 }
 
 impl Info {
+    pub fn has_audio(&self) -> bool {
+        self.audio_tracks != 0
+    }
+
     /// Preserve aspect ratio, avoid upscaling and keep the size of an individual
     /// preview bounded even for tall recordings or invalid input dimensions.
     fn fit(&self, max_width: u32, max_height: u32) -> (u32, u32) {
@@ -57,12 +64,16 @@ pub fn probe(path: &Path) -> Result<Info> {
 // Keep the platform source alive across metadata, thumbnails or rendering so
 // opening a card or exporting a selection only instantiates the reader once.
 fn open(path: &Path) -> Result<(Info, backend::Source)> {
+    open_expected(path, None)
+}
+
+fn open_expected(path: &Path, codec: Option<export::Codec>) -> Result<(Info, backend::Source)> {
     let metadata = path.metadata().context("Can't read the clip")?;
     ensure!(
         metadata.is_file() && metadata.len() > 0,
         "Empty or missing clip"
     );
-    let (mut info, source) = backend::open(path).context("Can't read video properties")?;
+    let (mut info, source) = backend::open(path, codec).context("Can't read video properties")?;
     ensure!(info.width > 0 && info.height > 0, "No video stream");
     ensure!(info.duration_ms > 0, "Clip has no duration");
     if !(0.01..=1000.0).contains(&info.fps) {

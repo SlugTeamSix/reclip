@@ -4,6 +4,7 @@ use std::{
     fs,
     io::{BufWriter, Seek, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -12,7 +13,7 @@ use mp4::{AacConfig, AvcConfig, Mp4Config, Mp4Sample, Mp4Writer, TrackConfig};
 use reclip_video::nal_units;
 use ruaac::{AacEncoder, EncoderOptions};
 
-use crate::replay::{Clip, PCM_FRAME, Picture, SAMPLE_RATE, SECOND};
+use crate::replay::{AUDIO_JITTER_FRAMES, Clip, PCM_FRAME, Picture, SAMPLE_RATE, SECOND, Sound};
 
 const AUDIO_BITRATE: u32 = 160_000;
 const BLOCK: usize = 1024;
@@ -77,10 +78,11 @@ fn video_track(first: &Picture, clip: &Clip) -> Result<TrackConfig> {
     Ok(track)
 }
 
-fn avc_sample(picture: &Picture, time: u64, next: u64) -> Result<Mp4Sample> {
+fn avc_sample(picture: &Picture, time: u64, next: u64, mut bytes: Vec<u8>) -> Result<Mp4Sample> {
     // MP4 carries length-prefixed AVC samples and stores the parameter sets
     // once in avcC. Keep SEI and all picture slices, including multi-slice IDRs.
-    let mut bytes = Vec::with_capacity(picture.data.len() + 16);
+    bytes.clear();
+    bytes.reserve_exact(picture.data.len() + 16);
     let mut slice = false;
     let mut idr = false;
     for unit in nal_units(&picture.data) {
@@ -148,24 +150,31 @@ fn mux(clip: &Clip, stream: &mut (impl Write + Seek)) -> Result<()> {
         });
         track.timescale = SAMPLE_RATE;
         writer.add_track(&track)?;
-        encode_audio(clip, first.pts, end)?.into_iter().peekable()
+        Some(AacStream::new(clip, first.pts, end)?)
     } else {
-        Vec::new().into_iter().peekable()
+        None
     };
 
     let mut time = 0;
+    let mut video = Vec::new();
     for (index, picture) in clip.pictures.iter().enumerate() {
         let next = clip
             .pictures
             .get(index + 1)
             .map_or(end, |p| samples(p.pts.saturating_sub(first.pts)));
-        ensure!(next > time, "Invalid video timestamps");
-        writer.write_sample(1, &avc_sample(picture, time, next)?)?;
-        while audio.peek().is_some_and(|sample| sample.start_time < next) {
-            writer.write_sample(2, &audio.next().unwrap())?;
+        ensure!(next > time && next <= end, "Invalid video timestamps");
+        let sample = avc_sample(picture, time, next, video)?;
+        writer.write_sample(1, &sample)?;
+        // The writer copied the payload into its own chunk. Reuse this
+        // allocation for the next conversion, including across keyframes.
+        video = sample.bytes.into();
+        if let Some(audio) = &mut audio {
+            audio.write_until(&mut writer, next)?;
         }
         time = next;
     }
+    // Release scratch space before the writer builds the MP4 index.
+    drop((audio, video));
     writer.write_end()?;
     Ok(())
 }
@@ -174,34 +183,37 @@ fn mux(clip: &Clip, stream: &mut (impl Write + Seek)) -> Result<()> {
 // video's QPC timeline, smoothing clock jitter smaller than two milliseconds.
 // A cursor over borrowed slices keeps extra PCM memory constant at one AAC frame.
 struct Pcm<'a> {
-    parts: Vec<(i64, &'a [u8])>,
-    cursor: usize,
+    packets: &'a [Arc<Sound>],
+    base: u64,
+    previous_end: Option<i64>,
 }
 
 impl<'a> Pcm<'a> {
     fn new(clip: &'a Clip, base: u64) -> Self {
-        let mut parts = Vec::with_capacity(clip.sounds.len());
-        let mut position: Option<i64> = None;
-        for sound in &clip.sounds {
-            let delta = i128::from(sound.pts) - i128::from(base);
-            let measured = (delta * i128::from(SAMPLE_RATE) / i128::from(SECOND)) as i64;
-            let start = position
-                .filter(|p| p.abs_diff(measured) <= 96)
-                .unwrap_or(measured);
-            let frames = (sound.pcm.len() / PCM_FRAME) as i64;
-            position = Some(start + frames);
-            parts.push((start, sound.pcm.as_slice()));
+        Self {
+            packets: &clip.sounds,
+            base,
+            previous_end: None,
         }
-        Self { parts, cursor: 0 }
     }
 
-    fn planar(&mut self, offset: i64, block: &mut [f32; 2 * BLOCK]) {
+    fn planar(&mut self, offset: i64, clip_end: i64, block: &mut [f32; 2 * BLOCK]) {
         block.fill(0.0);
-        let end = offset + BLOCK as i64;
-        while let Some(&(start, bytes)) = self.parts.get(self.cursor) {
+        // The final WASAPI packet can cross the end of the replay. Some
+        // decoders play the full AAC block despite the shorter MP4 duration.
+        // Only silence may enter the encoder after the last selected sample.
+        let end = (offset + BLOCK as i64).min(clip_end);
+        while let Some((sound, rest)) = self.packets.split_first() {
+            let delta = i128::from(sound.pts) - i128::from(self.base);
+            let measured = (delta * i128::from(SAMPLE_RATE) / i128::from(SECOND)) as i64;
+            let start = self
+                .previous_end
+                .filter(|p| p.abs_diff(measured) <= AUDIO_JITTER_FRAMES as u64)
+                .unwrap_or(measured);
             if start >= end {
                 break;
             }
+            let bytes = &sound.pcm;
             let limit = start + (bytes.len() / PCM_FRAME) as i64;
             for t in offset.max(start)..end.min(limit) {
                 let i = (t - start) as usize * PCM_FRAME;
@@ -213,53 +225,74 @@ impl<'a> Pcm<'a> {
             if limit > end {
                 break;
             }
-            self.cursor += 1;
+            self.previous_end = Some(limit);
+            self.packets = rest;
         }
     }
 }
 
-fn encode_audio(clip: &Clip, base: u64, end: u64) -> Result<Vec<Mp4Sample>> {
-    const {
-        assert!(ruaac::ENCODER_DELAY == BLOCK);
+// Feed the encoder only as far as the next video timestamp requires. Its
+// input clock leads the MP4 clock by lookahead and one block of priming.
+struct AacStream<'a> {
+    pcm: Pcm<'a>,
+    encoder: AacEncoder,
+    block: [f32; 2 * BLOCK],
+    bytes: Vec<u8>,
+    time: u64,
+    end: u64,
+}
+
+impl<'a> AacStream<'a> {
+    fn new(clip: &'a Clip, base: u64, end: u64) -> Result<Self> {
+        const { assert!(ruaac::ENCODER_DELAY == BLOCK) }
+        Ok(Self {
+            pcm: Pcm::new(clip, base),
+            encoder: AacEncoder::new(&EncoderOptions::new(SAMPLE_RATE, 2).bitrate(AUDIO_BITRATE))?,
+            block: [0.0; 2 * BLOCK],
+            bytes: Vec::new(),
+            time: 0,
+            end,
+        })
     }
-    let mut encoder = AacEncoder::new(&EncoderOptions::new(SAMPLE_RATE, 2).bitrate(AUDIO_BITRATE))?;
-    let mut pcm = Pcm::new(clip, base);
-    let mut block = [0.0f32; 2 * BLOCK];
-    let mut bytes = Vec::new();
-    let mut output = Vec::with_capacity((end as usize).div_ceil(BLOCK));
-    let mut priming = true;
-    let mut append = |unit: &[u8]| {
-        // The first raw access unit is entirely encoder delay. Align the
-        // remaining units with video time zero, including a short final unit.
-        if priming {
-            priming = false;
-            return;
-        }
-        let time = (output.len() * BLOCK) as u64;
-        if time < end {
-            output.push(Mp4Sample {
-                start_time: time,
-                duration: (end - time).min(BLOCK as u64) as u32,
+
+    fn write_until(&mut self, writer: &mut Mp4Writer<impl Write + Seek>, until: u64) -> Result<()> {
+        while self.time < until {
+            let offset = self.encoder.samples_in();
+            if offset < self.end {
+                self.pcm
+                    .planar(offset as i64, self.end as i64, &mut self.block);
+                if !self.encoder.encode(&self.block, &mut self.bytes)? {
+                    continue;
+                }
+            } else {
+                ensure!(
+                    self.encoder.finish(&mut self.bytes)?,
+                    "Incomplete audio encode"
+                );
+            }
+            // The first emitted unit is all priming, even when the entire
+            // clip fits in one block and the first unit comes from finish().
+            if self.encoder.access_units() == 1 {
+                continue;
+            }
+            let sample = Mp4Sample {
+                start_time: self.time,
+                duration: (self.end - self.time).min(BLOCK as u64) as u32,
                 rendering_offset: 0,
                 is_sync: true,
-                bytes: unit.to_vec().into(),
-            });
+                bytes: std::mem::take(&mut self.bytes).into(),
+            };
+            writer.write_sample(2, &sample)?;
+            self.time += u64::from(sample.duration);
+            // Mp4Writer copies into its chunk buffer synchronously.
+            self.bytes = sample.bytes.into();
         }
-    };
-    for offset in (0..end).step_by(BLOCK) {
-        pcm.planar(offset as i64, &mut block);
-        if encoder.encode(&block, &mut bytes)? {
-            append(&bytes);
+        if until == self.end {
+            // Drain any trailing padding without extending the audio track.
+            while self.encoder.finish(&mut self.bytes)? {}
         }
+        Ok(())
     }
-    while encoder.finish(&mut bytes)? {
-        append(&bytes);
-    }
-    ensure!(
-        output.len() == (end as usize).div_ceil(BLOCK),
-        "Incomplete audio encode"
-    );
-    Ok(output)
 }
 
 #[cfg(test)]

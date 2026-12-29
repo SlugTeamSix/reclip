@@ -1,6 +1,6 @@
 use super::*;
-use crate::replay::{Replay, Sound};
-use std::{process::Command, sync::Arc};
+use crate::replay::Replay;
+use std::{io::Cursor, process::Command};
 
 fn pcm_packet(pts: u64, count: usize, amplitude: i16) -> Sound {
     let mut pcm = Vec::with_capacity(count * PCM_FRAME);
@@ -27,14 +27,139 @@ fn sync_handles_leading_audio_jitter_and_silence() {
     };
     let mut stream = Pcm::new(&clip, base);
     let mut block = [0.0; BLOCK * 2];
-    stream.planar(0, &mut block);
+    stream.planar(0, i64::MAX, &mut block);
     assert!(block[..120].iter().all(|&s| s == 0.25));
     assert!(block[120..240].iter().all(|&s| s == 0.5));
     assert!(block[240..960].iter().all(|&s| s == 0.0));
     assert_eq!(block[BLOCK + 960], -0.25);
-    stream.planar(BLOCK as i64, &mut block);
+    stream.planar(BLOCK as i64, i64::MAX, &mut block);
     assert_eq!(block[447], 0.25);
     assert_eq!(block[448], 0.0);
+}
+
+#[test]
+fn a_packet_spanning_three_blocks_preserves_the_next_jitter_correction() {
+    let base = 10_000 * SECOND;
+    let clip = Clip {
+        width: 1280,
+        height: 720,
+        pictures: vec![],
+        sounds: vec![
+            Arc::new(pcm_packet(base, 2 * BLOCK + 16, 8192)),
+            // Starts 96 samples late. Snap to the previous packet's end.
+            Arc::new(pcm_packet(base + 45 * SECOND / 1000, 48, 16384)),
+            // A real gap of 192 samples follows.
+            Arc::new(pcm_packet(base + 48 * SECOND / 1000, 48, 4096)),
+        ],
+    };
+    let mut pcm = Pcm::new(&clip, base);
+    let mut block = [0.0; 2 * BLOCK];
+    for offset in [0, BLOCK] {
+        pcm.planar(offset as i64, i64::MAX, &mut block);
+        assert!(block[..BLOCK].iter().all(|&s| s == 0.25));
+    }
+    pcm.planar((2 * BLOCK) as i64, i64::MAX, &mut block);
+    assert!(block[..16].iter().all(|&s| s == 0.25));
+    assert!(block[16..64].iter().all(|&s| s == 0.5));
+    assert!(block[64..256].iter().all(|&s| s == 0.0));
+    assert!(block[256..304].iter().all(|&s| s == 0.125));
+    assert!(block[304..BLOCK].iter().all(|&s| s == 0.0));
+    assert!(block[BLOCK + 256..BLOCK + 304].iter().all(|&s| s == -0.125));
+}
+
+// Minimal H.264 sample headers suffice for checking MP4 timestamps. The
+// independent FFmpeg round-trip below covers actual picture decoding.
+fn timed_clip(end: u64) -> Clip {
+    let ticks = |sample| sample * SECOND / u64::from(SAMPLE_RATE);
+    let pictures = (0..end)
+        .step_by(800) // 60 fps
+        .map(|time| {
+            let key = time % u64::from(SAMPLE_RATE) == 0;
+            Arc::new(Picture {
+                pts: ticks(time),
+                duration: ticks((time + 800).min(end)) - ticks(time),
+                key,
+                data: if key {
+                    vec![0, 0, 1, 7, 77, 1, 31, 0, 0, 1, 8, 2, 0, 0, 1, 0x65, 4]
+                } else {
+                    vec![0, 0, 1, 0x41, 4]
+                },
+            })
+        })
+        .collect();
+    let sounds = (0..end)
+        .step_by(480)
+        .map(|time| Arc::new(pcm_packet(ticks(time), 480, 8192)))
+        .collect();
+    Clip {
+        width: 1280,
+        height: 720,
+        pictures,
+        sounds,
+    }
+}
+
+#[test]
+fn final_aac_padding_cannot_contain_samples_outside_the_replay() {
+    for end in [1, 799, 1023, 1024, 1025, 2047, 16000] {
+        let encode = |tail: i16| {
+            let mut clip = timed_clip(end);
+            let mut sound = pcm_packet(0, end as usize, 8192);
+            sound.pcm.extend(pcm_packet(0, BLOCK, tail).pcm);
+            clip.sounds = vec![Arc::new(sound)];
+            let mut stream = Cursor::new(Vec::new());
+            mux(&clip, &mut stream).unwrap();
+            stream.into_inner()
+        };
+        // Even the encoded bytes, including AAC padding, must be identical.
+        assert!(
+            encode(0) == encode(-24_000),
+            "audio leaked after sample {end}"
+        );
+    }
+}
+
+#[test]
+fn aac_priming_and_partial_last_units_match_the_video_timeline() {
+    for end in [1, 1023, 1024, 1025, 2047, 2048, 2049, 9001] {
+        let clip = timed_clip(end);
+        let mut stream = Cursor::new(Vec::new());
+        mux(&clip, &mut stream).unwrap();
+        let size = stream.position();
+        stream.set_position(0);
+        let mut mp4 = mp4::Mp4Reader::read_header(stream, size).unwrap();
+        let units = mp4.sample_count(2).unwrap();
+        assert_eq!(u64::from(units), end.div_ceil(BLOCK as u64));
+        for id in 1..=units {
+            let unit = mp4.read_sample(2, id).unwrap().unwrap();
+            let start = u64::from(id - 1) * BLOCK as u64;
+            assert_eq!(unit.start_time, start);
+            assert_eq!(u64::from(unit.duration), (end - start).min(BLOCK as u64));
+            assert!(!unit.bytes.is_empty());
+        }
+        let count = mp4.sample_count(1).unwrap();
+        let last = mp4.read_sample(1, count).unwrap().unwrap();
+        assert_eq!(last.start_time + u64::from(last.duration), end);
+    }
+}
+
+// cargo test --release -p reclip-recorder benchmark_audio -- --ignored --nocapture
+#[test]
+#[ignore = "manual release benchmark with synthetic PCM and minimal video"]
+fn benchmark_audio_mux() {
+    for seconds in [30, 120] {
+        let clip = timed_clip(seconds * u64::from(SAMPLE_RATE));
+        let mut stream = BufWriter::new(tempfile::tempfile().unwrap());
+        let start = std::time::Instant::now();
+        mux(&clip, &mut stream).unwrap();
+        stream.flush().unwrap();
+        eprintln!(
+            "{seconds}s, {} stereo packets, {} video frames, {:.2?}",
+            clip.sounds.len(),
+            clip.pictures.len(),
+            start.elapsed()
+        );
+    }
 }
 
 #[test]
@@ -69,7 +194,7 @@ fn avc_strips_annex_b_and_keeps_multiple_idr_slices() {
             0x65, 6,
         ],
     };
-    let sample = avc_sample(&picture, 0, 1600).unwrap();
+    let sample = avc_sample(&picture, 0, 1600, vec![0xff; 128]).unwrap();
     assert_eq!(
         sample.bytes.as_ref(),
         &[0, 0, 0, 3, 0x65, 4, 5, 0, 0, 0, 2, 0x65, 6]
@@ -165,6 +290,21 @@ fn mp4_roundtrip() {
         assert_eq!(streams.len(), count);
         assert_eq!(streams[0]["codec_name"], "h264");
         assert_eq!(streams[0]["nb_frames"], "600");
+        let file = fs::File::open(path).unwrap();
+        let len = file.metadata().unwrap().len();
+        let header = mp4::Mp4Reader::read_header(file, len).unwrap();
+        let summary = crate::check_stats::video_summary(&header.tracks()[&1]).unwrap();
+        let profile = streams[0]["profile"].as_str().unwrap();
+        let rate = streams[0]["bit_rate"]
+            .as_str()
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+            / 1e6;
+        assert_eq!(
+            summary,
+            format!("H.264 {profile} · CAVLC · {rate:.2} Mbps video")
+        );
         if count == 2 {
             assert_eq!(streams[1]["codec_name"], "aac");
             assert_eq!(streams[1]["sample_rate"], "48000");
@@ -191,7 +331,7 @@ fn mp4_roundtrip() {
         (preview.width, preview.height, preview.bgra.len()),
         (160, 90, 160 * 90 * 4)
     );
-    assert!(info.has_audio);
+    assert!(info.has_audio());
     assert_eq!(info.duration_ms, 20_000);
     let trimmed = reclip_media::export(
         &first,
@@ -203,7 +343,7 @@ fn mp4_roundtrip() {
     )
     .unwrap();
     let trim_info = reclip_media::probe(&trimmed).unwrap();
-    assert!(trim_info.has_audio && trim_info.duration_ms.abs_diff(2750) < 55);
+    assert!(trim_info.has_audio() && trim_info.duration_ms.abs_diff(2750) < 55);
     assert_eq!(reclip_core::library::scan(temp.path()).unwrap().len(), 3);
     let raw = Command::new("ffmpeg")
         .args(["-v", "error", "-i"])

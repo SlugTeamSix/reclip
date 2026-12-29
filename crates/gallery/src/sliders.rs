@@ -10,7 +10,7 @@ use reclip_core::{Command, MAX_SECONDS, MIN_SECONDS};
 use crate::{
     Gallery,
     theme::*,
-    timeline::{Marker, buffer_seconds},
+    timeline::{Marker, Timeline, buffer_seconds},
 };
 
 pub const RULER_HEIGHT: f32 = 28.;
@@ -26,6 +26,7 @@ pub enum Drag {
     Slider {
         track: Track,
         marker: Marker,
+        before: Option<Timeline>,
         origin: f32,
         width: f32,
     },
@@ -168,6 +169,7 @@ impl Gallery {
                     let width = (f32::from(area.size.width) - 20.).max(1.);
                     let x = f32::from(event.position.x);
                     let mut marker = Marker::Head;
+                    let mut before = None;
                     if track == Track::Trim {
                         app.pause_playback();
                         let Some(e) = &app.editor else { return };
@@ -179,6 +181,7 @@ impl Gallery {
                         // Preserve the grab offset on either handle. A simple click
                         // on a handle must not edit the clip.
                         if marker != Marker::Head {
+                            before = Some(e.trim);
                             let ms = if marker == Marker::In {
                                 e.trim.start
                             } else {
@@ -192,6 +195,7 @@ impl Gallery {
                         origin,
                         width,
                         marker,
+                        before,
                     });
                     app.drag_to(event.position, cx);
                     // Allow GPUI to focus the pressed slider so the next
@@ -280,6 +284,7 @@ impl Gallery {
                 marker,
                 origin,
                 width,
+                ..
             }) => {
                 let fraction = ((f32::from(pos.x) - origin) / width).clamp(0., 1.);
                 match track {
@@ -298,7 +303,14 @@ impl Gallery {
     }
 
     pub fn release(&mut self, cx: &mut Context<Self>) {
-        self.drag = None;
+        if let Some(Drag::Slider {
+            before: Some(before),
+            ..
+        }) = self.drag.take()
+            && let Some(editor) = &mut self.editor
+        {
+            editor.history.record(before, editor.trim);
+        }
         if let Some(value) = self.buffer_preview.take()
             && value != self.snapshot.settings.buffer_seconds
         {

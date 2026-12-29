@@ -27,7 +27,12 @@ impl Drop for Apartment {
     }
 }
 
-fn copy(path: &Path) -> Result<()> {
+pub fn sequence() -> u32 {
+    // SAFETY: This just reads the window station's clipboard change counter.
+    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+fn copy(path: &Path, expected: Option<u32>) -> Result<bool> {
     // SAFETY: This is a dedicated STA. The shell object and the source path
     // live through the flush, so paste still works after this thread exits.
     unsafe {
@@ -35,9 +40,37 @@ fn copy(path: &Path) -> Result<()> {
         let _apartment = Apartment;
         let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
         let data: IDataObject = item.BindToHandler(None, &BHID_DataObject)?;
+        // A long render can outlive the user's next Copy. Check just before
+        // the write. Windows does not offer an atomic compare-and-set here.
+        if expected.is_some_and(|old| sequence() != old) {
+            return Ok(false);
+        }
         OleSetClipboard(&data)?;
-        OleFlushClipboard()
+        OleFlushClipboard()?;
+        Ok(true)
     }
+}
+
+pub async fn copy_path(path: PathBuf, expected: Option<u32>) -> std::result::Result<(), String> {
+    let (tx, rx) = async_channel::bounded(1);
+    thread::Builder::new()
+        .name("copy-clip".into())
+        .spawn(move || {
+            let result = if path.is_file() {
+                match copy(&path, expected) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err("Clipboard changed. Use Copy file to replace it.".into()),
+                    Err(err) => Err(format!("Can't copy this file. {err}")),
+                }
+            } else {
+                Err("This file is unavailable. Refresh the gallery and try again.".to_owned())
+            };
+            let _ = tx.try_send(result);
+        })
+        .map_err(|err| format!("Can't start the clipboard worker. {err}"))?;
+    rx.recv()
+        .await
+        .map_err(|_| "The clipboard worker stopped.")?
 }
 
 impl Gallery {
@@ -45,35 +78,14 @@ impl Gallery {
         if self.copying {
             return;
         }
-        let (tx, rx) = async_channel::bounded(1);
-        let worker = thread::Builder::new()
-            .name("copy-clip".into())
-            .spawn(move || {
-                let result = if path.is_file() {
-                    copy(&path).map_err(|error| format!("Can't copy this file. {error}"))
-                } else {
-                    Err("This file is unavailable. Refresh the gallery and try again.".to_owned())
-                };
-                let _ = tx.try_send(result);
-            });
-        if let Err(err) = worker {
-            self.show(
-                format!("Can't start the clipboard worker. {err}"),
-                None,
-                true,
-                cx,
-            );
-            return;
-        }
         self.copying = true;
         cx.spawn(async move |view, cx| {
-            let result = rx.recv().await;
+            let result = copy_path(path, None).await;
             let _ = view.update(cx, |app, cx| {
                 app.copying = false;
                 match result {
-                    Ok(Ok(())) => app.show("MP4 copied. Paste it with Ctrl+V.", None, false, cx),
-                    Ok(Err(reason)) => app.show(reason, None, true, cx),
-                    Err(_) => app.show("The clipboard worker stopped.", None, true, cx),
+                    Ok(()) => app.show("MP4 copied. Paste it with Ctrl+V.", None, false, cx),
+                    Err(reason) => app.show(reason, None, true, cx),
                 }
             });
         })
@@ -98,10 +110,24 @@ mod tests {
     fn copied_file_survives_worker_exit() {
         let file = std::env::current_exe().unwrap();
         let target = file.clone();
-        thread::spawn(move || copy(&target))
-            .join()
-            .unwrap()
-            .unwrap();
+        let before = sequence();
+        assert!(
+            thread::spawn(move || copy(&target, Some(before)))
+                .join()
+                .unwrap()
+                .unwrap()
+        );
+        // A second, delayed export must leave the newer clipboard intact.
+        let changed = sequence();
+        assert_ne!(changed, before);
+        let target = file.clone();
+        assert!(
+            !thread::spawn(move || copy(&target, Some(before)))
+                .join()
+                .unwrap()
+                .unwrap()
+        );
+        assert_eq!(sequence(), changed);
         // SAFETY: Only read the shell-owned handle while the clipboard is open.
         let name = unsafe {
             OpenClipboard(None).unwrap();

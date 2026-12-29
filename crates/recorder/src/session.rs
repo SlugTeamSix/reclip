@@ -10,7 +10,7 @@ use reclip_video::{EncoderSettings, Event, Target};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc::Sender,
     },
@@ -93,7 +93,7 @@ impl Session {
                                     target.pid,
                                     scope,
                                     cancelled.clone(),
-                                    ring.clone(),
+                                    Arc::downgrade(&ring),
                                     control.clone(),
                                 ) {
                                     let _ = control.send(Input::Audio(id, Some(e.to_string())));
@@ -160,7 +160,7 @@ fn start_audio(
     pid: u32,
     scope: Audio,
     stop: Arc<AtomicBool>,
-    replay: Arc<Mutex<Replay>>,
+    replay: Weak<Mutex<Replay>>,
     tx: Sender<Input>,
 ) -> Result<()> {
     thread::Builder::new()
@@ -170,6 +170,11 @@ fn start_audio(
             while !stop.load(Ordering::Acquire) {
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     platform::capture_audio(pid, scope, &stop, |sound| {
+                        // Device activation and waits can outlive this session.
+                        // Never pin its entire video history on the audio thread.
+                        let Some(replay) = replay.upgrade() else {
+                            return;
+                        };
                         if failures > 0 {
                             let _ = tx.send(Input::Audio(id, None));
                             failures = 0;

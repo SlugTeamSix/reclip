@@ -12,24 +12,28 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use windows::{
-    Foundation::TimeSpan,
+    Foundation::{Metadata::ApiInformation, TimeSpan},
     Graphics::Imaging::{
         BitmapAlphaMode, BitmapDecoder, BitmapPixelFormat, BitmapTransform, ColorManagementMode,
         ExifOrientationMode, ImageStream,
     },
     Media::{
+        Core::{CodecCategory, CodecKind, CodecQuery},
         Editing::{MediaClip, MediaComposition, MediaTrimmingPreference, VideoFramePrecision},
         MediaProperties::{AudioEncodingProperties, MediaEncodingProfile, VideoEncodingQuality},
         Transcoding::TranscodeFailureReason,
     },
     Storage::StorageFile,
     Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
-    core::HSTRING,
+    core::{HSTRING, h},
 };
 use windows_collections::IIterable;
 use windows_future::{AsyncOperationProgressHandler, AsyncOperationWithProgressCompletedHandler};
 
-use super::{Frame, Info, export::Encoding};
+use super::{
+    Frame, Info,
+    export::{Codec, Encoding},
+};
 
 struct Apartment(std::marker::PhantomData<std::rc::Rc<()>>);
 
@@ -78,10 +82,13 @@ pub(super) struct Source {
     _apartment: Apartment,
 }
 
-pub(super) fn open(path: &Path) -> Result<(Info, Source)> {
+pub(super) fn open(path: &Path, expected: Option<Codec>) -> Result<(Info, Source)> {
     let _apartment = Apartment::enter()?;
     let source = clip(path)?;
     let properties = source.GetVideoEncodingProperties()?;
+    if let Some(codec) = expected {
+        codec.verify(&properties.Subtype()?.to_string_lossy())?;
+    }
     let rate = properties.FrameRate()?;
     Ok((
         Info {
@@ -90,7 +97,7 @@ pub(super) fn open(path: &Path) -> Result<(Info, Source)> {
             height: properties.Height()?,
             fps: f64::from(rate.Numerator()?) / f64::from(rate.Denominator()?),
             bytes: 0,
-            has_audio: source.EmbeddedAudioTracks()?.Size()? > 0,
+            audio_tracks: source.EmbeddedAudioTracks()?.Size()?,
         },
         Source {
             clip: source,
@@ -166,8 +173,68 @@ pub(super) fn thumbnails(
         .collect()
 }
 
-fn profile(settings: &Encoding) -> Result<MediaEncodingProfile> {
+pub(super) fn available(codec: Codec) -> Result<()> {
+    let _apartment = Apartment::enter()?;
+    mp4_profile(Some(codec))?;
+    Ok(())
+}
+
+fn mp4_profile(codec: Option<Codec>) -> Result<MediaEncodingProfile> {
     let profile = MediaEncodingProfile::CreateMp4(VideoEncodingQuality::HD720p)?;
+    let Some(codec) = codec else {
+        return Ok(profile);
+    };
+
+    // The AV1 factory is newer than some Windows 11 installations. Check that
+    // the OS exposes the factory and has both transforms for its FOURCC.
+    let (method, subtype) = match codec {
+        Codec::Hevc => (h!("CreateHevc"), h!("HEVC")),
+        Codec::Av1 => (h!("CreateAv1"), h!("AV01")),
+    };
+    ensure!(
+        ApiInformation::IsMethodPresent(
+            h!("Windows.Media.MediaProperties.MediaEncodingProfile"),
+            method,
+        )?,
+        "This version of Windows lacks the {} export profile",
+        codec.name()
+    );
+    let query = CodecQuery::new()?;
+    for (category, kind) in [
+        (CodecCategory::Encoder, "encoder"),
+        (CodecCategory::Decoder, "decoder"),
+    ] {
+        let codecs = query
+            .FindAllAsync(CodecKind::Video, category, subtype)?
+            .join()?;
+        ensure!(
+            codecs.Size()? > 0,
+            "No {} {kind} registered in Windows",
+            codec.name()
+        );
+    }
+
+    // Only take the requested video track from the optional preset. Keep the
+    // MPEG-4 container and set AAC separately after applying the video settings.
+    let preset = match codec {
+        Codec::Hevc => MediaEncodingProfile::CreateHevc(VideoEncodingQuality::HD720p)?,
+        Codec::Av1 => MediaEncodingProfile::CreateAv1(VideoEncodingQuality::HD720p)?,
+    };
+    profile.SetVideo(&preset.Video()?)?;
+    codec.verify(&profile.Video()?.Subtype()?.to_string_lossy())?;
+    let container = profile.Container()?.Subtype()?.to_string_lossy();
+    ensure!(
+        container.eq_ignore_ascii_case("MPEG4")
+            || container
+                .trim_matches(['{', '}'])
+                .eq_ignore_ascii_case("dc6cd05d-b9d0-40ef-bd35-fa622c1ab28a"),
+        "Windows could not prepare an MP4 container"
+    );
+    Ok(profile)
+}
+
+fn profile(settings: &Encoding) -> Result<MediaEncodingProfile> {
+    let profile = mp4_profile(settings.codec)?;
     let video = profile.Video()?;
     video.SetWidth(settings.width)?;
     video.SetHeight(settings.height)?;
@@ -189,6 +256,7 @@ pub(super) fn render(
     output: &Path,
     range: Range<u64>,
     settings: &Encoding,
+    control: &super::ExportControl,
     mut progress: impl FnMut(u8),
 ) -> Result<()> {
     let source = &source.clip;
@@ -199,9 +267,20 @@ pub(super) fn render(
             Duration: duration.Duration - timespan(range.end).Duration,
         })?;
     }
+    let audio_tracks = source.EmbeddedAudioTracks()?.Size()?;
+    if settings.audio_bps == 0 && audio_tracks > 0 {
+        // Defense in depth for an explicit silent export. The profile also
+        // omits audio and we reject any sound track in the staged result.
+        source.SetVolume(0.0)?;
+    } else if audio_tracks > 1 {
+        // Match the export notice and the FFmpeg backend, even when an
+        // imported file marks a different track as the player's default.
+        source.SetSelectedEmbeddedAudioTrackIndex(0)?;
+    }
     let composition = MediaComposition::new()?;
     composition.Clips()?.Append(source)?;
     // Precise re-encodes cut boundaries between keyframes and trims embedded audio.
+    control.check()?;
     let operation = composition.RenderToFileWithProfileAsync(
         &file(output)?,
         MediaTrimmingPreference::Precise,
@@ -230,13 +309,27 @@ pub(super) fn render(
         let _ = done.send(None);
         Ok(())
     }))?;
-    while let Some(pct) = updates.recv()? {
-        progress(pct);
+    // Some encoders post no progress during a long stage. Observe a cancel
+    // even then, and wait for Windows to release the staged file before cleanup.
+    let mut stopping = false;
+    loop {
+        if !stopping && control.cancelled() {
+            stopping = true;
+            let _ = operation.Cancel();
+        }
+        match updates.recv_timeout(std::time::Duration::from_millis(250)) {
+            Ok(Some(pct)) if !stopping => progress(pct),
+            Ok(None) => break,
+            Ok(Some(_)) | Err(mpsc::RecvTimeoutError::Timeout) => (),
+            Err(mpsc::RecvTimeoutError::Disconnected) => bail!("Windows stopped exporting"),
+        }
     }
+    control.check()?;
     match operation.GetResults()? {
         TranscodeFailureReason::None => Ok(()),
         TranscodeFailureReason::CodecNotFound => {
-            bail!("Windows could not find the H.264 or AAC codec")
+            let name = settings.codec.map_or("H.264", Codec::name);
+            bail!("Windows could not find the {name} or AAC codec")
         }
         TranscodeFailureReason::InvalidProfile => {
             bail!("Unsupported video format. Try Compact quality.")

@@ -2,7 +2,7 @@ use gpui::{
     Context, Div, ElementId, FontWeight, PathPromptOptions, Role, Toggled, div, prelude::*, px,
     relative, rgb, rgba, uniform_list,
 };
-use reclip_core::{Audio, Command, GameWindow, MAX_SECONDS, MIN_SECONDS, Quality, State};
+use reclip_core::{Audio, Command, GameWindow, MAX_SECONDS, MIN_SECONDS, Quality, SaveKey, State};
 
 use crate::{
     Gallery, Panel,
@@ -96,6 +96,7 @@ impl Gallery {
         let seconds = self
             .buffer_preview
             .unwrap_or(self.snapshot.settings.buffer_seconds);
+        let mb = self.snapshot.settings.replay_bytes(seconds) as f64 / 1e6;
         let fraction = |s: u32| {
             (s.clamp(MIN_SECONDS, MAX_SECONDS) - MIN_SECONDS) as f32
                 / (MAX_SECONDS - MIN_SECONDS) as f32
@@ -106,6 +107,16 @@ impl Gallery {
                 row()
                     .mb(px(5.))
                     .child(title("Replay length"))
+                    .child(
+                        muted(format!("~{mb:.0} MB RAM"))
+                            .id("buffer-ram")
+                            .ml(px(12.))
+                            .text_size(px(12.))
+                            .whitespace_nowrap()
+                            .tooltip(hint(
+                                "Estimated replay data. The encoder and app use additional memory.",
+                            )),
+                    )
                     .child(spacer())
                     .child(mono(format!("{seconds} s")).text_size(px(14.))),
             )
@@ -168,6 +179,7 @@ impl Gallery {
                     (Panel::Recorder, "Recorder"),
                     (Panel::Games, "Known games"),
                     (Panel::Windows, "Open windows"),
+                    (Panel::Shortcuts, "Shortcuts"),
                 ]
                 .into_iter()
                 .map(|(tab, label)| {
@@ -193,9 +205,11 @@ impl Gallery {
             );
         let body = match panel {
             Panel::Recorder => self.recorder(compact, cx).into_any_element(),
+            Panel::Shortcuts => self.shortcuts(compact, cx).into_any_element(),
             Panel::Games => self.games(cx).into_any_element(),
             Panel::Windows => self.windows(cx).into_any_element(),
             Panel::Library => self.library(cx).into_any_element(),
+            Panel::Export => return self.export_menu(cx),
         };
         row()
             .absolute()
@@ -231,6 +245,113 @@ impl Gallery {
                     .child(header)
                     .when(!library, |c| c.child(tabs).child(rule()))
                     .child(body),
+            )
+    }
+
+    fn shortcuts(&self, compact: bool, cx: &mut Context<Self>) -> Button {
+        let chosen = self.snapshot.settings.save_key;
+        let conflict = self.snapshot.shortcut_conflict();
+        let note = if conflict {
+            format!(
+                "{} is in use. Pick another key or use Save replay in the tray.",
+                chosen.label()
+            )
+        } else if chosen == SaveKey::Off {
+            "Use Save replay in the gallery or tray.".to_owned()
+        } else {
+            "Active only during capture. Changing the key keeps your replay.".to_owned()
+        };
+        let keys = row()
+            .id("save-key")
+            .role(Role::RadioGroup)
+            .aria_label("Save replay key")
+            .flex_shrink_0()
+            .bg(rgb(WELL))
+            .rounded(px(6.))
+            .p(px(3.))
+            .gap(px(3.))
+            .children(SaveKey::ALL.map(|key| {
+                let selected = chosen == key;
+                segment(key.label(), key.label(), selected)
+                    .role(Role::RadioButton)
+                    .aria_toggled(if selected {
+                        Toggled::True
+                    } else {
+                        Toggled::False
+                    })
+                    .child(key.label())
+                    .on_click(
+                        cx.listener(move |app, _, _, cx| app.send(Command::SetSaveKey(key), cx)),
+                    )
+            }));
+        let group = |name: &'static str, items: &[(&'static str, &'static str)]| {
+            column()
+                .min_w(px(0.))
+                .flex_1()
+                .gap(px(if compact { 5. } else { 13. }))
+                .child(title(name).mb(px(3.)))
+                .children(items.iter().map(|&(label, binding)| {
+                    row()
+                        .gap(px(5.))
+                        .child(muted(label))
+                        .child(spacer())
+                        .child(mono(binding))
+                }))
+        };
+        column()
+            .id("shortcuts")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .gap(px(if compact { 12. } else { 21. }))
+            .px(px(24.))
+            .py(px(if compact { 12. } else { 21. }))
+            .child(
+                column()
+                    .flex_shrink_0()
+                    .gap(px(8.))
+                    .child(title("Save replay"))
+                    .child(keys)
+                    .child(
+                        muted(note)
+                            .text_size(px(12.))
+                            .when(conflict, |t| t.text_color(rgb(ALERT))),
+                    ),
+            )
+            .child(rule())
+            .child(
+                row()
+                    .flex_shrink_0()
+                    .items_start()
+                    .gap(px(38.))
+                    .child(group(
+                        "Playback & trim",
+                        &[
+                            ("Play or pause", "Space"),
+                            ("Step a frame", "← / →"),
+                            ("Move a second", "Shift + ← / →"),
+                            ("Mark start or end", "I / O"),
+                            ("Go to an edge", "Home / End"),
+                            ("Loop selection", "L"),
+                            ("Mute preview", "M"),
+                            ("Reset selection", "R"),
+                            ("Undo or redo", "Ctrl+Z / Ctrl+Y"),
+                        ],
+                    ))
+                    .child(group(
+                        "Files & navigation",
+                        &[
+                            ("Export MP4", "Ctrl+E"),
+                            #[cfg(windows)]
+                            ("Export and copy", "Ctrl+Shift+E"),
+                            ("Clip library", "Ctrl+L"),
+                            ("Clips folder", "Ctrl+O"),
+                            ("Refresh list", "F5"),
+                            ("Settings", "Ctrl+,"),
+                            ("Shortcuts", "F1"),
+                            ("Close panel", "Esc"),
+                        ],
+                    )),
             )
     }
 
