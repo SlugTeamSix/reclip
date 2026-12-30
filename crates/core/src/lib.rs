@@ -3,7 +3,15 @@ mod audio;
 pub mod icons;
 pub mod library;
 pub mod log;
-pub use audio::{AudioLevels, InputList, MicrophoneDevice, RecordingMix, SaveFeedback};
+pub mod pads;
+mod shortcuts;
+pub use audio::{
+    AppList, AppSound, AppStatus, AudioLevels, InputList, MAX_APPS, MicrophoneDevice, RecordingMix,
+    SaveFeedback,
+};
+pub use shortcuts::{
+    Key, MAX_SHORTCUTS, Modifiers, MouseButton, SAVE_LENGTHS, Shortcut, Trigger, valid_shortcuts,
+};
 pub mod updates;
 
 use std::path::PathBuf;
@@ -27,12 +35,18 @@ pub struct Settings {
     pub auto: bool,
     pub games: Vec<String>,
     pub quality: Quality,
+    /// Used when the quality is Custom, and remembered otherwise.
+    pub custom_quality: CustomQuality,
     pub audio: Audio,
+    /// With the Game source, whether to record the game itself.
+    pub game_sound: bool,
+    /// With the Game source, other apps to record alongside it.
+    pub apps: Vec<AppSound>,
     pub microphone: bool,
     pub microphone_device: Option<MicrophoneDevice>,
     pub mix: RecordingMix,
     pub save_feedback: SaveFeedback,
-    pub save_key: SaveKey,
+    pub shortcuts: Vec<Shortcut>,
     pub hide_capture_border: bool,
     pub update_reminders: bool,
 }
@@ -43,17 +57,32 @@ impl Settings {
         self.microphone && self.audio != Audio::Off
     }
 
+    /// Maximum height, frames per second and target bits per second.
+    pub fn video(&self) -> (u32, u32, u32) {
+        self.quality.parameters().unwrap_or_else(|| {
+            let custom = self.custom_quality.clamped();
+            (custom.height, custom.fps, custom.mbps * 1_000_000)
+        })
+    }
+
+    /// Apps to record besides the game. All apps already includes them.
+    pub fn recorded_apps(&self) -> impl Iterator<Item = &AppSound> {
+        self.apps
+            .iter()
+            .filter(|app| app.enabled && self.audio == Audio::Game)
+    }
+
     /// Nominal payload of the unsaved replay. The extra keyframe and any GPU
     /// surfaces, encoder allocations and saves in progress are separate.
     pub fn replay_bytes(&self, seconds: u32) -> u64 {
-        let (_, _, video_bps) = self.quality.parameters();
-        let pcm = match self.audio {
+        let (_, _, video_bps) = self.video();
+        let stereo = match self.audio {
             Audio::Off => 0,
-            _ => {
-                u64::from(SAMPLE_RATE)
-                    * (PCM_FRAME + usize::from(self.microphone) * MIC_FRAME) as u64
-            }
+            Audio::System => 1,
+            Audio::Game => usize::from(self.game_sound) + self.recorded_apps().count(),
         };
+        let frame = stereo * PCM_FRAME + usize::from(self.mic_enabled()) * MIC_FRAME;
+        let pcm = u64::from(SAMPLE_RATE) * frame as u64;
         (u64::from(video_bps / 8) + pcm) * u64::from(seconds)
     }
 }
@@ -77,12 +106,15 @@ impl Default for Settings {
                 .map(|(name, _)| (*name).to_owned())
                 .collect(),
             quality: Quality::Balanced,
+            custom_quality: CustomQuality::default(),
             audio: Audio::Game,
+            game_sound: true,
+            apps: Vec::new(),
             microphone: true,
             microphone_device: None,
             mix: RecordingMix::default(),
             save_feedback: SaveFeedback::default(),
-            save_key: SaveKey::F8,
+            shortcuts: vec![Shortcut::default()],
             hide_capture_border: false,
             update_reminders: true,
         }
@@ -99,15 +131,57 @@ pub enum Quality {
     Performance,
     Balanced,
     High,
+    Custom,
 }
 
 impl Quality {
-    /// Maximum height, frames per second and target bits per second.
-    pub fn parameters(self) -> (u32, u32, u32) {
+    /// Maximum height, frames per second and target bits per second of a preset.
+    pub fn parameters(self) -> Option<(u32, u32, u32)> {
         match self {
-            Self::Performance => (720, 30, 5_000_000),
-            Self::Balanced => (1080, 60, 12_000_000),
-            Self::High => (1440, 60, 20_000_000),
+            Self::Performance => Some((720, 30, 5_000_000)),
+            Self::Balanced => Some((1080, 60, 12_000_000)),
+            Self::High => Some((1440, 60, 20_000_000)),
+            Self::Custom => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomQuality {
+    pub height: u32,
+    pub fps: u32,
+    /// Megabits per second.
+    pub mbps: u32,
+}
+
+impl CustomQuality {
+    pub const HEIGHTS: [u32; 5] = [480, 720, 1080, 1440, 2160];
+    pub const RATES: [u32; 4] = [30, 60, 90, 120];
+    pub const MIN_MBPS: u32 = 1;
+    pub const MAX_MBPS: u32 = 50;
+
+    /// H.264 decoders on phones, TVs and older PCs stop at 4K60.
+    pub fn max_fps(height: u32) -> u32 {
+        if height > 1440 { 60 } else { 120 }
+    }
+
+    pub fn clamped(self) -> Self {
+        let height = self.height.clamp(360, 2160) & !1;
+        Self {
+            height,
+            fps: self.fps.clamp(15, Self::max_fps(height)),
+            mbps: self.mbps.clamp(Self::MIN_MBPS, Self::MAX_MBPS),
+        }
+    }
+}
+
+impl Default for CustomQuality {
+    fn default() -> Self {
+        Self {
+            height: 720,
+            fps: 60,
+            mbps: 7,
         }
     }
 }
@@ -117,43 +191,6 @@ pub enum Audio {
     Game,
     System,
     Off,
-}
-
-/// One global shortcut while capturing. F5 is used by the gallery and F12
-/// is reserved by Windows. A fixed list keeps ordinary typing keys available.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SaveKey {
-    F6,
-    F7,
-    F8,
-    F9,
-    F10,
-    F11,
-    Off,
-}
-
-impl SaveKey {
-    pub const ALL: [Self; 7] = [
-        Self::F6,
-        Self::F7,
-        Self::F8,
-        Self::F9,
-        Self::F10,
-        Self::F11,
-        Self::Off,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::F6 => "F6",
-            Self::F7 => "F7",
-            Self::F8 => "F8",
-            Self::F9 => "F9",
-            Self::F10 => "F10",
-            Self::F11 => "F11",
-            Self::Off => "Off",
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,6 +253,12 @@ pub struct Snapshot {
     pub microphone: MicStatus,
     #[serde(default)]
     pub inputs: InputList,
+    /// Running apps to choose from, only while the picker is open.
+    #[serde(default)]
+    pub sound_apps: AppList,
+    /// One entry for each of the settings' apps, in the same order.
+    #[serde(default)]
+    pub app_status: Vec<AppStatus>,
     #[serde(default)]
     pub testing_input: bool,
     #[serde(default)]
@@ -242,7 +285,9 @@ pub struct Snapshot {
     pub notice_is_error: bool,
     pub warning: Option<String>,
     pub saved: Option<PathBuf>,
-    pub hotkey_registered: bool,
+    /// Shortcuts that another program is holding while Reclip needs them.
+    #[serde(default)]
+    pub busy_shortcuts: Vec<Trigger>,
 }
 
 impl Snapshot {
@@ -251,21 +296,23 @@ impl Snapshot {
     }
 
     pub fn shortcut_conflict(&self) -> bool {
-        self.settings.save_key != SaveKey::Off
-            && !self.hotkey_registered
-            && (self.buffered_ms > 0
-                || matches!(self.state, State::Starting { .. } | State::Recording { .. }))
+        !self.busy_shortcuts.is_empty()
     }
 
-    pub fn visible_key(&self) -> Option<&'static str> {
-        let key = self.settings.save_key;
-        (key != SaveKey::Off && !self.shortcut_conflict()).then(|| key.label())
+    /// The first working shortcut that saves the whole replay, as Save replay does.
+    pub fn visible_key(&self) -> Option<String> {
+        self.settings
+            .shortcuts
+            .iter()
+            .find(|s| s.seconds.is_none() && !self.busy_shortcuts.contains(&s.trigger))
+            .map(|s| s.trigger.to_string())
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
-    Save,
+    /// Save the most recent seconds, or the whole replay.
+    Save(Option<u32>),
     Pause,
     Resume,
     Record(GameWindow),
@@ -273,6 +320,15 @@ pub enum Command {
     SetAuto(bool),
     SetBuffer(u32),
     SetAudio(Audio),
+    SetGameSound(bool),
+    /// Record another app beside the game, by the filename of its program.
+    AddApp(String),
+    /// Change whether a listed app is recorded.
+    SetAppEnabled(String, bool),
+    SetAppLevel(String, u8),
+    RemoveApp(String),
+    /// Refresh the running apps while the picker is open.
+    ListApps,
     SetMicrophone(bool),
     SelectMicrophone(Option<MicrophoneDevice>),
     SetMix(RecordingMix),
@@ -282,12 +338,16 @@ pub enum Command {
     SetStartOnLogin(bool),
     SetSaveFeedback(SaveFeedback),
     AddMissingGames,
-    SetSaveKey(SaveKey),
+    SetShortcuts(Vec<Shortcut>),
+    /// Release every shortcut so the gallery can hear a new one being pressed.
+    EditShortcuts(bool),
     SetHideCaptureBorder(bool),
     SetUpdateReminders(bool),
     CheckForUpdates,
     DismissUpdate(updates::Release),
     SetQuality(Quality),
+    /// Also switches to the custom quality.
+    SetCustomQuality(CustomQuality),
     SetFolder(PathBuf),
     /// Notification from the gallery, never a request to remove a file.
     ClipDeleted(PathBuf),
@@ -341,28 +401,91 @@ mod tests {
         ] {
             state.state = ended;
             assert!(state.can_save());
-            assert!(state.shortcut_conflict());
         }
         state.state = State::Paused;
         assert!(!state.can_save());
     }
 
     #[test]
-    fn shortcut_conflicts_only_apply_when_a_key_is_expected() {
+    fn the_save_button_shows_a_working_key_for_the_whole_replay() {
         let mut state = Snapshot::default();
-        assert_eq!(state.visible_key(), Some("F8"));
-        state.state = State::Starting {
-            game: "Test".into(),
-        };
+        assert_eq!(state.visible_key().as_deref(), Some("F8"));
+        state.busy_shortcuts = vec![Trigger::F8];
         assert!(state.shortcut_conflict());
         assert_eq!(state.visible_key(), None);
-        state.hotkey_registered = true;
-        state.settings.save_key = SaveKey::F11;
-        assert_eq!(state.visible_key(), Some("F11"));
-        state.hotkey_registered = false;
-        state.settings.save_key = SaveKey::Off;
-        assert!(!state.shortcut_conflict());
+        let entry = |text: &str, seconds| Shortcut {
+            trigger: text.parse().unwrap(),
+            seconds,
+        };
+        // A shorter save does something else, so never show its key there.
+        state.settings.shortcuts = vec![
+            entry("F9", Some(30)),
+            entry("F8", None),
+            entry("Alt+F10", None),
+        ];
+        assert_eq!(state.visible_key().as_deref(), Some("Alt+F10"));
+        state.busy_shortcuts.clear();
+        assert_eq!(state.visible_key().as_deref(), Some("F8"));
+        state.settings.shortcuts.truncate(1);
         assert_eq!(state.visible_key(), None);
+        assert!(!state.shortcut_conflict());
+    }
+
+    #[test]
+    fn custom_quality_reaches_720p60_at_seven_megabits_and_stays_in_range() {
+        let mut settings = Settings {
+            quality: Quality::Custom,
+            ..Default::default()
+        };
+        assert_eq!(settings.video(), (720, 60, 7_000_000));
+        settings.custom_quality = CustomQuality {
+            height: 9000,
+            fps: 1000,
+            mbps: 0,
+        };
+        assert_eq!(settings.video(), (2160, 60, 1_000_000));
+        settings.custom_quality = CustomQuality {
+            height: 1,
+            fps: 0,
+            mbps: 900,
+        };
+        assert_eq!(settings.video(), (360, 15, 50_000_000));
+        for height in CustomQuality::HEIGHTS {
+            for fps in CustomQuality::RATES {
+                let chosen = CustomQuality {
+                    height,
+                    fps,
+                    mbps: 7,
+                };
+                assert_eq!(
+                    chosen.clamped() == chosen,
+                    fps <= CustomQuality::max_fps(height)
+                );
+            }
+        }
+        // A preset ignores the remembered custom values.
+        settings.quality = Quality::High;
+        assert_eq!(settings.video(), (1440, 60, 20_000_000));
+    }
+
+    #[test]
+    fn only_the_game_source_records_chosen_apps() {
+        let mut settings = Settings {
+            microphone: false,
+            quality: Quality::Performance,
+            ..Default::default()
+        };
+        let base = settings.replay_bytes(20);
+        settings.apps = vec![AppSound::new("Discord.exe"), AppSound::new("Spotify.exe")];
+        settings.apps[1].enabled = false;
+        assert_eq!(settings.recorded_apps().count(), 1);
+        assert_eq!(settings.replay_bytes(20), base + 20 * 192_000);
+        settings.game_sound = false;
+        assert_eq!(settings.replay_bytes(20), base);
+        for audio in [Audio::System, Audio::Off] {
+            settings.audio = audio;
+            assert_eq!(settings.recorded_apps().count(), 0);
+        }
     }
 
     #[test]

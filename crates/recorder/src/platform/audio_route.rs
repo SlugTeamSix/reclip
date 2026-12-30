@@ -5,6 +5,8 @@ use reclip_core::Audio;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioSource {
     Game(u32),
+    /// Another chosen app. It has the same limits as the game.
+    App(u32),
     System,
     Microphone,
 }
@@ -36,7 +38,8 @@ mod routing {
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Route {
-        Game(u32),
+        /// One process and everything it started.
+        Process(u32),
         FollowDefault(Device),
         FixedDefault(Device),
     }
@@ -50,7 +53,7 @@ mod routing {
             return Ok(None);
         }
         let device = match source {
-            AudioSource::Game(pid) => return open(Route::Game(pid)),
+            AudioSource::Game(pid) | AudioSource::App(pid) => return open(Route::Process(pid)),
             AudioSource::System => Device::Output,
             AudioSource::Microphone => Device::Input,
         };
@@ -89,6 +92,7 @@ mod tests {
         let game = AudioSource::playback(Audio::Game, 17).unwrap();
         let system = AudioSource::playback(Audio::System, 17).unwrap();
         assert!(start(game, &stop, &mut open).is_err());
+        assert!(start(AudioSource::App(23), &stop, &mut open).is_err());
         assert_eq!(
             start(system, &stop, &mut open).unwrap(),
             Some(Route::FixedDefault(Device::Output))
@@ -100,7 +104,8 @@ mod tests {
         assert_eq!(
             attempts,
             [
-                Route::Game(17),
+                Route::Process(17),
+                Route::Process(23),
                 Route::FollowDefault(Device::Output),
                 Route::FixedDefault(Device::Output),
                 Route::FollowDefault(Device::Input),

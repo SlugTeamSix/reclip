@@ -18,11 +18,9 @@ mod split;
 use ruaac::{AacEncoder, EncoderOptions};
 
 use crate::replay::{
-    AUDIO_JITTER_FRAMES, Clip, MIC_FRAME, PCM_FRAME, Picture, SAMPLE_RATE, SECOND, Sound,
+    AUDIO_JITTER_FRAMES, AppTrack, Clip, MIC_FRAME, PCM_FRAME, Picture, SAMPLE_RATE, SECOND, Sound,
 };
 
-const AUDIO_BITRATE: u32 = 160_000;
-const VOICE_BITRATE: u32 = 80_000;
 const BLOCK: usize = 1024;
 
 // Recording checks are always excluded from automatic cleanup.
@@ -75,23 +73,16 @@ pub fn save_recording(
     };
     // Separate tracks are optional. Encode the selected interval only,
     // independently of any extra frames needed by the long-GOP decoder.
-    let separate = mix.separate_tracks
-        && mix.game_level != 0
-        && mix.mic_level != 0
-        && !clip.sounds.is_empty()
-        && !clip.mic.is_empty();
+    // One source alone needs no extra track.
+    let sources = [
+        mix.game_level != 0 && !clip.sounds.is_empty(),
+        mix.mic_level != 0 && !clip.mic.is_empty(),
+        clip.apps.iter().any(audible),
+    ];
+    let separate = mix.separate_tracks && sources.iter().filter(|&&used| used).count() > 1;
     let duration_ms = {
         let mut stream = BufWriter::with_capacity(256 * 1024, output.as_file_mut());
-        let audio = if separate {
-            RecordingMix {
-                mic_level: 0,
-                game_level: 0,
-                ..mix
-            }
-        } else {
-            mix
-        };
-        let duration = mux_with_mix(&clip, &mut stream, audio)?;
+        let duration = mux_with_mix(&clip, &mut stream, (!separate).then_some(mix))?;
         stream.flush()?;
         duration
     };
@@ -223,7 +214,16 @@ fn samples(delta: u64) -> u64 {
     (delta * u64::from(SAMPLE_RATE) + SECOND / 2) / SECOND
 }
 
-fn mux_with_mix(clip: &Clip, stream: &mut (impl Write + Seek), mix: RecordingMix) -> Result<u64> {
+fn audible(app: &AppTrack) -> bool {
+    app.level != 0 && !app.sounds.is_empty()
+}
+
+/// Without a mix, write the video alone and leave the audio for later.
+fn mux_with_mix(
+    clip: &Clip,
+    stream: &mut (impl Write + Seek),
+    mix: Option<RecordingMix>,
+) -> Result<u64> {
     let first = clip.pictures.first().context("The replay is empty")?;
     let last = clip.pictures.last().unwrap();
     let span = last
@@ -240,20 +240,14 @@ fn mux_with_mix(clip: &Clip, stream: &mut (impl Write + Seek), mix: RecordingMix
     let end = samples(span).max(1);
     let mut writer = Mp4Writer::write_start(stream, &mp4_config()?)?;
     writer.add_track(&video_track(first, clip)?)?;
-    let mut audio = if (mix.game_level > 0 && !clip.sounds.is_empty())
-        || (mix.mic_level > 0 && !clip.mic.is_empty())
-    {
-        Some(AudioWriter::new(
-            &mut writer,
-            clip,
-            first.pts,
-            end,
-            mix,
-            false,
-        )?)
-    } else {
-        None
-    };
+    let audio = mix.filter(|mix| {
+        (mix.game_level > 0 && !clip.sounds.is_empty())
+            || (mix.mic_level > 0 && !clip.mic.is_empty())
+            || clip.apps.iter().any(audible)
+    });
+    let mut audio = audio
+        .map(|mix| AudioWriter::new(&mut writer, clip, first.pts, end, mix, false))
+        .transpose()?;
 
     let mut time = 0;
     let mut video = Vec::new();
@@ -314,9 +308,27 @@ fn split_tracks(clip: &Clip, stream: &mut (impl Write + Seek), mix: RecordingMix
 struct Pcm<'a> {
     playback: CursorPcm<'a>,
     mic: CursorPcm<'a>,
+    apps: Vec<(CursorPcm<'a>, f32)>,
     filter: MicFilter,
     game_gain: f32,
     mic_gain: f32,
+}
+
+/// One AAC block from each source. Stereo blocks hold left, then right.
+struct Block {
+    game: [f32; 2 * BLOCK],
+    apps: [f32; 2 * BLOCK],
+    mic: [f32; BLOCK],
+}
+
+impl Default for Block {
+    fn default() -> Self {
+        Self {
+            game: [0.; 2 * BLOCK],
+            apps: [0.; 2 * BLOCK],
+            mic: [0.; BLOCK],
+        }
+    }
 }
 
 impl<'a> Pcm<'a> {
@@ -324,20 +336,29 @@ impl<'a> Pcm<'a> {
         Self {
             playback: CursorPcm::new(&clip.sounds, base),
             mic: CursorPcm::new(&clip.mic, base),
+            apps: clip
+                .apps
+                .iter()
+                .filter(|app| audible(app))
+                .map(|app| {
+                    let level = app.level.min(RecordingMix::MAX_LEVEL);
+                    (CursorPcm::new(&app.sounds, base), f32::from(level) / 100.)
+                })
+                .collect(),
             filter: MicFilter::new(opt.suppression, opt.gate_db),
             game_gain: f32::from(opt.game_level) / 100.,
             mic_gain: f32::from(opt.mic_level) / 100.,
         }
     }
 
-    fn read(
-        &mut self,
-        offset: i64,
-        clip_end: i64,
-        stereo: &mut [f32; 2 * BLOCK],
-        mono: &mut [f32; BLOCK],
-    ) {
+    fn read(&mut self, offset: i64, clip_end: i64, block: &mut Block) {
+        let Block {
+            game: stereo,
+            apps,
+            mic: mono,
+        } = block;
         stereo.fill(0.);
+        apps.fill(0.);
         mono.fill(0.);
         let end = (offset + BLOCK as i64).min(clip_end);
         if self.game_gain != 0. {
@@ -346,6 +367,12 @@ impl<'a> Pcm<'a> {
                     stereo[out] = gain([l, h], self.game_gain);
                     stereo[BLOCK + out] = gain([r, s], self.game_gain);
                 });
+        }
+        for (app, level) in &mut self.apps {
+            app.read::<PCM_FRAME>(offset, end, |out, [l, h, r, s]| {
+                apps[out] = mix(apps[out], gain([l, h], *level));
+                apps[BLOCK + out] = mix(apps[BLOCK + out], gain([r, s], *level));
+            });
         }
         if self.mic_gain != 0. && !self.mic.packets.is_empty() {
             self.mic.read::<MIC_FRAME>(offset, end, |out, bytes| {
@@ -364,6 +391,12 @@ impl<'a> Pcm<'a> {
 
 fn gain(bytes: [u8; 2], gain: f32) -> f32 {
     (f32::from(i16::from_le_bytes(bytes)) * (gain / 32768.)).clamp(-1., 1.)
+}
+
+fn add_apps(stereo: &mut [f32; BLOCK * 2], apps: &[f32; BLOCK * 2]) {
+    for (sample, &app) in stereo.iter_mut().zip(apps) {
+        *sample = mix(*sample, app);
+    }
 }
 
 fn add_voice(stereo: &mut [f32; BLOCK * 2], mono: &[f32; BLOCK]) {
@@ -442,11 +475,18 @@ impl<'a> CursorPcm<'a> {
 struct AudioWriter<'a> {
     pcm: Pcm<'a>,
     main: AacStream,
-    isolated: Option<Box<(AacStream, AacStream)>>,
-    stereo: [f32; 2 * BLOCK],
-    mono: [f32; BLOCK],
+    isolated: Option<Box<Isolated>>,
+    block: Box<Block>,
     end: u64,
     has_voice: bool,
+}
+
+/// Fixed positions let the editor tell the stems apart. A recording with apps
+/// always has a game and a mic track, even if one of them stayed silent.
+struct Isolated {
+    game: AacStream,
+    mic: AacStream,
+    apps: Option<AacStream>,
 }
 
 impl<'a> AudioWriter<'a> {
@@ -458,21 +498,27 @@ impl<'a> AudioWriter<'a> {
         mix: RecordingMix,
         split: bool,
     ) -> Result<Self> {
-        let main = AacStream::add(writer, if split { 1 } else { 2 }, false)?;
+        let pcm = Pcm::new(clip, base, mix);
+        let formats = reclip_media::SPLIT_TRACKS;
+        let main = AacStream::add(writer, if split { 1 } else { 2 }, formats[0])?;
         let isolated = if split {
-            Some(Box::new((
-                AacStream::add(writer, 2, false)?,
-                AacStream::add(writer, 3, true)?,
-            )))
+            Some(Box::new(Isolated {
+                game: AacStream::add(writer, 2, formats[1])?,
+                mic: AacStream::add(writer, 3, formats[2])?,
+                apps: if pcm.apps.is_empty() {
+                    None
+                } else {
+                    Some(AacStream::add(writer, 4, formats[3])?)
+                },
+            }))
         } else {
             None
         };
         Ok(Self {
             main,
             isolated,
-            pcm: Pcm::new(clip, base, mix),
-            stereo: [0.; 2 * BLOCK],
-            mono: [0.; BLOCK],
+            pcm,
+            block: Box::default(),
             end,
             has_voice: mix.mic_level != 0 && !clip.mic.is_empty(),
         })
@@ -484,26 +530,31 @@ impl<'a> AudioWriter<'a> {
             if offset >= self.end {
                 break;
             }
-            self.pcm.read(
-                offset as i64,
-                self.end as i64,
-                &mut self.stereo,
-                &mut self.mono,
-            );
-            if let Some(pair) = self.isolated.as_mut() {
-                pair.0.encode(&self.stereo, writer, self.end)?;
-                pair.1.encode(&self.mono, writer, self.end)?;
+            let block = &mut *self.block;
+            self.pcm.read(offset as i64, self.end as i64, block);
+            if let Some(stems) = self.isolated.as_mut() {
+                stems.game.encode(&block.game, writer, self.end)?;
+                stems.mic.encode(&block.mic, writer, self.end)?;
+                if let Some(apps) = &mut stems.apps {
+                    apps.encode(&block.apps, writer, self.end)?;
+                }
+            }
+            if !self.pcm.apps.is_empty() {
+                add_apps(&mut block.game, &block.apps);
             }
             if self.has_voice {
-                add_voice(&mut self.stereo, &self.mono);
+                add_voice(&mut block.game, &block.mic);
             }
-            self.main.encode(&self.stereo, writer, self.end)?;
+            self.main.encode(&block.game, writer, self.end)?;
         }
         if until == self.end {
             self.main.finish(writer, self.end)?;
-            if let Some(pair) = self.isolated.as_mut() {
-                pair.0.finish(writer, self.end)?;
-                pair.1.finish(writer, self.end)?;
+            if let Some(stems) = self.isolated.as_mut() {
+                stems.game.finish(writer, self.end)?;
+                stems.mic.finish(writer, self.end)?;
+                if let Some(apps) = &mut stems.apps {
+                    apps.finish(writer, self.end)?;
+                }
             }
         }
         Ok(())
@@ -518,9 +569,13 @@ struct AacStream {
 }
 
 impl AacStream {
-    fn add(writer: &mut Mp4Writer<impl Write + Seek>, id: u32, mono: bool) -> Result<Self> {
+    fn add(
+        writer: &mut Mp4Writer<impl Write + Seek>,
+        id: u32,
+        (channels, bitrate): (u32, u32),
+    ) -> Result<Self> {
         const { assert!(ruaac::ENCODER_DELAY == BLOCK) }
-        let bitrate = if mono { VOICE_BITRATE } else { AUDIO_BITRATE };
+        let mono = channels == 1;
         let mut config = TrackConfig::from(AacConfig {
             bitrate,
             chan_conf: if mono {
@@ -602,11 +657,10 @@ pub fn voice_after_filter(clip: &Clip, mix: RecordingMix) -> bool {
             ..mix
         },
     );
-    let mut mono = [0.; BLOCK];
-    let mut stereo = [0.; BLOCK * 2];
+    let mut block = Box::<Block>::default();
     (0..end).step_by(BLOCK).any(|offset| {
-        pcm.read(offset, end, &mut stereo, &mut mono);
-        mono.iter().any(|x| x.abs() > 0.001)
+        pcm.read(offset, end, &mut block);
+        block.mic.iter().any(|x| x.abs() > 0.001)
     })
 }
 

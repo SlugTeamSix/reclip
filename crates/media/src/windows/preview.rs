@@ -21,7 +21,9 @@ use windows::{
     Media::{
         Core::MediaSource,
         Editing::{MediaClip, MediaComposition},
-        Playback::{MediaPlayer, MediaPlayerFailedEventArgs},
+        Playback::{
+            IMediaPlaybackSource, MediaPlaybackItem, MediaPlayer, MediaPlayerFailedEventArgs,
+        },
         VideoFrame,
     },
     Storage::StorageFile,
@@ -105,6 +107,22 @@ impl Drop for Preview {
         let _ = self.player.Close();
         let _ = self.source.Close();
     }
+}
+
+/// Play the mix of a Reclip recording. Left alone, Windows can start with any
+/// of the tracks, and it lists them here in an order of its own.
+fn recorded_mix(source: &MediaSource, count: usize) -> Result<MediaPlaybackItem> {
+    let item = MediaPlaybackItem::Create(source)?;
+    source.OpenAsync()?.join()?;
+    let tracks = item.AudioTracks()?;
+    let mut formats = Vec::with_capacity(count);
+    for index in 0..tracks.Size()? {
+        let format = tracks.GetAt(index)?.GetEncodingProperties()?;
+        formats.push((format.ChannelCount()?, format.Bitrate()?));
+    }
+    let mix = crate::track_order(&formats, count)?[0];
+    tracks.SetSelectedIndex(mix as i32)?;
+    Ok(item)
 }
 
 /// Reuse both surfaces until the display size changes. Full-resolution textures
@@ -272,14 +290,7 @@ pub(crate) fn play(
     // Reuse the validated clip and its apartment. The composition owns the
     // clip for custom mixes. Ordinary previews can release the clip now.
     let composition = mix
-        .map(|levels| {
-            super::compose(
-                &source.clip,
-                0..info.duration_ms,
-                Some(levels),
-                levels.silent(),
-            )
-        })
+        .map(|levels| super::compose(&source, 0..info.duration_ms, Some(levels), levels.silent()))
         .transpose()
         .context("Can't prepare audio preview")?;
     drop(source.clip);
@@ -319,7 +330,13 @@ pub(crate) fn play(
     if !worker.hover {
         session.SeekCompleted(&events.handler(SOUGHT, worker))?;
     }
-    player.SetSource(&preview.source)?;
+    let playing: IMediaPlaybackSource =
+        if composition.is_none() && !source.order.is_empty() && !worker.hover {
+            recorded_mix(&preview.source, source.order.len())?.cast()?
+        } else {
+            preview.source.cast()?
+        };
+    player.SetSource(&playing)?;
 
     let deadline = Instant::now() + Duration::from_secs(if worker.hover { 5 } else { 15 });
     let mut flags = events.take()?;

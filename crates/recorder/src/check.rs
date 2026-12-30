@@ -90,6 +90,8 @@ pub fn run(with_mic: bool) -> Result<()> {
     // conversations into a diagnostic. Respect their audio-off preference.
     if settings.audio != Audio::Off {
         settings.audio = Audio::Game;
+        settings.game_sound = true;
+        settings.apps.clear();
     }
     // Plain --check remains a tone-only diagnostic. Only the explicit
     // mic check may record the room, and it still respects stored mute.
@@ -176,7 +178,7 @@ pub fn run(with_mic: bool) -> Result<()> {
             mic_status = status;
         }
         if elapsed >= LENGTH_MS {
-            break Ok(session.replay.lock().snapshot());
+            break Ok(session.replay.lock().recent(None));
         }
         if started.elapsed() > Duration::from_secs(25) {
             break Err(anyhow::anyhow!(

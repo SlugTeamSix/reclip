@@ -125,7 +125,13 @@ pub fn control(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Butt
 }
 
 pub fn checkbox(id: &'static str, label: &'static str, checked: bool) -> Button {
-    control(id, label)
+    tick(id, label, checked)
+}
+
+/// A checkbox with a name that can come from the user's own list.
+pub fn tick(id: impl Into<ElementId>, label: impl Into<SharedString>, checked: bool) -> Button {
+    let label = label.into();
+    control(id, label.clone())
         .role(Role::CheckBox)
         .aria_toggled(if checked {
             gpui::Toggled::True
@@ -136,6 +142,7 @@ pub fn checkbox(id: &'static str, label: &'static str, checked: bool) -> Button 
         .child(
             row()
                 .justify_center()
+                .flex_shrink_0()
                 .size(px(15.))
                 .rounded(px(3.))
                 .border_1()
@@ -146,7 +153,7 @@ pub fn checkbox(id: &'static str, label: &'static str, checked: bool) -> Button 
                         .child(icon(Icon::Check, 13.).text_color(rgb(CANVAS)))
                 }),
         )
-        .child(label)
+        .child(div().min_w(px(0.)).truncate().child(label))
 }
 
 pub fn action(id: impl Into<ElementId>, label: impl Into<SharedString>, primary: bool) -> Button {

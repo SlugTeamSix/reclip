@@ -3,7 +3,7 @@ use gpui::{
     Window, div, prelude::*, px, relative, rgb, rgba, uniform_list,
 };
 use reclip_core::{
-    Audio, Command, GameWindow, MAX_SECONDS, MIN_SECONDS, MicStatus, Quality, SaveKey, State,
+    Audio, Command, CustomQuality, GameWindow, MAX_SECONDS, MIN_SECONDS, MicStatus, Quality, State,
 };
 
 use crate::{
@@ -16,14 +16,19 @@ use crate::{
 impl Gallery {
     pub fn quick_recorder(&self, compact: bool, cx: &mut Context<Self>) -> Button {
         let settings = &self.snapshot.settings;
-        let (height, fps, _) = settings.quality.parameters();
-        let source = match settings.audio {
-            Audio::Game => "Game",
-            Audio::System => "All apps",
-            Audio::Off => "Off",
+        let (height, fps, _) = settings.video();
+        let source = match (settings.audio, settings.recorded_apps().count()) {
+            (Audio::Game, 0) if settings.game_sound => "Game".to_owned(),
+            (Audio::Game, 0) => "No game sound".into(),
+            (Audio::Game, apps) => {
+                let game = if settings.game_sound { "Game + " } else { "" };
+                format!("{game}{apps} app{}", if apps == 1 { "" } else { "s" })
+            }
+            (Audio::System, _) => "All apps".into(),
+            (Audio::Off, _) => "Off".into(),
         };
         let audio = match &self.snapshot.microphone {
-            _ if !settings.mic_enabled() => source.to_owned(),
+            _ if !settings.mic_enabled() => source,
             MicStatus::Unavailable(_) => format!("{source} · mic unavailable"),
             _ => format!("{source} + mic"),
         };
@@ -248,6 +253,7 @@ impl Gallery {
                     .border_color(rgb(BORDER))
                     .shadow_lg()
                     .overflow_hidden()
+                    .capture_any_mouse_down(cx.listener(Self::hear_button))
                     .child(header)
                     .child(tabs)
                     .child(rule())
@@ -255,121 +261,13 @@ impl Gallery {
             )
     }
 
-    fn shortcuts(&self, compact: bool, cx: &mut Context<Self>) -> Button {
-        let chosen = self.snapshot.settings.save_key;
-        let conflict = self.snapshot.shortcut_conflict();
-        let note = if conflict {
-            format!(
-                "{} is in use. Pick another key or use Save replay in the tray.",
-                chosen.label()
-            )
-        } else if chosen == SaveKey::Off {
-            "Use Save replay in the gallery or tray.".to_owned()
-        } else {
-            "Active only during capture. Changing the key keeps your replay.".to_owned()
-        };
-        let keys = row()
-            .id("save-key")
-            .role(Role::RadioGroup)
-            .aria_label("Save replay key")
-            .flex_shrink_0()
-            .bg(rgb(WELL))
-            .rounded(px(6.))
-            .p(px(3.))
-            .gap(px(3.))
-            .children(SaveKey::ALL.map(|key| {
-                let selected = chosen == key;
-                segment(key.label(), key.label(), selected)
-                    .role(Role::RadioButton)
-                    .aria_toggled(if selected {
-                        Toggled::True
-                    } else {
-                        Toggled::False
-                    })
-                    .child(key.label())
-                    .on_click(
-                        cx.listener(move |app, _, _, cx| app.send(Command::SetSaveKey(key), cx)),
-                    )
-            }));
-        let group = |name: &'static str, items: &[(&'static str, &'static str)]| {
-            column()
-                .min_w(px(0.))
-                .flex_1()
-                .gap(px(if compact { 5. } else { 13. }))
-                .child(title(name).mb(px(3.)))
-                .children(items.iter().map(|&(label, binding)| {
-                    row()
-                        .gap(px(5.))
-                        .child(muted(label))
-                        .child(spacer())
-                        .child(mono(binding))
-                }))
-        };
-        column()
-            .id("shortcuts")
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll()
-            .gap(px(if compact { 12. } else { 21. }))
-            .px(px(24.))
-            .py(px(if compact { 12. } else { 21. }))
-            .child(
-                column()
-                    .flex_shrink_0()
-                    .gap(px(8.))
-                    .child(title("Save replay"))
-                    .child(keys)
-                    .child(
-                        muted(note)
-                            .text_size(px(12.))
-                            .when(conflict, |t| t.text_color(rgb(ALERT))),
-                    ),
-            )
-            .child(rule())
-            .child(
-                row()
-                    .flex_shrink_0()
-                    .items_start()
-                    .gap(px(38.))
-                    .child(group(
-                        "Playback & trim",
-                        &[
-                            ("Play or pause", "Space"),
-                            ("Fullscreen", "F / F11 / Esc"),
-                            ("Step a frame", "← / →"),
-                            ("Move a second", "Shift + ← / →"),
-                            ("Mark start or end", "I / O"),
-                            ("Go to an edge", "Home / End"),
-                            ("Loop selection", "L"),
-                            ("Mute preview", "M"),
-                            ("Reset selection", "R"),
-                            ("Undo or redo", "Ctrl+Z / Ctrl+Y"),
-                        ],
-                    ))
-                    .child(group(
-                        "Files & navigation",
-                        &[
-                            ("Export MP4", "Ctrl+E"),
-                            #[cfg(windows)]
-                            ("Export and copy", "Ctrl+Shift+E"),
-                            ("Find clips", "Ctrl+F"),
-                            ("Favorite", "Ctrl+D"),
-                            ("Rename clip", "F2"),
-                            ("Delete permanently", "Delete"),
-                            ("Back to clips", "Ctrl+L"),
-                            ("Clips folder", "Ctrl+O"),
-                            ("Refresh list", "F5"),
-                            ("Settings", "Ctrl+,"),
-                            ("Shortcuts", "F1"),
-                            ("Close panel or player", "Esc"),
-                        ],
-                    )),
-            )
-    }
-
     pub(super) fn audio_source(&self, compact: bool, cx: &mut Context<Self>) -> Button {
         let settings = &self.snapshot.settings;
-
+        let game = if settings.apps.iter().any(|app| app.enabled) {
+            "Game + apps"
+        } else {
+            "Game"
+        };
         row()
             .id("audio")
             .role(Role::RadioGroup)
@@ -377,7 +275,7 @@ impl Gallery {
             .gap(px(if compact { 16. } else { 22. }))
             .children(
                 [
-                    (Audio::Game, "Game"),
+                    (Audio::Game, game),
                     (Audio::System, "All apps"),
                     (Audio::Off, "Off"),
                 ]
@@ -455,10 +353,16 @@ impl Gallery {
                     (Quality::Performance, "Performance"),
                     (Quality::Balanced, "Balanced"),
                     (Quality::High, "High"),
+                    (Quality::Custom, "Custom"),
                 ]
                 .into_iter()
                 .map(|(value, name)| {
-                    let (height, fps, bps) = value.parameters();
+                    let custom = settings.custom_quality;
+                    let (height, fps, bps) = value.parameters().unwrap_or((
+                        custom.height,
+                        custom.fps,
+                        custom.mbps * 1_000_000,
+                    ));
                     segment(name, name, settings.quality == value)
                         .h(px(if compact { 42. } else { 49. }))
                         .flex_col()
@@ -471,6 +375,7 @@ impl Gallery {
                         }))
                 }),
             );
+        let custom = settings.quality == Quality::Custom;
         let audio = self.audio_source(compact, cx);
         let status = row().flex_shrink_0().gap(px(10.)).child(dot(color)).child(
             column()
@@ -579,7 +484,8 @@ impl Gallery {
                     .gap(px(8.))
                     .flex_shrink_0()
                     .child(quality_label)
-                    .child(quality),
+                    .child(quality)
+                    .when(custom, |c| c.child(self.custom_quality(cx))),
             )
             .child(
                 column()
@@ -591,12 +497,17 @@ impl Gallery {
                             .gap(px(10.))
                             .child(
                                 muted(match settings.audio {
-                                    Audio::Off => "Clips will be silent, including your mic.",
-                                    Audio::Game => "Includes the game and apps it launches.",
+                                    Audio::Off => {
+                                        "Clips will be silent, including your mic.".to_owned()
+                                    }
+                                    Audio::Game => self.recorded_sources(),
                                     Audio::System => {
                                         "Includes calls and notifications on the default output."
+                                            .into()
                                     }
                                 })
+                                .min_w(px(0.))
+                                .truncate()
                                 .text_size(px(12.)),
                             )
                             .child(spacer())
@@ -694,29 +605,127 @@ impl Gallery {
                         })),
                 )
             })
-            .when(
-                cfg!(windows)
-                    && enabled
-                    && matches!(self.snapshot.microphone, MicStatus::Unavailable(_)),
-                |r| {
-                    r.when(!compact, |r| r.child(spacer())).child(
-                        control("mic-settings", "Open Windows microphone permissions")
-                            .h(px(28.))
-                            .px(px(6.))
-                            .text_size(px(12.))
-                            .hover(|s| s.bg(rgb(HOVER)))
-                            .when(compact, |b| b.text_color(rgb(ALERT)))
-                            .child(if compact {
-                                "Mic unavailable"
-                            } else {
-                                "Mic permissions"
-                            })
-                            .tooltip(hint("Open Windows microphone permissions"))
-                            .child(icon(Icon::Reveal, 14.).text_color(rgb(MUTED)))
-                            .on_click(|_, _, cx| cx.open_url("ms-settings:privacy-microphone")),
+            .when_some(self.mic_permissions(compact), |r, button| {
+                r.when(!compact, |r| r.child(spacer())).child(button)
+            })
+    }
+
+    /// A way to fix a blocked microphone, shown only when there is a problem.
+    pub(super) fn mic_permissions(&self, compact: bool) -> Option<Button> {
+        let blocked = cfg!(windows)
+            && self.snapshot.settings.mic_enabled()
+            && matches!(self.snapshot.microphone, MicStatus::Unavailable(_));
+        blocked.then(|| {
+            control("mic-settings", "Open Windows microphone permissions")
+                .h(px(28.))
+                .px(px(6.))
+                .text_size(px(12.))
+                .hover(|s| s.bg(rgb(HOVER)))
+                .when(compact, |b| b.text_color(rgb(ALERT)))
+                .child(if compact {
+                    "Mic unavailable"
+                } else {
+                    "Mic permissions"
+                })
+                .tooltip(hint("Open Windows microphone permissions"))
+                .child(icon(Icon::Reveal, 14.).text_color(rgb(MUTED)))
+                .on_click(|_, _, cx| cx.open_url("ms-settings:privacy-microphone"))
+        })
+    }
+
+    fn custom_quality(&self, cx: &mut Context<Self>) -> Div {
+        let current = CustomQuality {
+            mbps: self
+                .bitrate_preview
+                .unwrap_or(self.snapshot.settings.custom_quality.mbps),
+            ..self.snapshot.settings.custom_quality
+        };
+        let limit = CustomQuality::max_fps(current.height);
+        let choices = |name: &'static str| {
+            row()
+                .id(name)
+                .flex_1()
+                .role(Role::RadioGroup)
+                .aria_label(name)
+                .p(px(3.))
+                .gap(px(2.))
+                .rounded(px(6.))
+                .bg(rgb(WELL))
+        };
+        let heights = choices("Resolution").children(CustomQuality::HEIGHTS.map(|height| {
+            let label = if height == 2160 {
+                "4K".to_owned()
+            } else {
+                format!("{height}p")
+            };
+            segment(("height", height), label.clone(), current.height == height)
+                .h(px(25.))
+                .child(label)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    let quality = CustomQuality {
+                        height,
+                        fps: current.fps.min(CustomQuality::max_fps(height)),
+                        ..current
+                    };
+                    app.send(Command::SetCustomQuality(quality), cx)
+                }))
+        }));
+        let rates = choices("Frame rate").children(
+            CustomQuality::RATES
+                .into_iter()
+                .filter(|fps| *fps <= limit)
+                .map(|fps| {
+                    segment(("rate", fps), format!("{fps} fps"), current.fps == fps)
+                        .h(px(25.))
+                        .child(format!("{fps} fps"))
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.send(
+                                Command::SetCustomQuality(CustomQuality { fps, ..current }),
+                                cx,
+                            )
+                        }))
+                }),
+        );
+        let fraction = (current.mbps - CustomQuality::MIN_MBPS) as f32
+            / (CustomQuality::MAX_MBPS - CustomQuality::MIN_MBPS) as f32;
+        column()
+            .gap(px(6.))
+            .child(row().gap(px(10.)).child(heights).child(rates))
+            .child(
+                row()
+                    .gap(px(6.))
+                    .child(muted("Bitrate"))
+                    .child(
+                        self.slider(Track::Bitrate, fraction, cx)
+                            .flex_1()
+                            .min_w(px(0.)),
                     )
-                },
+                    .child(
+                        mono(format!("{} Mbps", current.mbps))
+                            .w(px(60.))
+                            .text_right(),
+                    ),
             )
+    }
+
+    fn recorded_sources(&self) -> String {
+        let settings = &self.snapshot.settings;
+        let mut names: Vec<_> = settings
+            .game_sound
+            .then(|| "the game".to_owned())
+            .into_iter()
+            .collect();
+        names.extend(
+            settings
+                .recorded_apps()
+                .map(|app| crate::audio::app_name(&app.exe)),
+        );
+        match names.as_slice() {
+            [] => "No game or app sound. Choose some in Audio settings.".into(),
+            [one] if settings.game_sound => format!("Includes {one} and apps it launches."),
+            [one] => format!("Includes {one}."),
+            [first @ .., last] => format!("Includes {} and {last}.", first.join(", ")),
+        }
     }
 
     fn border_control(&self, cx: &mut Context<Self>) -> Div {
@@ -786,7 +795,7 @@ impl Gallery {
                     .h(px(32.))
                     .px(px(12.))
                     .child("Change")
-                    .on_click(cx.listener(|app, _, _, cx| app.pick_path(false, cx))),
+                    .on_click(cx.listener(|app, _, _, cx| app.pick_path(Pick::Folder, cx))),
             )
     }
 
@@ -860,7 +869,7 @@ impl Gallery {
                         action("browse-game", "Browse for a game executable", false)
                             .child("Browse")
                             .tooltip(hint("Choose the game’s .exe"))
-                            .on_click(cx.listener(|app, _, _, cx| app.pick_path(true, cx))),
+                            .on_click(cx.listener(|app, _, _, cx| app.pick_path(Pick::Game, cx))),
                     ),
             )
             .child(
@@ -1065,8 +1074,9 @@ impl Gallery {
         }
     }
 
-    pub(super) fn pick_path(&mut self, game: bool, cx: &mut Context<Self>) {
-        if !game && self.saving_library {
+    pub(super) fn pick_path(&mut self, pick: Pick, cx: &mut Context<Self>) {
+        let program = pick != Pick::Folder;
+        if !program && self.saving_library {
             self.show(
                 "Saving your library. Try changing folders again in a moment.",
                 None,
@@ -1076,10 +1086,17 @@ impl Gallery {
             return;
         }
         let result = cx.prompt_for_paths(PathPromptOptions {
-            files: game,
-            directories: !game,
+            files: program,
+            directories: !program,
             multiple: false,
-            prompt: Some(if game { "Add game" } else { "Use folder" }.into()),
+            prompt: Some(
+                match pick {
+                    Pick::Game => "Add game",
+                    Pick::App => "Add app",
+                    Pick::Folder => "Use folder",
+                }
+                .into(),
+            ),
         });
         cx.spawn(async move |view, cx| {
             let selection = result.await;
@@ -1088,16 +1105,23 @@ impl Gallery {
                     let Some(path) = paths.into_iter().next() else {
                         return;
                     };
-                    if !game {
+                    if !program {
                         app.send(Command::SetFolder(path), cx);
                     } else if path
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
                         && let Some(exe) = path.file_name().and_then(|name| name.to_str())
                     {
-                        app.send(Command::AddGame(exe.into()), cx);
+                        app.send(
+                            if pick == Pick::App {
+                                Command::AddApp(exe.into())
+                            } else {
+                                Command::AddGame(exe.into())
+                            },
+                            cx,
+                        );
                     } else {
-                        app.show("Choose a game executable ending in .exe.", None, true, cx);
+                        app.show("Choose a program ending in .exe.", None, true, cx);
                     }
                 }
                 Ok(Ok(None)) => {}
@@ -1106,6 +1130,14 @@ impl Gallery {
         })
         .detach();
     }
+}
+
+/// What a file dialog is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Pick {
+    Game,
+    App,
+    Folder,
 }
 
 fn with_extension(name: &str) -> Option<String> {

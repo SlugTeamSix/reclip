@@ -20,6 +20,7 @@ const KEY_SLACK: u64 = 3 * SECOND;
 // the cutoff. A single MP4 timestamp tick is below audio/video precision.
 const TRACK_TICK: u64 = SECOND / SAMPLE_RATE as u64;
 pub const MAX_DECODE_LEAD: u64 = 60 * SECOND;
+/// Enough for every preset. A custom bitrate can raise it.
 const VIDEO_BYTES: usize = 352 * 1024 * 1024;
 const AUDIO_BYTES: usize = 25 * 1024 * 1024;
 
@@ -47,6 +48,31 @@ pub struct Sound {
     pub pts: u64,
     pub pcm: Vec<u8>,
 }
+
+/// One running copy of an app. A restart gets a new process and a new entry,
+/// so overlapping sound from two copies is never spliced together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppId {
+    pub exe: String,
+    pub pid: u32,
+}
+
+/// An app's sound in a finished snapshot.
+#[derive(Clone, Debug)]
+pub struct AppTrack {
+    pub exe: String,
+    /// Percent of the recorded level. The controller applies the settings.
+    pub level: u8,
+    pub sounds: Vec<Arc<Sound>>,
+}
+
+struct AppBuffer {
+    id: AppId,
+    buffer: AudioBuffer<PCM_FRAME>,
+}
+
+/// A few restarts of each app within one replay.
+const APP_BUFFERS: usize = 2 * reclip_core::MAX_APPS;
 
 // Keep sources separate until a save. They arrive on independent device clocks,
 // and muting the microphone must never erase game audio or buffered video.
@@ -114,6 +140,7 @@ pub struct Clip {
     pub pictures: Vec<Arc<Picture>>,
     pub sounds: Vec<Arc<Sound>>,
     pub mic: Vec<Arc<Sound>>,
+    pub apps: Vec<AppTrack>,
 }
 
 struct Group {
@@ -133,8 +160,12 @@ pub struct Replay {
     groups: VecDeque<Group>,
     video_bytes: usize,
     video_count: usize,
+    video_limit: usize,
     playback: AudioBuffer<PCM_FRAME>,
     mic: AudioBuffer<MIC_FRAME>,
+    apps: Vec<AppBuffer>,
+    // Listed apps that were recorded through the process that started them.
+    shared: Vec<(u32, String)>,
     // Footage from before an interruption. It stays savable until the first
     // new keyframe, then waits here for its owner to free it off this thread.
     kept: Option<Box<Replay>>,
@@ -142,11 +173,18 @@ pub struct Replay {
 }
 
 impl Replay {
+    #[cfg(test)]
     pub fn new(seconds: u32) -> Self {
-        Self::empty(span(seconds))
+        Self::empty(span(seconds), VIDEO_BYTES)
     }
 
-    fn empty(span: u64) -> Self {
+    /// Leave a fifth more room than the longest replay needs at this bitrate.
+    pub fn for_bitrate(seconds: u32, bits_per_second: u32) -> Self {
+        let needed = u64::from(bits_per_second / 8) * u64::from(MAX_SECONDS) * 6 / 5;
+        Self::empty(span(seconds), VIDEO_BYTES.max(needed as usize))
+    }
+
+    fn empty(span: u64, video_limit: usize) -> Self {
         Self {
             width: 0,
             height: 0,
@@ -156,8 +194,11 @@ impl Replay {
             groups: VecDeque::new(),
             video_bytes: 0,
             video_count: 0,
+            video_limit,
             playback: AudioBuffer::default(),
             mic: AudioBuffer::default(),
+            apps: Vec::new(),
+            shared: Vec::new(),
             kept: None,
             replaced: None,
         }
@@ -177,9 +218,10 @@ impl Replay {
         let fresh = Self {
             width,
             height,
-            ..Self::empty(self.span)
+            ..Self::empty(self.span, self.video_limit)
         };
         let mut old = std::mem::replace(self, fresh);
+        self.shared.clone_from(&old.shared);
         self.replaced = old.replaced.take();
         self.kept = if old.groups.is_empty() {
             old.kept.take()
@@ -191,7 +233,7 @@ impl Replay {
     /// Take the savable footage out of a session that is ending. Late packets
     /// find an unstarted replay and are dropped.
     pub fn detach(&mut self) -> Option<Self> {
-        let mut old = std::mem::replace(self, Self::empty(self.span));
+        let mut old = std::mem::replace(self, Self::empty(self.span, self.video_limit));
         old.replaced = None;
         if old.groups.is_empty() {
             old.kept.take().map(|kept| *kept)
@@ -206,7 +248,7 @@ impl Replay {
             || self.height == 0
             || (stale && !picture.key)
             || picture.data.is_empty()
-            || picture.data.capacity() > VIDEO_BYTES
+            || picture.data.capacity() > self.video_limit
             || self.last().is_some_and(|last| last.pts >= picture.pts)
         {
             return;
@@ -262,6 +304,73 @@ impl Replay {
         }
     }
 
+    pub fn push_app(&mut self, id: &AppId, sound: Sound) {
+        if self.stale() {
+            return;
+        }
+        let index = self.apps.iter().position(|a| a.id == *id);
+        let index = index.unwrap_or_else(|| {
+            if self.apps.len() == APP_BUFFERS {
+                // The one that has been quiet the longest most likely closed.
+                let last = |a: &AppBuffer| a.buffer.packets.back().map_or(0, |s| s.pts);
+                let quiet = (0..self.apps.len()).min_by_key(|&i| last(&self.apps[i]));
+                self.apps.remove(quiet.unwrap_or(0));
+            }
+            self.apps.push(AppBuffer {
+                id: id.clone(),
+                buffer: AudioBuffer::default(),
+            });
+            self.apps.len() - 1
+        });
+        self.apps[index].buffer.push(sound);
+        self.prune_audio();
+    }
+
+    /// Discard an app's unsaved sound. Like the microphone, turning an app off
+    /// also covers what it already recorded, alone or through another app.
+    pub fn clear_app(&mut self, exe: &str) {
+        let same = |name: &str| name.eq_ignore_ascii_case(exe);
+        let shared = |pid| {
+            self.shared
+                .iter()
+                .any(|(at, name)| *at == pid && same(name))
+        };
+        self.apps.retain(|a| !same(&a.id.exe) && !shared(a.id.pid));
+        if let Some(kept) = &mut self.kept {
+            kept.clear_app(exe);
+        }
+    }
+
+    /// Remember which apps a capture also contains, for `clear_app`.
+    pub fn share_app(&mut self, pid: u32, exe: String) {
+        let entry = (pid, exe);
+        if !self.shared.contains(&entry) {
+            if self.shared.len() == 64 {
+                self.shared.remove(0);
+            }
+            self.shared.push(entry);
+        }
+    }
+
+    /// Discard the end of one capture, from when an app that is turned off may
+    /// have started inside it. Its earlier sound is unaffected.
+    pub fn trim_app(&mut self, id: &AppId, recent: Duration) {
+        if let Some(kept) = &mut self.kept {
+            kept.trim_app(id, recent);
+        }
+        let recent = (recent.as_nanos() / 100) as u64;
+        let Some(app) = self.apps.iter_mut().find(|a| a.id == *id) else {
+            return;
+        };
+        let packets = &mut app.buffer.packets;
+        let newest = packets.back().map_or(0, |s| s.pts);
+        while packets.back().is_some_and(|s| s.pts + recent >= newest) {
+            let sound = packets.pop_back().unwrap();
+            app.buffer.bytes -= sound.pcm.capacity();
+        }
+        self.apps.retain(|app| !app.buffer.packets.is_empty());
+    }
+
     pub fn clear_mic(&mut self) {
         self.mic = AudioBuffer::default();
         if let Some(kept) = &mut self.kept {
@@ -288,7 +397,7 @@ impl Replay {
                 .groups
                 .front()
                 .is_some_and(|g| cutoff.saturating_sub(g.start) > MAX_DECODE_LEAD)
-            || self.video_bytes > VIDEO_BYTES
+            || self.video_bytes > self.video_limit
             || self.video_count > 16_000
         {
             let Some(group) = self.groups.pop_front() else {
@@ -316,6 +425,11 @@ impl Replay {
             .max(self.groups.front().map_or(0, |g| g.start));
         self.playback.prune(earliest, history);
         self.mic.prune(earliest, history);
+        for app in &mut self.apps {
+            app.buffer.prune(earliest, history);
+        }
+        // An app that closed or went quiet leaves nothing behind.
+        self.apps.retain(|app| !app.buffer.packets.is_empty());
     }
 
     pub fn stale(&self) -> bool {
@@ -345,24 +459,53 @@ impl Replay {
             / 10_000
     }
 
-    // F8 only copies Arc handles. MP4 writing & AAC encoding run with no replay lock.
+    #[cfg(test)]
     pub fn snapshot(&self) -> Option<Clip> {
+        self.recent(None)
+    }
+
+    /// Take the whole replay, or its most recent seconds. This only copies Arc
+    /// handles. MP4 writing & AAC encoding run with no replay lock.
+    pub fn recent(&self, seconds: Option<u32>) -> Option<Clip> {
         let Some(first) = self.groups.front() else {
-            return self.kept.as_ref()?.snapshot();
+            return self.kept.as_ref()?.recent(seconds);
         };
-        let start = first.start;
         let end = self.end();
+        // The same alignment as the rolling buffer. Start on the closest
+        // keyframe, and only cut inside a group when it is far too long.
+        let cutoff = seconds.map_or(0, |s| end.saturating_sub(u64::from(s) * SECOND));
+        let skipped = self
+            .groups
+            .iter()
+            .skip(1)
+            .take_while(|group| group.start <= cutoff.saturating_add(TRACK_TICK))
+            .count();
+        let start = self.groups.get(skipped).map_or(first.start, |g| g.start);
+        let mut earliest = self.earliest;
+        if cutoff.saturating_sub(start) > KEY_SLACK {
+            earliest = earliest.max(cutoff);
+        }
         let mut pictures = Vec::with_capacity(self.video_count);
-        for group in &self.groups {
+        for group in self.groups.iter().skip(skipped) {
             pictures.extend(group.pictures.iter().cloned());
         }
         Some(Clip {
-            trim_lead_ms: self.earliest.saturating_sub(start).div_ceil(10_000),
+            trim_lead_ms: earliest.saturating_sub(start).div_ceil(10_000),
             width: self.width,
             height: self.height,
             pictures,
             sounds: self.playback.snapshot(start, end),
             mic: self.mic.snapshot(start, end),
+            apps: self
+                .apps
+                .iter()
+                .map(|app| AppTrack {
+                    exe: app.id.exe.clone(),
+                    level: 100,
+                    sounds: app.buffer.snapshot(start, end),
+                })
+                .filter(|track| !track.sounds.is_empty())
+                .collect(),
         })
     }
 }
@@ -729,6 +872,198 @@ mod tests {
         replay.start(1280, 720);
         replay.push_picture(frame(10, true));
         assert!(replay.snapshot().unwrap().mic.is_empty());
+    }
+
+    #[test]
+    fn a_shorter_save_takes_the_newest_footage_and_leaves_the_replay_alone() {
+        let mut replay = Replay::new(120);
+        replay.start(1280, 720);
+        for n in 0..1255 {
+            let pts = n * SECOND / 10;
+            replay.push_picture(frame(n, n % 10 == 0));
+            replay.push_sound(Sound {
+                pts,
+                pcm: vec![1; PCM_FRAME],
+            });
+        }
+        let whole = replay.snapshot().unwrap();
+        assert_eq!(replay.buffered_ms(), 120_000);
+        for seconds in [10, 30, 60] {
+            let clip = replay.recent(Some(seconds)).unwrap();
+            // 125.5 s have passed. Keyframes fall on whole seconds.
+            let start = u64::from(125 - seconds) * SECOND;
+            assert_eq!(clip.pictures[0].pts, start);
+            assert!(clip.pictures[0].key);
+            assert_eq!(clip.trim_lead_ms, 0);
+            assert_eq!(clip.sounds[0].pts, start);
+            let last = clip.pictures.last().unwrap();
+            assert!(Arc::ptr_eq(last, whole.pictures.last().unwrap()));
+        }
+        // Asking for more than there is returns everything.
+        for seconds in [120, 900] {
+            let clip = replay.recent(Some(seconds)).unwrap();
+            assert_eq!(clip.pictures.len(), whole.pictures.len());
+        }
+        assert_eq!(
+            replay.snapshot().unwrap().pictures.len(),
+            whole.pictures.len()
+        );
+    }
+
+    #[test]
+    fn a_shorter_save_from_a_long_gop_trims_to_the_requested_start() {
+        let mut replay = Replay::new(60);
+        replay.start(1280, 720);
+        for n in 0..500 {
+            replay.push_picture(frame(n, n % 300 == 0));
+        }
+        let clip = replay.recent(Some(10)).unwrap();
+        assert_eq!(clip.pictures[0].pts, 30 * SECOND);
+        assert_eq!(clip.trim_lead_ms, 10_000);
+        // The replay itself still starts at the beginning.
+        assert_eq!(replay.snapshot().unwrap().trim_lead_ms, 0);
+        // A long save never reaches back into discarded decoder history.
+        let mut short = Replay::new(20);
+        short.start(1280, 720);
+        for n in 0..500 {
+            short.push_picture(frame(n, n == 0));
+        }
+        let whole = short.snapshot().unwrap();
+        assert_eq!(whole.trim_lead_ms, 30_000);
+        assert_eq!(short.recent(Some(60)).unwrap().trim_lead_ms, 30_000);
+        assert_eq!(short.recent(Some(10)).unwrap().trim_lead_ms, 40_000);
+    }
+
+    #[test]
+    fn apps_keep_separate_histories_that_can_be_discarded_alone() {
+        let id = |exe: &str, pid| AppId {
+            exe: exe.into(),
+            pid,
+        };
+        let packet = |n: u64| Sound {
+            pts: n * SECOND / 10,
+            pcm: vec![1; PCM_FRAME],
+        };
+        let mut replay = Replay::new(20);
+        replay.start(1280, 720);
+        let (voice, music, again) = (
+            id("Discord.exe", 5),
+            id("Music.exe", 6),
+            id("Discord.exe", 7),
+        );
+        for n in 0..300 {
+            replay.push_picture(frame(n, n % 10 == 0));
+            replay.push_sound(packet(n));
+            replay.push_app(if n < 250 { &voice } else { &again }, packet(n));
+            if n < 50 {
+                replay.push_app(&music, packet(n));
+            }
+        }
+        // Music stopped long ago and holds no memory. Discord restarted.
+        assert_eq!(replay.apps.len(), 2);
+        let clip = replay.snapshot().unwrap();
+        assert_eq!(
+            clip.apps.iter().map(|a| a.sounds.len()).collect::<Vec<_>>(),
+            [150, 50]
+        );
+        replay.push_app(&music, packet(299));
+        // Settings also cover footage from before an interruption.
+        replay.start(1280, 720);
+        replay.clear_app("DISCORD.exe");
+        let clip = replay.snapshot().unwrap();
+        assert_eq!(clip.apps.len(), 1);
+        assert_eq!(
+            (clip.apps[0].exe.as_str(), clip.sounds.len()),
+            ("Music.exe", 200)
+        );
+        assert_eq!(clip.pictures.len(), 200);
+        // Restarting apps cannot grow the list without limit.
+        for pid in 0..100 {
+            replay.push_app(&id("Loop.exe", pid), packet(300 + u64::from(pid)));
+        }
+        assert!(replay.apps.len() <= APP_BUFFERS);
+    }
+
+    #[test]
+    fn an_app_recorded_through_another_one_can_be_discarded_too() {
+        let id = |exe: &str, pid| AppId {
+            exe: exe.into(),
+            pid,
+        };
+        let packet = |n: u64| Sound {
+            pts: n * SECOND / 10,
+            pcm: vec![1; PCM_FRAME],
+        };
+        let (steam, other) = (id("Steam.exe", 5), id("Steam.exe", 6));
+        let filled = || {
+            let mut replay = Replay::new(20);
+            replay.start(1280, 720);
+            replay.share_app(5, "Chat.exe".into());
+            for n in 0..100 {
+                replay.push_picture(frame(n, n % 10 == 0));
+                replay.push_app(&steam, packet(n));
+                replay.push_app(&other, packet(n));
+            }
+            replay
+        };
+        let lengths = |replay: &Replay| -> Vec<usize> {
+            let clip = replay.snapshot().unwrap();
+            clip.apps.iter().map(|a| a.sounds.len()).collect()
+        };
+        // Only the copy that the chat belonged to goes, also after a restart.
+        let mut replay = filled();
+        replay.clear_app("chat.exe");
+        assert_eq!(lengths(&replay), [100]);
+        assert_eq!(replay.apps[0].id, other);
+        let mut replay = filled();
+        replay.start(1280, 720);
+        replay.clear_app("Chat.exe");
+        assert_eq!(lengths(&replay), [100]);
+        // An app that starts later costs only the time since the last check.
+        let mut replay = filled();
+        replay.trim_app(&steam, Duration::from_secs(3));
+        assert_eq!(lengths(&replay), [69, 100]);
+    }
+
+    #[test]
+    fn a_live_app_keeps_its_history_while_others_come_and_go() {
+        let id = |exe: &str, pid| AppId {
+            exe: exe.into(),
+            pid,
+        };
+        let mut replay = Replay::new(20);
+        replay.start(1280, 720);
+        let voice = id("Discord.exe", 1);
+        for n in 0..100 {
+            let packet = || Sound {
+                pts: n * SECOND / 10,
+                pcm: vec![1; PCM_FRAME],
+            };
+            replay.push_picture(frame(n, n % 10 == 0));
+            replay.push_app(&voice, packet());
+            replay.push_app(&id("Sound.exe", 100 + n as u32), packet());
+        }
+        let clip = replay.snapshot().unwrap();
+        assert_eq!(clip.apps.len(), APP_BUFFERS);
+        let voice = clip.apps.iter().find(|a| a.exe == "Discord.exe");
+        assert_eq!(voice.unwrap().sounds.len(), 100);
+    }
+
+    #[test]
+    fn a_custom_bitrate_keeps_the_longest_replay() {
+        let mut replay = Replay::for_bitrate(120, 50_000_000);
+        replay.start(1280, 720);
+        // Twice the target rate for a moment must not cut the replay short.
+        let expected = 120 * 50_000_000 / 8;
+        assert!(replay.video_limit > expected);
+        assert_eq!(
+            Replay::for_bitrate(120, 20_000_000).video_limit,
+            VIDEO_BYTES
+        );
+        replay.start(640, 360);
+        assert!(replay.video_limit > expected);
+        replay.detach();
+        assert!(replay.video_limit > expected);
     }
 
     #[test]

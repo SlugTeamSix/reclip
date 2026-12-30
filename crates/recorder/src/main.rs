@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod apps;
 mod audio_panel;
 #[cfg(windows)]
 mod check;
@@ -53,6 +54,10 @@ enum Input {
     Indexed(PathBuf, std::io::Result<bool>),
     Cleaned(std::io::Result<usize>),
     Inputs(Result<Vec<reclip_core::MicrophoneDevice>>),
+    /// Running apps for the picker.
+    SoundApps(Result<Vec<String>>),
+    /// The state of one app's capture, by session and process.
+    AppAudio(u64, u32, Option<String>),
     TestEnded(u64, Result<()>),
 }
 

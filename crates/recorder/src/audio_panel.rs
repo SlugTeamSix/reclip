@@ -110,7 +110,24 @@ impl AudioPanel {
             self.stop_test(state);
             state.inputs.devices.clear();
             state.inputs.error = None;
+            state.sound_apps.apps.clear();
+            state.sound_apps.error = None;
         }
+        Ok(())
+    }
+
+    pub fn list_apps(&self, state: &mut Snapshot, tx: &Sender<Input>) -> Result<()> {
+        if !self.watching || state.sound_apps.loading {
+            return Ok(());
+        }
+        let send = tx.clone();
+        thread::Builder::new()
+            .name("list-apps".into())
+            .spawn(move || {
+                let _ = send.send(Input::SoundApps(platform::sound_apps()));
+            })?;
+        state.sound_apps.loading = true;
+        state.sound_apps.error = None;
         Ok(())
     }
 
@@ -216,7 +233,9 @@ impl AudioPanel {
         if self.test.as_ref().is_some_and(|t| now >= t.end) {
             self.stop_test(state);
         }
-        let mut levels = session.map_or_else(AudioLevels::default, Session::read_meters);
+        let mut levels = session.map_or_else(AudioLevels::default, |session| {
+            session.read_meters(&state.settings)
+        });
         if let Some(test) = &self.test {
             levels.mic_db = test.meter.read();
         }

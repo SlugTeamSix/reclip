@@ -327,7 +327,7 @@ impl Gallery {
                     .when(ready, |b| {
                         b.on_click(cx.listener(|app, event: &gpui::ClickEvent, _, cx| {
                             if event.click_count() == 1 && app.can_save() {
-                                app.send(Command::Save, cx);
+                                app.send(Command::Save(None), cx);
                             }
                         }))
                     })

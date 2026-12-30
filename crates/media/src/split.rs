@@ -20,7 +20,7 @@ fn prefix<const N: usize>(file: &mut File, span: &Range<u64>) -> Result<[u8; N]>
     Ok(bytes)
 }
 
-// Only descend into moov, its four traks and their four mdias. Limit each
+// Only descend into moov, its traks and their mdias. Limit each
 // list independently so malformed input cannot trigger unbounded work.
 fn children(file: &mut File, mut span: Range<u64>) -> Result<Vec<Atom>> {
     let mut atoms = Vec::new();
@@ -53,13 +53,15 @@ fn one(atoms: &[Atom], kind: &[u8; 4]) -> Result<Range<u64>> {
     Ok(span.clone())
 }
 
-pub(super) fn verify_roles(file: &mut File, marker_start: u64) -> Result<()> {
-    const LABELS: [&[u8]; 3] = [b"Reclip Mix\0", b"Game\0", b"Microphone\0"];
+/// Expect one video followed by the first `tracks` of these labels.
+pub(super) fn verify_roles(file: &mut File, marker_start: u64, tracks: usize) -> Result<()> {
+    const LABELS: [&[u8]; 4] = [b"Reclip Mix\0", b"Game\0", b"Microphone\0", b"Apps\0"];
+    let labels = &LABELS[..tracks];
     let top = children(file, 0..marker_start)?;
     let movie = children(file, one(&top, b"moov")?)?;
     let mut tracks = movie.iter().filter(|(kind, _)| kind == b"trak");
     let mut video_id = 0;
-    for index in 0..=LABELS.len() {
+    for index in 0..=labels.len() {
         let (_, track) = tracks.next().context("Missing Reclip track")?;
         let parts = children(file, track.clone())?;
         let header = prefix::<24>(file, &one(&parts, b"tkhd")?)?;
@@ -80,7 +82,7 @@ pub(super) fn verify_roles(file: &mut File, marker_start: u64) -> Result<()> {
             video_id = id;
             continue;
         }
-        let expected = LABELS[index - 1];
+        let expected = labels[index - 1];
         ensure!(
             video_id.checked_add(index as u32) == Some(id)
                 && (header[3] & 1 != 0) == (index == 1)

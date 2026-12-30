@@ -41,37 +41,33 @@ pub fn waveform(
         meta.is_file() && meta.len() == info.bytes,
         "The clip changed"
     );
-    let balance = info.checked_mix((mix != TrackMix::default()).then_some(mix))?;
+    let balance = info.checked_mix(Some(mix).filter(|mix| !mix.unity()))?;
     if balance.is_some() {
         ensure!(
-            marked_split(path, meta.len())?,
+            marked_split(path, meta.len())? == Some(info.audio_tracks as usize),
             "The separate tracks changed"
         );
     }
     let mut peaks = vec![0; WAVEFORM_BINS];
     // The recorded mix includes the limiter. Never infer it by adding two
     // envelopes, or substitute it when the user has removed their mic.
-    let (index, gain) = match balance {
-        None => (0, 100),
-        Some(m) if m.silent() => return Ok(Some(peaks)),
-        Some(m) if m.game == 0 => (2, m.mic),
-        Some(m) => (1, m.game),
+    let selected: Vec<_> = match balance {
+        None => vec![(0, 100)],
+        Some(mix) => mix.stems().collect(),
     };
-    if cancelled() {
-        return Ok(None);
+    let split = info.split_audio.then_some(info.audio_tracks as usize);
+    let mut tracks = Vec::with_capacity(selected.len());
+    for (index, gain) in selected {
+        if cancelled() || Instant::now() >= deadline {
+            return Ok(None);
+        }
+        tracks.push(Track::open(path, index, split, gain, info.duration_ms)?);
     }
-    let mut primary = Track::open(path, index, gain, info.duration_ms)?;
-    if cancelled() || Instant::now() >= deadline {
-        return Ok(None);
-    }
-    let mut mic = if index == 1 && mix.mic > 0 {
-        Some(Track::open(path, 2, mix.mic, info.duration_ms)?)
-    } else {
-        None
+    let Some(rate) = tracks.first().map(|track| track.reader.rate) else {
+        return Ok(Some(peaks));
     };
-    let rate = primary.reader.rate;
     ensure!(
-        mic.as_ref().is_none_or(|m| m.reader.rate == rate),
+        tracks.iter().all(|track| track.reader.rate == rate),
         "Mismatched stem rates"
     );
     let frames = (info.duration_ms * u64::from(rate)).div_ceil(1000) as i64;
@@ -82,44 +78,34 @@ pub fn waveform(
         if stop() {
             return Ok(None);
         }
-        primary.refill(cursor, &stop)?;
-        if let Some(mic) = &mut mic {
-            mic.refill(cursor, &stop)?;
+        for track in &mut tracks {
+            track.refill(cursor, &stop)?;
         }
         if stop() {
             return Ok(None);
         }
-        cursor = accumulate(
-            &mut peaks,
-            cursor,
-            frames,
-            (&primary.block, primary.gain),
-            mic.as_ref().map(|m| (&m.block, m.gain)),
-        );
+        let blocks: Vec<_> = tracks.iter().map(|t| (&t.block, t.gain)).collect();
+        cursor = accumulate(&mut peaks, cursor, frames, &blocks);
     }
     Ok((!cancelled()).then_some(peaks))
 }
 
-// Accumulate only the overlap for which both decoders have responded.
+// Accumulate only the overlap for which every decoder has responded.
 // Advance over gaps without compressing time. An ended track (start = MAX)
-// contributes silence until its partner finishes. Gain and channel mixing
+// contributes silence until the others finish. Gain and channel mixing
 // happen before peak detection, preserving both clipping and cancellation.
-fn accumulate(
-    peaks: &mut [u8],
-    cursor: i64,
-    frames: i64,
-    (first, gain): (&Block, i32),
-    mic: Option<(&Block, i32)>,
-) -> i64 {
-    let start = cursor.max(first.start.min(mic.map_or(i64::MAX, |(b, _)| b.start)));
-    let end = frames
-        .min(first.end())
-        .min(mic.map_or(i64::MAX, |(b, _)| b.end()));
+fn accumulate(peaks: &mut [u8], cursor: i64, frames: i64, tracks: &[(&Block, i32)]) -> i64 {
+    let first = tracks.iter().map(|(b, _)| b.start).min();
+    let start = cursor.max(first.unwrap_or(i64::MAX));
+    let end = tracks.iter().map(|(b, _)| b.end()).fold(frames, i64::min);
     for pos in start..end {
-        let [left, right] = first.get(pos);
-        let voice = mic.map_or(0, |(b, level)| i32::from(b.get(pos)[0]) * level);
-        let magnitude = |s| (i32::from(s) * gain + voice).unsigned_abs();
-        let peak = magnitude(left).max(magnitude(right));
+        let mut sum = [0; 2];
+        for (block, gain) in tracks {
+            let [left, right] = block.get(pos);
+            sum[0] += i32::from(left) * gain;
+            sum[1] += i32::from(right) * gain;
+        }
+        let peak = sum[0].unsigned_abs().max(sum[1].unsigned_abs());
         let bin = (pos * peaks.len() as i64 / frames) as usize;
         const FULL: u32 = 32768 * 100;
         let scaled = ((peak * 255 + FULL / 2) / FULL).min(255) as u8;
@@ -135,9 +121,15 @@ struct Track {
 }
 
 impl Track {
-    fn open(path: &Path, index: u32, gain: u8, duration_ms: u64) -> Result<Self> {
+    fn open(
+        path: &Path,
+        index: u32,
+        split: Option<usize>,
+        gain: u8,
+        duration_ms: u64,
+    ) -> Result<Self> {
         Ok(Self {
-            reader: AudioReader::open(path, index, duration_ms)?,
+            reader: AudioReader::open(path, index, split, duration_ms)?,
             block: Block::default(),
             gain: i32::from(gain),
         })
@@ -221,9 +213,9 @@ mod tests {
             start: 5,
             pcm: vec![[8192; 2], [0; 2], [16384; 2], [32767; 2]],
         };
-        let pos = accumulate(&mut peaks, 0, 8, (&a, 100), None);
+        let pos = accumulate(&mut peaks, 0, 8, &[(&a, 100)]);
         assert_eq!(pos, 2);
-        assert_eq!(accumulate(&mut peaks, pos, 8, (&b, 100), None), 8);
+        assert_eq!(accumulate(&mut peaks, pos, 8, &[(&b, 100)]), 8);
         assert_eq!(peaks, [255, 32, 0, 0, 0, 64, 0, 128]);
     }
 
@@ -242,13 +234,18 @@ mod tests {
             ..Block::default()
         };
         let mut peaks = [0; 4];
-        let pos = accumulate(&mut peaks, 0, 4, (&game, 50), Some((&mic, 100)));
+        let pos = accumulate(&mut peaks, 0, 4, &[(&game, 50), (&mic, 100)]);
         assert_eq!(pos, 3);
         assert_eq!(
-            accumulate(&mut peaks, pos, 4, (&game, 50), Some((&ended, 100))),
+            accumulate(&mut peaks, pos, 4, &[(&game, 50), (&ended, 100)]),
             4
         );
         assert_eq!(peaks, [64, 0, 255, 64]);
+        // A third track joins the same sum.
+        let mut peaks = [0; 4];
+        let tracks = [(&game, 50), (&game, 25), (&game, 25)];
+        assert_eq!(accumulate(&mut peaks, 0, 4, &tracks), 4);
+        assert_eq!(peaks, [128; 4]);
     }
 
     #[test]

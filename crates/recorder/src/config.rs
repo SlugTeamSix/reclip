@@ -5,7 +5,9 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use directories::BaseDirs;
-use reclip_core::{MAX_SECONDS, MIN_SECONDS, Settings};
+use reclip_core::{
+    AppSound, MAX_APPS, MAX_SECONDS, MIN_SECONDS, Settings, Shortcut, valid_shortcuts,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,6 +22,26 @@ pub struct Preferences {
 
 /// Raise this when a saved game list needs a one-time change.
 pub const CATALOG_VERSION: u8 = 2;
+
+/// Versions before 0.2 stored one save key, or Off.
+#[derive(Deserialize)]
+struct SingleKey {
+    save_key: Option<String>,
+    shortcuts: Option<serde::de::IgnoredAny>,
+}
+
+impl SingleKey {
+    fn upgrade(self) -> Result<Option<Vec<Shortcut>>> {
+        let (Some(key), None) = (self.save_key, self.shortcuts) else {
+            return Ok(None);
+        };
+        if key == "Off" {
+            return Ok(Some(Vec::new()));
+        }
+        let trigger = key.parse().map_err(anyhow::Error::msg)?;
+        Ok(Some(vec![Shortcut::whole_replay(trigger)]))
+    }
+}
 
 impl Default for Preferences {
     fn default() -> Self {
@@ -44,7 +66,14 @@ pub fn load(path: &Path) -> Result<Preferences> {
     };
     let mut config: Preferences =
         serde_json::from_slice(&bytes).context("Invalid Reclip settings")?;
+    let old: SingleKey = serde_json::from_slice(&bytes).context("Invalid Reclip settings")?;
     let settings = &mut config.settings;
+    if let Some(list) = old.upgrade().context("Invalid save key")? {
+        settings.shortcuts = list;
+    }
+    settings.shortcuts = valid_shortcuts(&settings.shortcuts);
+    settings.custom_quality = settings.custom_quality.clamped();
+    settings.apps = sound_apps(&settings.apps)?;
     settings.buffer_seconds = settings.buffer_seconds.clamp(MIN_SECONDS, MAX_SECONDS);
     settings.mix = settings.mix.clamped();
     if let Some(device) = &settings.microphone_device {
@@ -99,6 +128,34 @@ pub fn check_folder(folder: &Path) -> Result<()> {
         .with_context(|| format!("Cannot write to {}", folder.display()))?;
     probe.close()?;
     Ok(())
+}
+
+fn sound_apps(list: &[AppSound]) -> Result<Vec<AppSound>> {
+    let mut apps: Vec<AppSound> = Vec::new();
+    for entry in list {
+        let exe = sound_app(&entry.exe)?;
+        if apps.len() < MAX_APPS && !apps.iter().any(|a| a.exe.eq_ignore_ascii_case(&exe)) {
+            apps.push(
+                AppSound {
+                    exe,
+                    ..entry.clone()
+                }
+                .clamped(),
+            );
+        }
+    }
+    Ok(apps)
+}
+
+/// One exact program. A pattern could take in apps nobody chose.
+pub fn sound_app(input: &str) -> Result<String> {
+    let name = executable(input).context("Choose an app such as Discord.exe")?;
+    ensure!(!name.contains('*'), "Choose one app at a time");
+    ensure!(
+        !crate::apps::part_of_windows(&name),
+        "{name} starts other programs, so it can't be recorded on its own"
+    );
+    Ok(name)
 }
 
 pub fn executable(input: &str) -> Result<String> {
@@ -210,6 +267,63 @@ mod tests {
     }
 
     #[test]
+    fn the_single_save_key_becomes_the_first_shortcut_once() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        for key in ["F6", "F7", "F8", "F9", "F10", "F11"] {
+            fs::write(&path, format!(r#"{{"save_key":"{key}"}}"#)).unwrap();
+            let pref = load(&path).unwrap();
+            assert_eq!(
+                pref.settings.shortcuts,
+                [Shortcut::whole_replay(key.parse().unwrap())]
+            );
+            store(&path, &pref).unwrap();
+            assert_eq!(load(&path).unwrap(), pref);
+        }
+        fs::write(&path, r#"{"save_key":"Off"}"#).unwrap();
+        let mut pref = load(&path).unwrap();
+        assert!(pref.settings.shortcuts.is_empty());
+        // An empty list stays empty after it is stored in the new form.
+        store(&path, &pref).unwrap();
+        assert_eq!(load(&path).unwrap(), pref);
+        pref.settings.shortcuts = [("F9", None), ("Alt+F10", Some(30)), ("Pad View+RB", None)]
+            .map(|(text, seconds)| Shortcut {
+                trigger: text.parse().unwrap(),
+                seconds,
+            })
+            .to_vec();
+        store(&path, &pref).unwrap();
+        assert_eq!(load(&path).unwrap(), pref);
+    }
+
+    #[test]
+    fn chosen_apps_and_custom_quality_are_validated() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"quality":"Custom","custom_quality":{"height":720,"fps":60,"mbps":900},
+                "apps":[{"exe":"Discord.exe","level":250},{"exe":"discord.EXE"},
+                        {"exe":"Spotify.exe","enabled":false}]}"#,
+        )
+        .unwrap();
+        let pref = load(&path).unwrap();
+        assert_eq!(pref.settings.video(), (720, 60, 50_000_000));
+        assert!(pref.settings.game_sound);
+        assert_eq!(pref.settings.apps.len(), 2);
+        assert_eq!(pref.settings.apps[0].level, 150);
+        assert!(pref.settings.apps[0].enabled && !pref.settings.apps[1].enabled);
+        store(&path, &pref).unwrap();
+        assert_eq!(load(&path).unwrap(), pref);
+        for name in ["Disc*.exe", "Discord", r"C:\Discord.exe", "reclip.exe"] {
+            assert!(sound_app(name).is_err());
+            let text = format!(r#"{{"apps":[{{"exe":"{name}"}}]}}"#);
+            fs::write(&path, text).unwrap();
+            assert!(load(&path).is_err());
+        }
+    }
+
+    #[test]
     fn manually_edited_settings_are_validated() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("settings.json");
@@ -219,7 +333,7 @@ mod tests {
         )
         .unwrap();
         let mut pref = load(&path).unwrap();
-        assert_eq!(pref.settings.save_key, reclip_core::SaveKey::F8);
+        assert_eq!(pref.settings.shortcuts, [Shortcut::default()]);
         assert!(!pref.settings.hide_capture_border);
         // Settings saved by builds before update reminders still load.
         assert!(pref.settings.update_reminders);
@@ -227,13 +341,13 @@ mod tests {
         pref.settings.microphone = false;
         pref.settings.update_reminders = false;
         pref.settings.hide_capture_border = true;
-        for key in reclip_core::SaveKey::ALL {
-            pref.settings.save_key = key;
-            store(&path, &pref).unwrap();
-            assert_eq!(load(&path).unwrap(), pref);
+        for text in [
+            r#"{"save_key":"F12"}"#,
+            r#"{"shortcuts":[{"trigger":"W"}]}"#,
+        ] {
+            fs::write(&path, text).unwrap();
+            assert!(load(&path).is_err());
         }
-        fs::write(&path, r#"{"save_key":"F12"}"#).unwrap();
-        assert!(load(&path).is_err());
         assert_eq!(pref.settings.buffer_seconds, 120);
         assert_eq!(pref.settings.games, ["GAME.Exe"]);
         for name in [

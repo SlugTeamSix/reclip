@@ -14,7 +14,7 @@ fn save(clip: Clip, folder: &Path, game: &str, when: DateTime<Local>) -> Result<
 }
 
 fn mux(clip: &Clip, stream: &mut (impl Write + Seek)) -> Result<u64> {
-    mux_with_mix(clip, stream, raw())
+    mux_with_mix(clip, stream, Some(raw()))
 }
 
 #[test]
@@ -28,10 +28,12 @@ fn save_notice_uses_the_video_interval_after_removing_decoder_history() {
 }
 
 impl Pcm<'_> {
-    fn planar(&mut self, offset: i64, end: i64, block: &mut [f32; 2 * BLOCK]) {
-        let mut mono = [0.; BLOCK];
-        self.read(offset, end, block, &mut mono);
-        add_voice(block, &mono);
+    fn planar(&mut self, offset: i64, end: i64, out: &mut [f32; 2 * BLOCK]) {
+        let mut block = Block::default();
+        self.read(offset, end, &mut block);
+        *out = block.game;
+        add_apps(out, &block.apps);
+        add_voice(out, &block.mic);
     }
 }
 
@@ -147,6 +149,7 @@ fn sync_handles_leading_audio_jitter_and_silence() {
         height: 1080,
         trim_lead_ms: 0,
         mic: vec![],
+        apps: vec![],
         pictures: vec![],
         sounds,
     };
@@ -170,6 +173,7 @@ fn a_packet_spanning_three_blocks_preserves_the_next_jitter_correction() {
         height: 720,
         trim_lead_ms: 0,
         mic: vec![],
+        apps: vec![],
         pictures: vec![],
         sounds: vec![
             Arc::new(pcm_packet(base, 2 * BLOCK + 16, 8192)),
@@ -223,6 +227,7 @@ fn timed_clip(end: u64) -> Clip {
         height: 720,
         trim_lead_ms: 0,
         mic: vec![],
+        apps: vec![],
         pictures,
         sounds,
     }
@@ -232,8 +237,7 @@ fn timed_clip(end: u64) -> Clip {
 fn independently_scaled_pcm_is_also_the_source_of_each_solo_track() {
     let mut clip = timed_clip(48000);
     clip.mic = vec![Arc::new(mic_packet(0, 48000, 16384))];
-    let mut stereo = [0.; BLOCK * 2];
-    let mut mono = [0.; BLOCK];
+    let mut block = Block::default();
     for (game_level, mic_level) in [(50, 25), (0, 100), (100, 0), (150, 150), (0, 0)] {
         let opt = RecordingMix {
             game_level,
@@ -241,16 +245,89 @@ fn independently_scaled_pcm_is_also_the_source_of_each_solo_track() {
             ..raw()
         };
         let mut pcm = Pcm::new(&clip, 0, opt);
-        pcm.read(0, 48000, &mut stereo, &mut mono);
+        pcm.read(0, 48000, &mut block);
+        let Block {
+            game: stereo,
+            mic: mono,
+            ..
+        } = &mut block;
         let game = f32::from(game_level) * 0.25 / 100.;
         let voice = f32::from(mic_level) * 0.5 / 100.;
         assert!(stereo[..BLOCK].iter().all(|&s| s == game));
         assert!(stereo[BLOCK..].iter().all(|&s| s == -game));
         assert!(mono.iter().all(|&s| s == voice));
-        add_voice(&mut stereo, &mono);
+        add_voice(stereo, mono);
         assert_eq!(stereo[0], mix(game, voice));
         assert_eq!(stereo[BLOCK], mix(-game, voice));
     }
+}
+
+fn app(exe: &str, level: u8, amplitude: i16) -> AppTrack {
+    AppTrack {
+        exe: exe.into(),
+        level,
+        sounds: vec![Arc::new(pcm_packet(0, 48000, amplitude))],
+    }
+}
+
+#[test]
+fn each_app_uses_its_own_volume_and_joins_the_mix_once() {
+    let mut clip = timed_clip(48000);
+    clip.mic = vec![Arc::new(mic_packet(0, 48000, 4096))];
+    clip.apps = vec![
+        app("Discord.exe", 50, 8192),
+        app("Music.exe", 25, 16384),
+        app("Muted.exe", 0, 16384),
+    ];
+    let mut pcm = Pcm::new(&clip, 0, raw());
+    assert_eq!(pcm.apps.len(), 2);
+    let mut block = Block::default();
+    pcm.read(0, 48000, &mut block);
+    assert!(block.apps[..BLOCK].iter().all(|&s| s == 0.25));
+    assert!(block.apps[BLOCK..].iter().all(|&s| s == -0.25));
+    assert!(block.game[..BLOCK].iter().all(|&s| s == 0.25));
+    let mut mixed = [0.; BLOCK * 2];
+    Pcm::new(&clip, 0, raw()).planar(0, 48000, &mut mixed);
+    assert_eq!((mixed[0], mixed[BLOCK]), (0.625, -0.375));
+}
+
+#[test]
+fn separate_tracks_put_apps_beside_the_game_and_mic() {
+    let temp = tempfile::tempdir().unwrap();
+    let split = RecordingMix {
+        separate_tracks: true,
+        ..raw()
+    };
+    let tracks = |clip: Clip, mix| {
+        let path = save_with_mix(clip, temp.path(), "test", Local::now(), mix).unwrap();
+        let file = fs::File::open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        let mp4 = mp4::Mp4Reader::read_header(file, len).unwrap();
+        (2..=mp4.tracks().len() as u32)
+            .map(|id| mp4.tracks()[&id].trak.mdia.hdlr.name.clone())
+            .collect::<Vec<_>>()
+    };
+    let plain = timed_clip(48000);
+    let mut clip = plain.clone();
+    clip.apps = vec![app("Discord.exe", 100, 8192)];
+    assert_eq!(tracks(clip.clone(), raw()).len(), 1);
+    // The game and one app are enough to split, even without a mic.
+    let labels = ["Reclip Mix", "Game", "Microphone", "Apps"];
+    assert_eq!(tracks(clip.clone(), split), labels);
+    clip.mic = vec![Arc::new(mic_packet(0, 48000, 4096))];
+    assert_eq!(tracks(clip.clone(), split), labels);
+    // An app at 0% is left out, which returns to the usual three tracks.
+    clip.apps[0].level = 0;
+    assert_eq!(tracks(clip.clone(), split), labels[..3]);
+    // A single source needs no stems. An app alone still has sound.
+    assert_eq!(tracks(plain.clone(), split).len(), 1);
+    let mut alone = plain.clone();
+    alone.sounds.clear();
+    alone.apps = vec![app("Discord.exe", 100, 8192)];
+    assert_eq!(tracks(alone, split).len(), 1);
+    let mut silent = plain;
+    silent.sounds.clear();
+    assert!(tracks(silent, split).is_empty());
 }
 
 #[test]
@@ -361,6 +438,7 @@ fn corrupt_input_never_publishes_a_partial_file() {
         height: 1080,
         trim_lead_ms: 0,
         mic: vec![],
+        apps: vec![],
         pictures: vec![Arc::new(Picture {
             pts: 0,
             duration: 333_333,
@@ -706,7 +784,7 @@ fn sparse_replay_strips_the_long_gop_lead_and_keeps_audio_in_sync() {
     );
     for (game, mic) in [(100, 0), (0, 100), (0, 0)] {
         let options = ExportOptions {
-            mix: Some(TrackMix { game, mic }),
+            mix: Some(TrackMix::new(game, mic)),
             ..Quality::Source.into()
         };
         let out = export(&path, temp.path(), 50, 3000, options, |_| {}).unwrap();

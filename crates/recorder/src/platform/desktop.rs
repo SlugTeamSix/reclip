@@ -6,7 +6,7 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::*,
 };
 
-use crate::selection::Desktop;
+use crate::{apps::Process, selection::Desktop};
 use reclip_core::GameWindow;
 
 struct Inventory {
@@ -18,13 +18,29 @@ struct Inventory {
 fn process_names(filter: Option<&[String]>) -> io::Result<HashMap<u32, String>> {
     // Only the open window picker needs unrelated application titles.
     let matches = filter.map(reclip_core::game_lookup);
+    let mut names = HashMap::new();
+    each_process(|process| {
+        if matches.as_ref().is_none_or(|accepts| accepts(&process.exe)) {
+            names.insert(process.pid, process.exe);
+        }
+    })?;
+    Ok(names)
+}
+
+/// Everything running now, to follow which process started another.
+pub fn processes() -> io::Result<Vec<Process>> {
+    let mut list = Vec::with_capacity(512);
+    each_process(|process| list.push(process))?;
+    Ok(list)
+}
+
+fn each_process(mut visit: impl FnMut(Process)) -> io::Result<()> {
     // A single snapshot avoids opening process handles to games.
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snapshot == INVALID_HANDLE_VALUE {
             return Err(io::Error::last_os_error());
         }
-        let mut names = HashMap::new();
         let mut entry = PROCESSENTRY32W {
             dwSize: size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
@@ -40,16 +56,17 @@ fn process_names(filter: Option<&[String]>) -> io::Result<HashMap<u32, String>> 
                 .iter()
                 .position(|&c| c == 0)
                 .unwrap_or(entry.szExeFile.len());
-            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-            if matches.as_ref().is_none_or(|accepts| accepts(&name)) {
-                names.insert(entry.th32ProcessID, name);
-            }
+            visit(Process {
+                pid: entry.th32ProcessID,
+                parent: entry.th32ParentProcessID,
+                exe: String::from_utf16_lossy(&entry.szExeFile[..len]),
+            });
             if Process32NextW(snapshot, &mut entry) == 0 {
                 break;
             }
         }
         CloseHandle(snapshot);
-        Ok(names)
+        Ok(())
     }
 }
 

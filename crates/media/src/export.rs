@@ -590,7 +590,7 @@ impl ExportControl {
         // must never turn an ordinary copy into a share of private stems.
         drop(writer);
         ensure!(
-            !super::marked_split(output, copied)?,
+            super::marked_split(output, copied)?.is_none(),
             "Separate audio tracks detected during copy. Refresh the library."
         );
         Ok(())
@@ -759,9 +759,9 @@ mod tests {
             for mix in [
                 None,
                 Some(TrackMix::default()),
-                Some(TrackMix { game: 75, mic: 30 }),
-                Some(TrackMix { game: 100, mic: 0 }),
-                Some(TrackMix { game: 0, mic: 0 }),
+                Some(TrackMix::new(75, 30)),
+                Some(TrackMix::new(100, 0)),
+                Some(TrackMix::new(0, 0)),
             ] {
                 let mut options = ExportOptions {
                     mix,
@@ -771,10 +771,7 @@ mod tests {
                     panic!("a share must not include the isolated tracks");
                 };
                 assert_eq!(profile.audio_bps == 0, mix.is_some_and(TrackMix::silent));
-                assert_eq!(
-                    profile.mix,
-                    mix.filter(|m| *m != TrackMix::default() && !m.silent())
-                );
+                assert_eq!(profile.mix, mix.filter(|m| !m.unity() && !m.silent()));
                 options.remove_audio = true;
                 let Plan::Render(silent) = options.plan(&src, src.duration_ms)? else {
                     panic!("a silent share must not copy the original");
@@ -784,11 +781,11 @@ mod tests {
             }
         }
         let mut request = ExportOptions {
-            mix: Some(TrackMix { game: 101, mic: 0 }),
+            mix: Some(TrackMix::new(101, 0)),
             ..Quality::Source.into()
         };
         assert!(request.plan(&src, src.duration_ms).is_err());
-        request.mix = Some(TrackMix { game: 100, mic: 0 });
+        request.mix = Some(TrackMix::new(100, 0));
         src.split_audio = false;
         assert!(request.plan(&src, src.duration_ms).is_err());
         request.mix = None;

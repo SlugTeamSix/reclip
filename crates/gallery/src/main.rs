@@ -16,6 +16,7 @@ mod hover;
 mod organize;
 mod panels;
 mod presets;
+mod shortcuts;
 mod sliders;
 mod storage;
 mod text_input;
@@ -128,6 +129,8 @@ struct Gallery {
     fullscreen: Option<fullscreen::Fullscreen>,
     drag: Option<Drag>,
     buffer_preview: Option<u32>,
+    bitrate_preview: Option<u32>,
+    listening: Option<shortcuts::Listening>,
     audio: audio::AudioPanel,
     volume: f32,
     muted: bool,
@@ -179,6 +182,7 @@ impl Gallery {
         cx.observe_window_activation(window, |app, window, cx| {
             if !window.is_window_active() {
                 app.stop_hover(cx);
+                app.stop_listening(cx);
             }
         })
         .detach();
@@ -196,6 +200,9 @@ impl Gallery {
             if app.panel == Some(Panel::Audio) {
                 app.audio.levels = Default::default();
                 app.send(Command::WatchAudio(visible), cx);
+                if visible && app.audio.choosing == Some(audio::Picker::App) {
+                    app.send(Command::ListApps, cx);
+                }
             }
             if app.panel == Some(Panel::Windows) {
                 app.send(Command::WatchWindows(visible), cx);
@@ -291,6 +298,8 @@ impl Gallery {
             fullscreen: None,
             drag: None,
             buffer_preview: None,
+            bitrate_preview: None,
+            listening: None,
             audio: audio::AudioPanel::default(),
             volume: 1.,
             muted: false,
@@ -307,6 +316,7 @@ impl Gallery {
         if self.audio.pending == Some(state.settings.mix) {
             self.audio.pending = None;
         }
+        self.audio.confirm_app(&state.settings.apps);
         if self.connected && state == self.snapshot {
             return;
         }
@@ -364,10 +374,18 @@ impl Gallery {
             Command::SetMix(value) => Some(*value),
             _ => None,
         };
+        let level = match &command {
+            Command::SetAppLevel(exe, level) => Some((exe.clone(), *level)),
+            _ => None,
+        };
         if self.commands.try_send(command).is_err() {
             self.show("The recorder is busy. Please try again.", None, true, cx);
         } else if let Some(value) = mix {
             self.audio.pending = Some(value);
+            cx.notify();
+        } else if let Some((exe, level)) = level {
+            self.audio
+                .sent_app(&self.snapshot.settings.apps, &exe, level);
             cx.notify();
         }
     }
@@ -427,6 +445,7 @@ impl Gallery {
             return;
         }
         self.stop_hover(cx);
+        self.stop_listening(cx);
         if self.panel == Some(Panel::Rename) {
             self.rename = None;
         }
@@ -441,6 +460,7 @@ impl Gallery {
         }
         // A shortcut can open a panel before the mouse is released.
         self.buffer_preview = None;
+        self.bitrate_preview = None;
         if self.drag.is_some() {
             self.release(cx);
         }

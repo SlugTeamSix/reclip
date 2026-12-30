@@ -12,10 +12,11 @@ use std::{
     time::Duration,
 };
 
+use super::buttons::Buttons;
 use crate::{Input, controller::MAX_PENDING_SAVES};
 use anyhow::{Context as _, Result, bail};
 use parking_lot::Mutex;
-use reclip_core::{Audio, Command, MicStatus, SaveKey, Snapshot, State};
+use reclip_core::{Audio, Command, MicStatus, Shortcut, Snapshot, State, Trigger, log};
 use windows_sys::{
     Win32::{
         Foundation::*,
@@ -32,18 +33,58 @@ const ICON_CLICK: u32 = WM_APP + 1;
 const OPEN: u32 = WM_APP + 2;
 const EXIT: u32 = WM_APP + 3;
 const CLOSE: u32 = WM_APP + 4;
-const ARM_HOTKEY: u32 = WM_APP + 5;
+const ARM_HOTKEYS: u32 = WM_APP + 5;
 const SHOW_SAVED: u32 = WM_APP + 6;
-fn virtual_key(key: SaveKey) -> usize {
-    (match key {
-        SaveKey::F6 => VK_F6,
-        SaveKey::F7 => VK_F7,
-        SaveKey::F8 => VK_F8,
-        SaveKey::F9 => VK_F9,
-        SaveKey::F10 => VK_F10,
-        SaveKey::F11 => VK_F11,
-        SaveKey::Off => 0,
-    }) as usize
+
+/// The registration ID names the combination itself. That recognizes stale
+/// posted messages from before a rebind, pause, or capture stop.
+fn hotkey(trigger: Trigger) -> Option<(i32, HOT_KEY_MODIFIERS, u32)> {
+    let Trigger::Key(key, held) = trigger else {
+        return None;
+    };
+    let mut mods = 0;
+    for (held, flag) in [
+        (held.ctrl, MOD_CONTROL),
+        (held.alt, MOD_ALT),
+        (held.shift, MOD_SHIFT),
+    ] {
+        if held {
+            mods |= flag;
+        }
+    }
+    let key = u32::from(key.code());
+    Some(((mods << 8 | key) as i32, mods, key))
+}
+
+#[derive(Default)]
+struct Hotkeys {
+    wanted: Vec<Shortcut>,
+    /// The ones Windows accepted, in the same order.
+    active: Vec<Shortcut>,
+}
+
+impl Hotkeys {
+    /// Only the window's own thread can register its keys. Release old ones
+    /// first, and try a busy one again each time.
+    fn apply(&mut self, hwnd: HWND) {
+        let holds = |list: &[Shortcut], entry: &Shortcut| {
+            list.iter().any(|other| other.trigger == entry.trigger)
+        };
+        for entry in &self.active {
+            if !holds(&self.wanted, entry)
+                && let Some((id, ..)) = hotkey(entry.trigger)
+            {
+                unsafe { UnregisterHotKey(hwnd, id) };
+            }
+        }
+        let active = self.wanted.iter().filter(|entry| {
+            holds(&self.active, entry)
+                || hotkey(entry.trigger).is_some_and(|(id, mods, key)| unsafe {
+                    RegisterHotKey(hwnd, id, mods | MOD_NOREPEAT, key) != 0
+                })
+        });
+        self.active = active.copied().collect();
+    }
 }
 
 #[derive(Default, Clone, PartialEq, Eq)]
@@ -53,7 +94,7 @@ struct Status {
     active: bool,
     savable: bool,
     update: bool,
-    key: Option<SaveKey>,
+    key: Option<String>,
     mic: Option<bool>,
 }
 
@@ -61,6 +102,7 @@ struct Context {
     tx: Sender<Input>,
     taskbar_created: u32,
     status: Arc<Mutex<Status>>,
+    hotkeys: Arc<Mutex<Hotkeys>>,
     pending: Mutex<Option<overlay::Notice>>,
 }
 
@@ -70,8 +112,10 @@ pub struct Tray {
     instance: HANDLE,
     hwnd: HWND,
     status: Arc<Mutex<Status>>,
+    hotkeys: Arc<Mutex<Hotkeys>>,
+    buttons: Option<Buttons>,
+    tx: Sender<Input>,
     thread: Option<JoinHandle<()>>,
-    registered: Option<SaveKey>,
 }
 
 impl Tray {
@@ -110,6 +154,8 @@ impl Tray {
             ..Default::default()
         }));
         let shared = status.clone();
+        let hotkeys = Arc::new(Mutex::new(Hotkeys::default()));
+        let (keys, sender) = (hotkeys.clone(), tx.clone());
         let (ready, receive) = sync_channel(1);
         let thread = thread::Builder::new()
             .name("taskbar".into())
@@ -118,6 +164,7 @@ impl Tray {
                     tx: tx.clone(),
                     taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
                     status: shared,
+                    hotkeys: keys,
                     pending: Mutex::default(),
                 });
                 let hwnd = match create_window() {
@@ -143,26 +190,68 @@ impl Tray {
             instance,
             hwnd,
             status,
+            hotkeys,
+            buttons: None,
+            tx: sender,
             thread: Some(thread),
-            registered: None,
         }))
     }
 
-    pub fn publish(&mut self, snapshot: &Snapshot, saves: usize, update: bool) -> bool {
+    /// Hold the shortcuts only while there is something to save. Returns the
+    /// ones another program already has.
+    fn arm(&mut self, shortcuts: &[Shortcut]) -> Vec<Trigger> {
+        let (polled, keys): (Vec<_>, Vec<_>) = shortcuts.iter().partition(|s| s.trigger.polled());
+        let mut hotkeys = self.hotkeys.lock();
+        if hotkeys.active != keys {
+            hotkeys.wanted.clone_from(&keys);
+            drop(hotkeys);
+            unsafe { SendMessageW(self.hwnd, ARM_HOTKEYS, 0, 0) };
+            hotkeys = self.hotkeys.lock();
+        }
+        let busy = keys
+            .iter()
+            .filter(|key| !hotkeys.active.contains(key))
+            .map(|key| key.trigger)
+            .collect();
+        drop(hotkeys);
+        if self.buttons.as_ref().map_or(&[][..], |b| &b.shortcuts) != polled {
+            self.buttons = None;
+            if !polled.is_empty() {
+                match Buttons::watch(polled, self.tx.clone()) {
+                    Ok(buttons) => self.buttons = Some(buttons),
+                    Err(error) => log::write(format_args!("Can't read buttons. {error}")),
+                }
+            }
+        }
+        busy
+    }
+
+    /// While the gallery is `listening` for a new shortcut, every key and
+    /// button has to reach it instead.
+    pub fn publish(
+        &mut self,
+        snapshot: &Snapshot,
+        saves: usize,
+        update: bool,
+        listening: bool,
+    ) -> Vec<Trigger> {
         let state = &snapshot.state;
-        let key = snapshot.settings.save_key;
         let savable = snapshot.buffered_ms > 0 && *state != State::Paused;
         let mic = (snapshot.settings.audio != Audio::Off).then_some(snapshot.settings.microphone);
         let active = matches!(state, State::Starting { .. } | State::Recording { .. });
-        // Register on the window's owning thread. A busy key is retried at
-        // the next publication. Never leave the old key active after a change.
-        // Footage from an ended capture still needs the key.
-        let requested = ((active || savable) && key != SaveKey::Off).then_some(key);
-        if self.registered != requested {
-            let vk = requested.map_or(0, virtual_key);
-            let registered = unsafe { SendMessageW(self.hwnd, ARM_HOTKEY, vk, 0) } == 1;
-            self.registered = requested.filter(|_| registered);
-        }
+        // A busy key is retried at the next publication. Never leave an old
+        // key active after a change. Footage from an ended capture still
+        // needs its keys.
+        let armed: &[Shortcut] = if (active || savable) && !listening {
+            &snapshot.settings.shortcuts
+        } else {
+            &[]
+        };
+        let busy = self.arm(armed);
+        let key = armed
+            .iter()
+            .find(|s| s.seconds.is_none() && !busy.contains(&s.trigger))
+            .map(|s| s.trigger.to_string());
         let mut tip = match state {
             State::Suspended { game } => format!("Reclip · {game} minimized"),
             State::Paused => "Reclip · Paused".into(),
@@ -201,7 +290,7 @@ impl Tray {
             paused: matches!(state, State::Paused),
             active,
             savable: savable && saves < MAX_PENDING_SAVES,
-            key: self.registered,
+            key,
         };
         let mut old = self.status.lock();
         if *old != status {
@@ -209,7 +298,7 @@ impl Tray {
             drop(old);
             update_icon(self.hwnd, NIM_MODIFY);
         }
-        self.registered.is_some()
+        busy
     }
 
     /// The taskbar thread owns the popup. Only the latest completed save
@@ -233,6 +322,11 @@ impl Tray {
         true
     }
 
+    #[cfg(test)]
+    pub fn held(&self) -> usize {
+        self.hotkeys.lock().active.len()
+    }
+
     pub fn notify(&self, text: &str, warning: bool) {
         balloon(self.hwnd, text, warning);
     }
@@ -251,6 +345,7 @@ fn balloon(hwnd: HWND, text: &str, warning: bool) {
 
 impl Drop for Tray {
     fn drop(&mut self) {
+        self.buttons = None;
         unsafe {
             PostMessageW(self.hwnd, CLOSE, 0, 0);
         }
@@ -356,9 +451,9 @@ fn menu(hwnd: HWND, context: &Context) {
         wide_text(&mut open, &label);
         AppendMenuW(popup, MF_STRING, 1, open.as_ptr());
         let flags = if status.savable { MF_STRING } else { MF_GRAYED };
-        let mut save = [0u16; 24];
-        let label = match status.key {
-            Some(key) => format!("Save replay\t{}", key.label()),
+        let mut save = [0u16; 64];
+        let label = match &status.key {
+            Some(key) => format!("Save replay\t{key}"),
             None => "Save replay".into(),
         };
         wide_text(&mut save, &label);
@@ -405,7 +500,7 @@ fn menu(hwnd: HWND, context: &Context) {
         DestroyMenu(popup);
         let input = match action {
             1 => Input::Open,
-            2 => Input::Command(Command::Save),
+            2 => Input::Command(Command::Save(None)),
             3 => Input::TogglePause,
             4 => Input::Folder,
             5 => Input::Quit,
@@ -424,16 +519,16 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         let input = match msg {
             OPEN => Input::Open,
             EXIT | WM_CLOSE => Input::Quit,
-            // Use VK as the registration ID to recognize stale posted
-            // messages from before a rebind, pause, or capture stop.
-            WM_HOTKEY
-                if context
-                    .status
-                    .lock()
-                    .key
-                    .is_some_and(|key| virtual_key(key) == wp) =>
-            {
-                Input::Command(Command::Save)
+            WM_HOTKEY => {
+                let hotkeys = context.hotkeys.lock();
+                let pressed = hotkeys
+                    .active
+                    .iter()
+                    .find(|s| hotkey(s.trigger).is_some_and(|(id, ..)| id as usize == wp));
+                match pressed {
+                    Some(shortcut) => Input::Command(Command::Save(shortcut.seconds)),
+                    None => return 0,
+                }
             }
             ICON_CLICK => match lp as u32 {
                 WM_LBUTTONUP | NIN_BALLOONUSERCLICK => Input::Open,
@@ -443,14 +538,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
                 _ => return 0,
             },
-            ARM_HOTKEY => {
-                if let Some(key) = context.status.lock().key.take() {
-                    UnregisterHotKey(hwnd, virtual_key(key) as i32);
-                }
-                if !(VK_F6 as usize..=VK_F11 as usize).contains(&wp) {
-                    return 0;
-                }
-                return (RegisterHotKey(hwnd, wp as i32, MOD_NOREPEAT, wp as u32) != 0) as isize;
+            ARM_HOTKEYS => {
+                context.hotkeys.lock().apply(hwnd);
+                return 0;
             }
             SHOW_SAVED => {
                 let pending = context.pending.lock().take();
@@ -466,9 +556,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 return 0;
             }
             WM_DESTROY => {
-                if let Some(key) = context.status.lock().key.take() {
-                    UnregisterHotKey(hwnd, virtual_key(key) as i32);
-                }
+                let mut hotkeys = context.hotkeys.lock();
+                hotkeys.wanted.clear();
+                hotkeys.apply(hwnd);
+                drop(hotkeys);
                 Shell_NotifyIconW(NIM_DELETE, &icon(hwnd));
                 PostQuitMessage(0);
                 return 0;
@@ -511,8 +602,27 @@ mod tests {
         assert_eq!(buffer[4], 0);
     }
 
+    fn entry(text: &str, seconds: Option<u32>) -> Shortcut {
+        Shortcut {
+            trigger: text.parse().unwrap(),
+            seconds,
+        }
+    }
+
     #[test]
-    #[ignore = "uses a real tray icon, F8 and F9. Quit Reclip and free both keys first"]
+    fn every_key_combination_has_its_own_registration() {
+        let mut seen = std::collections::HashSet::new();
+        for text in ["F8", "Alt+F8", "Ctrl+F8", "Shift+F8", "Ctrl+Alt+F8", "F9"] {
+            let (id, mods, key) = hotkey(text.parse().unwrap()).unwrap();
+            assert!(seen.insert(id) && (1..0xc000).contains(&id));
+            assert_eq!(key, u32::from(if text == "F9" { VK_F9 } else { VK_F8 }));
+            assert_eq!(mods & MOD_ALT != 0, text.contains("Alt"));
+        }
+        assert!(hotkey("Mouse 4".parse().unwrap()).is_none());
+    }
+
+    #[test]
+    #[ignore = "uses a real tray icon, F8, F9 and Alt+F9. Quit Reclip and free the keys first"]
     fn tray_hotkey_lifecycle() {
         let (tx, rx) = channel();
         let mut tray = Tray::start(tx.clone(), false, true)
@@ -522,126 +632,123 @@ mod tests {
         let active = State::Starting {
             game: "Test".into(),
         };
-        fn publish(
-            tray: &mut Tray,
-            state: &State,
-            key: SaveKey,
-            savable: bool,
-            saves: usize,
-            update: bool,
-        ) -> bool {
+        let f8 = [entry("F8", None)];
+        let f9 = [entry("F9", None)];
+        let owned = |tray: &Tray, count: usize| tray.hotkeys.lock().active.len() == count;
+        let publish = |tray: &mut Tray, state: &State, keys: &[Shortcut], savable, saves| {
             let mut snapshot = Snapshot {
                 state: state.clone(),
                 buffered_ms: u64::from(savable),
                 ..Default::default()
             };
-            snapshot.settings.save_key = key;
-            tray.publish(&snapshot, saves, update)
-        }
-        assert!(!publish(
-            &mut tray,
-            &State::Idle,
-            SaveKey::F8,
-            false,
-            0,
-            false
-        ));
+            snapshot.settings.shortcuts = keys.to_vec();
+            tray.publish(&snapshot, saves, saves == 1, false)
+        };
+        // Another program's claim on this thread, by an ID of its own.
+        let claim = |id, vk: VIRTUAL_KEY| unsafe {
+            RegisterHotKey(null_mut(), id, MOD_NOREPEAT, u32::from(vk)) != 0
+        };
+        let release = |id| assert_ne!(unsafe { UnregisterHotKey(null_mut(), id) }, 0);
+        // Exercise this process's own hidden window without synthesizing a
+        // system keypress or sending input to the foreground app.
+        let press = |tray: &Tray, text: &str| {
+            let (id, ..) = hotkey(text.parse().unwrap()).unwrap();
+            unsafe { SendMessageW(tray.hwnd, WM_HOTKEY, id as usize, 0) };
+            match rx.try_recv() {
+                Ok(Input::Command(Command::Save(seconds))) => Some(seconds),
+                Err(_) => None,
+                Ok(_) => panic!("unexpected input"),
+            }
+        };
+
+        assert!(publish(&mut tray, &State::Idle, &f8, false, 0).is_empty());
+        assert!(owned(&tray, 0));
         let mut audio = Snapshot {
             state: active.clone(),
             microphone: MicStatus::Live,
             ..Default::default()
         };
-        tray.publish(&audio, 0, false);
+        tray.publish(&audio, 0, false, false);
         assert!(tray.status.lock().tip.contains("Mic live"));
         assert_eq!(tray.status.lock().mic, Some(true));
         audio.settings.microphone = false;
-        tray.publish(&audio, 0, false);
+        tray.publish(&audio, 0, false, false);
         assert_eq!(tray.status.lock().mic, Some(false));
         audio.settings.audio = Audio::Off;
-        tray.publish(&audio, 0, false);
+        tray.publish(&audio, 0, false, false);
         assert_eq!(tray.status.lock().mic, None);
-        tray.publish(&Snapshot::default(), 0, false);
+        // Choosing a new shortcut frees the current one until it is done.
+        assert!(owned(&tray, 1));
+        tray.publish(&audio, 0, false, true);
+        assert!(owned(&tray, 0) && claim(2, VK_F8));
+        release(2);
+        tray.publish(&Snapshot::default(), 0, false, false);
 
-        // A second owner on this thread simulates a shortcut conflict.
-        unsafe {
-            assert_ne!(RegisterHotKey(null_mut(), 2, MOD_NOREPEAT, VK_F8 as u32), 0);
-            let conflict = publish(&mut tray, &active, SaveKey::F8, false, 0, false);
-            assert_ne!(UnregisterHotKey(null_mut(), 2), 0);
-            assert!(!conflict);
-        }
-        assert!(publish(&mut tray, &active, SaveKey::F8, true, 1, true));
+        assert!(claim(2, VK_F8));
+        assert_eq!(publish(&mut tray, &active, &f8, false, 0), [Trigger::F8]);
+        assert_eq!(tray.status.lock().key, None);
+        release(2);
+        assert!(publish(&mut tray, &active, &f8, true, 1).is_empty());
+        assert_eq!(tray.status.lock().key.as_deref(), Some("F8"));
         assert!(tray.status.lock().tip.contains("Update available"));
         assert!(tray.status.lock().savable);
-        assert!(publish(&mut tray, &active, SaveKey::F8, true, 2, false));
+        publish(&mut tray, &active, &f8, true, 2);
         assert!(!tray.status.lock().savable);
         assert!(!tray.status.lock().tip.contains("Update available"));
-        assert!(publish(&mut tray, &active, SaveKey::F8, true, 0, false));
+        publish(&mut tray, &active, &f8, true, 0);
         assert!(tray.status.lock().savable);
-        unsafe {
-            assert_eq!(RegisterHotKey(null_mut(), 2, MOD_NOREPEAT, VK_F8 as u32), 0);
-            // Exercise this process's own hidden window without synthesizing
-            // a system keypress or sending input to the foreground app.
-            SendMessageW(tray.hwnd, WM_HOTKEY, VK_F8 as usize, 0);
-        }
-        assert!(matches!(
-            rx.recv_timeout(Duration::from_secs(1)),
-            Ok(Input::Command(Command::Save))
-        ));
-        assert!(publish(&mut tray, &active, SaveKey::F9, true, 0, false));
-        unsafe {
-            assert_ne!(RegisterHotKey(null_mut(), 2, MOD_NOREPEAT, VK_F8 as u32), 0);
-            assert_eq!(RegisterHotKey(null_mut(), 3, MOD_NOREPEAT, VK_F9 as u32), 0);
-            SendMessageW(tray.hwnd, WM_HOTKEY, VK_F8 as usize, 0);
-            assert!(rx.try_recv().is_err());
-            SendMessageW(tray.hwnd, WM_HOTKEY, VK_F9 as usize, 0);
-            assert!(matches!(rx.try_recv(), Ok(Input::Command(Command::Save))));
-            // A requested key may be busy. Release the old key anyway.
-            assert!(!publish(&mut tray, &active, SaveKey::F8, true, 0, false));
-            assert_ne!(RegisterHotKey(null_mut(), 3, MOD_NOREPEAT, VK_F9 as u32), 0);
-            assert_ne!(UnregisterHotKey(null_mut(), 2), 0);
-            assert_ne!(UnregisterHotKey(null_mut(), 3), 0);
-            assert!(publish(&mut tray, &active, SaveKey::F8, true, 0, false));
-            assert!(!publish(&mut tray, &active, SaveKey::Off, true, 0, false));
-            SendMessageW(tray.hwnd, WM_HOTKEY, VK_F8 as usize, 0);
-            assert!(rx.try_recv().is_err());
-            assert_ne!(RegisterHotKey(null_mut(), 2, MOD_NOREPEAT, VK_F8 as u32), 0);
-            assert_ne!(UnregisterHotKey(null_mut(), 2), 0);
-        }
+        assert!(!claim(2, VK_F8));
+        assert_eq!(press(&tray, "F8"), Some(None));
+
+        // Changing the key releases the old one and ignores its late presses.
+        assert!(publish(&mut tray, &active, &f9, true, 0).is_empty());
+        assert!(claim(2, VK_F8) && !claim(3, VK_F9));
+        assert_eq!(press(&tray, "F8"), None);
+        assert_eq!(press(&tray, "F9"), Some(None));
+
+        // Several at once. A busy one doesn't affect the others.
+        let several = [
+            entry("F8", None),
+            entry("F9", Some(30)),
+            entry("Alt+F9", None),
+            entry("Mouse 5", Some(15)),
+        ];
+        let busy = publish(&mut tray, &active, &several, true, 0);
+        assert_eq!(busy, [Trigger::F8]);
+        assert_eq!(tray.status.lock().key.as_deref(), Some("Alt+F9"));
+        assert!(owned(&tray, 2) && tray.buttons.is_some());
+        assert_eq!(press(&tray, "F8"), None);
+        assert_eq!(press(&tray, "F9"), Some(Some(30)));
+        assert_eq!(press(&tray, "Alt+F9"), Some(None));
+        release(2);
+        assert!(publish(&mut tray, &active, &several, true, 0).is_empty());
+        assert_eq!(press(&tray, "F8"), Some(None));
+        // A new length keeps the key.
+        assert!(publish(&mut tray, &active, &[entry("F9", Some(60))], true, 0).is_empty());
+        assert!(owned(&tray, 1) && tray.buttons.is_none());
+        assert_eq!(press(&tray, "F9"), Some(Some(60)));
+        assert!(claim(2, VK_F8));
+        release(2);
+        publish(&mut tray, &active, &[], true, 0);
+        assert!(owned(&tray, 0) && claim(3, VK_F9));
+        release(3);
+
         // The key stays armed while a minimized game's footage can be saved.
         let minimized = State::Suspended {
             game: "Test".into(),
         };
-        assert!(publish(&mut tray, &minimized, SaveKey::F8, true, 0, false));
-        assert!(tray.status.lock().savable);
-        assert!(!publish(
-            &mut tray,
-            &minimized,
-            SaveKey::F8,
-            false,
-            0,
-            false
-        ));
-        assert!(publish(&mut tray, &active, SaveKey::F8, true, 0, false));
-        assert!(!publish(
-            &mut tray,
-            &State::Paused,
-            SaveKey::F8,
-            false,
-            0,
-            false
-        ));
-        unsafe {
-            assert_ne!(RegisterHotKey(null_mut(), 2, MOD_NOREPEAT, VK_F8 as u32), 0);
-            assert_ne!(UnregisterHotKey(null_mut(), 2), 0);
-        }
-        assert!(publish(&mut tray, &active, SaveKey::F8, true, 0, false));
-        assert!(!publish(
-            &mut tray,
-            &State::Idle,
-            SaveKey::F8,
-            false,
-            1,
-            false
-        ));
+        publish(&mut tray, &minimized, &f8, true, 0);
+        assert!(owned(&tray, 1) && tray.status.lock().savable);
+        publish(&mut tray, &minimized, &f8, false, 0);
+        assert!(owned(&tray, 0));
+        publish(&mut tray, &active, &f8, true, 0);
+        assert!(owned(&tray, 1));
+        publish(&mut tray, &State::Paused, &f8, false, 0);
+        assert!(owned(&tray, 0) && claim(2, VK_F8));
+        release(2);
+        publish(&mut tray, &active, &f8, true, 0);
+        assert!(owned(&tray, 1));
+        publish(&mut tray, &State::Idle, &f8, false, 1);
+        assert!(owned(&tray, 0));
     }
 }

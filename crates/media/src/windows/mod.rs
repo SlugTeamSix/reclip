@@ -75,18 +75,22 @@ fn file(path: &Path) -> Result<StorageFile> {
 pub(super) struct Source {
     clip: MediaClip,
     file: StorageFile,
+    /// Where Windows put the mix, game, microphone and app tracks. Empty for
+    /// any other video.
+    order: Vec<u32>,
     // Drop both WinRT objects before closing this worker's apartment.
     _apartment: Apartment,
 }
 
-fn check_split(source: &MediaClip) -> Result<()> {
+fn check_split(source: &MediaClip, count: usize) -> Result<Vec<u32>> {
     let tracks = source.EmbeddedAudioTracks()?;
     ensure!(
-        tracks.Size()? == 3,
-        "Windows did not expose all three Reclip audio tracks"
+        tracks.Size()? as usize == count,
+        "Windows did not expose all the Reclip audio tracks"
     );
-    for (index, channels) in [2, 2, 1].into_iter().enumerate() {
-        let format = tracks.GetAt(index as u32)?.GetAudioEncodingProperties()?;
+    let mut formats = Vec::with_capacity(count);
+    for index in 0..count as u32 {
+        let format = tracks.GetAt(index)?.GetAudioEncodingProperties()?;
         // WinRT can return the AAC subtype name or the equivalent Media
         // Foundation GUID (MFAudioFormat_AAC or MEDIASUBTYPE_RAW_AAC1).
         let subtype = format.Subtype()?.to_string_lossy().to_ascii_lowercase();
@@ -95,17 +99,18 @@ fn check_split(source: &MediaClip) -> Result<()> {
             "aac" | "00001610-0000-0010-8000-00aa00389b71" | "000000ff-0000-0010-8000-00aa00389b71"
         );
         ensure!(
-            aac && format.SampleRate()? == 48_000 && format.ChannelCount()? == channels,
+            aac && format.SampleRate()? == 48_000,
             "Unexpected Reclip audio layout. Can't identify the microphone track."
         );
+        formats.push((format.ChannelCount()?, format.Bitrate()?));
     }
-    Ok(())
+    super::track_order(&formats, count)
 }
 
 pub(super) fn open(
     path: &Path,
     expected: Option<Codec>,
-    split_audio: bool,
+    split: Option<usize>,
 ) -> Result<(Info, Source)> {
     let _apartment = Apartment::enter()?;
     let file = file(path)?;
@@ -116,9 +121,10 @@ pub(super) fn open(
     if let Some(codec) = expected {
         codec.verify(&properties.Subtype()?.to_string_lossy())?;
     }
-    if split_audio {
-        check_split(&source)?;
-    }
+    let order = match split {
+        Some(tracks) => check_split(&source, tracks)?,
+        None => Vec::new(),
+    };
     let rate = properties.FrameRate()?;
     Ok((
         Info {
@@ -128,11 +134,12 @@ pub(super) fn open(
             fps: f64::from(rate.Numerator()?) / f64::from(rate.Denominator()?),
             bytes: 0,
             audio_tracks: source.EmbeddedAudioTracks()?.Size()?,
-            split_audio,
+            split_audio: split.is_some(),
         },
         Source {
             clip: source,
             file,
+            order,
             _apartment,
         },
     ))
@@ -291,7 +298,11 @@ fn profile(settings: &Encoding) -> Result<MediaEncodingProfile> {
 // Use the same track selection, volume and sample boundaries for playback and
 // export. Never attach the original mix to a custom balance.
 fn compose(
-    source: &MediaClip,
+    Source {
+        clip: source,
+        order,
+        ..
+    }: &Source,
     range: Range<u64>,
     mix: Option<TrackMix>,
     silent: bool,
@@ -303,39 +314,41 @@ fn compose(
         // omits audio and we reject any sound track in the staged result.
         source.SetVolume(0.0)?;
     } else if let Some(mix) = mix {
-        // A solo stem needs no background decoder. For two stems the video
-        // plays game audio and a single independent track adds the voice.
-        let (index, level) = if mix.game == 0 {
-            (2, mix.mic)
-        } else {
-            (1, mix.game)
+        // A solo stem needs no background decoder. Otherwise the video plays
+        // the first one and an independent track adds each of the others.
+        let mut stems = mix.stems();
+        let position = |stem: u32| {
+            let index = order.get(stem as usize).copied();
+            index.context("This clip has different audio tracks")
         };
+        let (stem, level) = stems.next().context("No audio track selected")?;
+        let index = position(stem)?;
         source.SetSelectedEmbeddedAudioTrackIndex(index)?;
         ensure!(
             source.SelectedEmbeddedAudioTrackIndex()? == index,
             "Windows could not select the requested audio track"
         );
         source.SetVolume(f64::from(level) / 100.0)?;
-        if mix.game > 0 && mix.mic > 0 {
+        for (stem, level) in stems {
             // Extract before setting either trim so the absolute range is
             // applied once, even if the AAC and video ends differ slightly.
-            let mic = BackgroundAudioTrack::CreateFromEmbeddedAudioTrack(
-                &source.EmbeddedAudioTracks()?.GetAt(2)?,
+            let track = BackgroundAudioTrack::CreateFromEmbeddedAudioTrack(
+                &source.EmbeddedAudioTracks()?.GetAt(position(stem)?)?,
             )?;
-            let duration = mic.OriginalDuration()?;
-            mic.SetTrimTimeFromStart(timespan(range.start))?;
+            let duration = track.OriginalDuration()?;
+            track.SetTrimTimeFromStart(timespan(range.start))?;
             if range.end < millis(duration) {
-                mic.SetTrimTimeFromEnd(TimeSpan {
+                track.SetTrimTimeFromEnd(TimeSpan {
                     Duration: duration.Duration - timespan(range.end).Duration,
                 })?;
             }
-            mic.SetVolume(f64::from(mix.mic) / 100.0)?;
-            composition.BackgroundAudioTracks()?.Append(&mic)?;
+            track.SetVolume(f64::from(level) / 100.0)?;
+            composition.BackgroundAudioTracks()?.Append(&track)?;
         }
     } else if audio_tracks > 1 {
         // Match the export notice and the FFmpeg backend, even when an
         // imported file marks a different track as the player's default.
-        source.SetSelectedEmbeddedAudioTrackIndex(0)?;
+        source.SetSelectedEmbeddedAudioTrackIndex(order.first().copied().unwrap_or(0))?;
     }
     let duration = source.OriginalDuration()?;
     source.SetTrimTimeFromStart(timespan(range.start))?;
@@ -356,7 +369,7 @@ pub(super) fn render(
     control: &super::ExportControl,
     mut progress: impl FnMut(u8),
 ) -> Result<()> {
-    let composition = compose(&source.clip, range, settings.mix, settings.audio_bps == 0)?;
+    let composition = compose(source, range, settings.mix, settings.audio_bps == 0)?;
     // Precise re-encodes cut boundaries between keyframes and trims embedded audio.
     control.check()?;
     let operation = composition.RenderToFileWithProfileAsync(

@@ -66,7 +66,7 @@ fn sustained_replay_releases_expired_video_and_both_audio_sources() {
             microphone: true,
             ..Settings::default()
         };
-        let (height, fps, bitrate) = quality.parameters();
+        let (height, fps, bitrate) = settings.video();
         assert_eq!(fps, 60);
         let mut ring = Replay::new(window);
         ring.start(height * 16 / 9, height);

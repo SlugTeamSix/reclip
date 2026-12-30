@@ -76,7 +76,14 @@ pub(crate) struct AudioReader {
 }
 
 impl AudioReader {
-    pub fn open(path: &Path, ordinal: u32, _duration_ms: u64) -> Result<Self> {
+    /// Open one track by its place in the file. `split` is the number of
+    /// tracks in a recognized Reclip recording.
+    pub fn open(
+        path: &Path,
+        ordinal: u32,
+        split: Option<usize>,
+        _duration_ms: u64,
+    ) -> Result<Self> {
         let path = HSTRING::from(std::path::absolute(path)?.as_path());
         let apartment = Apartment::enter()?;
         let api = Api::get()?;
@@ -91,7 +98,7 @@ impl AudioReader {
             ensure!(!raw.is_null(), "Missing Windows source reader");
             let reader = IMFSourceReader::from_raw(raw);
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
-            let index = stream(&reader, ordinal)?;
+            let index = stream(&reader, ordinal, split)?;
             reader.SetStreamSelection(index, true)?;
             let mut raw = null_mut();
             (api.media_type)(&mut raw).ok()?;
@@ -166,36 +173,41 @@ impl AudioReader {
     }
 }
 
-fn stream(reader: &IMFSourceReader, ordinal: u32) -> Result<u32> {
-    if ordinal == 0 {
+fn stream(reader: &IMFSourceReader, ordinal: u32, split: Option<usize>) -> Result<u32> {
+    let Some(tracks) = split else {
+        ensure!(ordinal == 0, "This clip has no separate tracks");
         return Ok(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32);
-    }
+    };
     // 'marked_split' has verified the MP4 track IDs, order and labels.
     // Require the same audio layout from this decoder before using any
-    // non-default track. Never fall back to the mix for a solo stem.
-    let mut audio = Vec::new();
-    // SAFETY: Query the four streams while the validated reader is alive.
+    // track. Never fall back to the mix for a solo stem.
+    let (mut streams, mut formats) = (Vec::new(), Vec::new());
+    // SAFETY: Query a few streams while the validated reader is alive.
     unsafe {
-        for index in 0..4 {
+        for index in 0..=tracks as u32 {
             let ty = reader.GetNativeMediaType(index, 0)?;
             if ty.GetGUID(&MF_MT_MAJOR_TYPE)? == MFMediaType_Audio {
-                let channels = ty.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)?;
                 ensure!(
-                    ty.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)? == 48_000
-                        && Some(&channels) == [2, 2, 1].get(audio.len()),
+                    ty.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)? == 48_000,
                     "Unexpected Reclip audio layout"
                 );
-                audio.push(index);
+                streams.push(index);
+                formats.push((
+                    ty.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)?,
+                    ty.GetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND)?
+                        .saturating_mul(8),
+                ));
                 // Some source handlers expose only decodable streams.
-                // The video track isn't needed once all three are present.
-                if audio.len() == 3 {
+                // The video track isn't needed once all of them are present.
+                if streams.len() == tracks {
                     break;
                 }
             }
         }
     }
-    ensure!(audio.len() == 3, "Windows could not expose both stems");
-    Ok(audio[ordinal as usize])
+    let order = crate::track_order(&formats, tracks)?;
+    let position = order.get(ordinal as usize).context("Missing audio track")?;
+    Ok(streams[*position as usize])
 }
 
 fn format(reader: &IMFSourceReader, index: u32) -> Result<(u32, usize)> {

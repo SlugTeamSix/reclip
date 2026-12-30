@@ -193,14 +193,14 @@ fn waveform_uses_the_selected_tracks_and_never_substitutes_the_mix() -> Result<(
     use reclip_media::{TrackMix, waveform};
     let dir = tempfile::tempdir()?;
     let path = three_track_fixture(dir.path())?;
-    let game_only = TrackMix { game: 100, mic: 0 };
+    let game_only = TrackMix::new(100, 0);
     assert!(waveform(&path, &probe(&path)?, game_only, || false).is_err());
     append_audio_marker(&path)?;
     let info = probe(&path)?;
     let run = |mix| waveform(&path, &info, mix, || false).map(Option::unwrap);
     let game = run(game_only)?;
-    let voice = run(TrackMix { game: 0, mic: 100 })?;
-    let mixed = run(TrackMix { game: 50, mic: 80 })?;
+    let voice = run(TrackMix::new(0, 100))?;
+    let mixed = run(TrackMix::new(50, 80))?;
     let peak = |values: &[u8], half: usize| {
         let n = values.len() / 2;
         *values[half * n + n / 8..half * n + n / 2]
@@ -213,8 +213,8 @@ fn waveform_uses_the_selected_tracks_and_never_substitutes_the_mix() -> Result<(
     assert!(peak(&voice, 1) > 20);
     assert!((peak(&mixed, 0) * 2).abs_diff(peak(&game, 0)) <= 3);
     assert!(peak(&mixed, 1) > peak(&mixed, 0) + 5);
-    assert!(run(TrackMix { game: 0, mic: 0 })?.iter().all(|&p| p == 0));
-    assert!(run(TrackMix { game: 101, mic: 0 }).is_err());
+    assert!(run(TrackMix::new(0, 0))?.iter().all(|&p| p == 0));
+    assert!(run(TrackMix::new(101, 0)).is_err());
 
     // A user can replace a file between probing it and requesting a new
     // balance. Losing the marker must not silently re-enable the mixed mic.
@@ -1035,7 +1035,7 @@ fn only_marked_recordings_allow_remix_and_missing_stems_cannot_be_substituted() 
     assert_eq!(info.audio_tracks, 3);
     assert!(!info.split_audio);
     let request = ExportOptions {
-        mix: Some(TrackMix { game: 100, mic: 0 }),
+        mix: Some(TrackMix::new(100, 0)),
         ..Quality::Source.into()
     };
     assert!(export(&imported, dir.path(), 0, u64::MAX, request, |_| {}).is_err());
@@ -1095,7 +1095,7 @@ fn game_only_rejects_swapped_stereo_tracks_and_changed_audio_labels() -> Result<
         .unwrap();
     renamed[game + label] = b'N';
     let request = ExportOptions {
-        mix: Some(TrackMix { game: 100, mic: 0 }),
+        mix: Some(TrackMix::new(100, 0)),
         ..Quality::Source.into()
     };
     for (name, data) in [("stereo.mp4", swapped), ("name.mp4", renamed)] {
@@ -1122,7 +1122,7 @@ fn split_exports_render_only_the_selected_sound_and_trim_both_stems() -> Result<
     let original = fs::read(&path)?;
     let info = probe(&path)?;
     assert!(info.split_audio && info.audio_tracks == 3);
-    let preview = Player::open_with_mix(path.clone(), 160, Some(TrackMix { game: 40, mic: 30 }));
+    let preview = Player::open_with_mix(path.clone(), 160, Some(TrackMix::new(40, 30)));
     preview.set_muted(true);
     preview.seek(1_200);
     let at_cut = wait_for(&preview, |s| s.position_ms == 1_200 && s.frame.is_some())?;
@@ -1157,7 +1157,7 @@ fn split_exports_render_only_the_selected_sound_and_trim_both_stems() -> Result<
     let cut = |game, mic| {
         mono(&share(
             Quality::Compact,
-            Some(TrackMix { game, mic }),
+            Some(TrackMix::new(game, mic)),
             false,
             400,
             1600,
@@ -1179,16 +1179,10 @@ fn split_exports_render_only_the_selected_sound_and_trim_both_stems() -> Result<
     assert!((level(&both, 200, 1000.) / game_level - 0.40).abs() < 0.08);
     let marker = voice.iter().position(|sample| sample.abs() > 0.02).unwrap() / 48;
     assert!(marker.abs_diff(600) < 35, "voice starts at {marker}ms");
-    share(
-        Quality::Fit20,
-        Some(TrackMix { game: 0, mic: 0 }),
-        false,
-        0,
-        2000,
-    )?;
+    share(Quality::Fit20, Some(TrackMix::new(0, 0)), false, 0, 2000)?;
     share(
         Quality::Source,
-        Some(TrackMix { game: 50, mic: 60 }),
+        Some(TrackMix::new(50, 60)),
         true,
         400,
         1600,

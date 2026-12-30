@@ -5,6 +5,8 @@ mod audio_clock;
 mod audio_route;
 pub use audio_route::AudioSource;
 #[cfg(windows)]
+mod buttons;
+#[cfg(windows)]
 mod desktop;
 #[cfg(windows)]
 mod feedback;
@@ -17,8 +19,8 @@ mod tray;
 pub(crate) use feedback::play_tone;
 #[cfg(windows)]
 pub use {
-    audio::{capture_audio, devices},
-    desktop::{desktop, focus_gallery, unchanged},
+    audio::{capture_audio, devices, sound_apps},
+    desktop::{desktop, focus_gallery, processes, unchanged},
     feedback::{save_sound, set_start_on_login, start_on_login},
     icon::window_icon,
     tray::{Tray, show_error},
@@ -109,8 +111,14 @@ mod development {
             anyhow::ensure!(!background, "Tray mode requires Windows");
             Ok((!exit).then_some(Self))
         }
-        pub fn publish(&mut self, _: &reclip_core::Snapshot, _: usize, _: bool) -> bool {
-            false
+        pub fn publish(
+            &mut self,
+            _: &reclip_core::Snapshot,
+            _: usize,
+            _: bool,
+            _: bool,
+        ) -> Vec<reclip_core::Trigger> {
+            Vec::new()
         }
         pub fn overlay(&self, _: (u64, u32), _: u64, _: Option<u32>) -> bool {
             false
@@ -134,6 +142,12 @@ mod development {
     }
     pub fn desktop(_: Option<&[String]>) -> std::io::Result<Desktop> {
         Ok(Desktop::default())
+    }
+    pub fn processes() -> std::io::Result<Vec<crate::apps::Process>> {
+        Ok(Vec::new())
+    }
+    pub fn sound_apps() -> anyhow::Result<Vec<String>> {
+        Ok(Vec::new())
     }
     pub fn devices() -> anyhow::Result<Vec<reclip_core::MicrophoneDevice>> {
         Ok(Vec::new())

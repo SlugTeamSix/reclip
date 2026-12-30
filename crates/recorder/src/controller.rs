@@ -10,14 +10,14 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{DateTime, Local};
 use reclip_core::{
-    BorderStatus, Command, GameWindow, MAX_SECONDS, MIN_SECONDS, MicStatus, Settings, Snapshot,
-    State, library, log,
+    AppSound, AppStatus, BorderStatus, Command, GameWindow, MAX_APPS, MAX_SECONDS, MIN_SECONDS,
+    MicStatus, Quality, Settings, Snapshot, State, library, log, valid_shortcuts,
 };
 
 use reclip_video::{BorderAccess, CaptureBorder};
 
 use crate::{
-    Input, SavedClip,
+    Input, SavedClip, apps,
     audio_panel::AudioPanel,
     config::{self, Preferences},
     gallery::Gallery,
@@ -30,6 +30,9 @@ use crate::{
 };
 
 const MAX_GAMES: usize = 1024;
+
+/// How often to look for chosen apps that started or closed during a game.
+const APP_SCAN: Duration = Duration::from_secs(4);
 
 fn add_missing_games(games: &mut Vec<String>) -> Result<()> {
     let missing: Vec<_> = {
@@ -87,6 +90,17 @@ fn displayed_buffer(ms: u64) -> u64 {
     }
 }
 
+/// Use the volumes that apply now. An app that is off or silent leaves no track.
+fn apply_levels(clip: &mut Clip, apps: &[AppSound]) {
+    for track in &mut clip.apps {
+        track.level = apps
+            .iter()
+            .find(|app| app.enabled && app.exe.eq_ignore_ascii_case(&track.exe))
+            .map_or(0, |app| app.level);
+    }
+    clip.apps.retain(|track| track.level > 0);
+}
+
 /// Only the open picker needs unrelated applications' window titles. While
 /// paused, even an empty picker doesn't invalidate the pinned game. Resume
 /// always checks that the handle, PID and executable still match.
@@ -129,6 +143,8 @@ struct Controller {
     audio: AudioPanel,
     storage: crate::storage::Maintenance,
     watch_windows: bool,
+    /// The gallery is waiting for a new shortcut to be pressed.
+    listening: bool,
     sent: Option<Snapshot>,
     config_path: PathBuf,
     state: Snapshot,
@@ -137,6 +153,7 @@ struct Controller {
     manual: Option<GameWindow>,
     desktop: Desktop,
     last_scan: Instant,
+    app_scan: Instant,
     next_id: u64,
     session: Option<Session>,
     stopping: Option<Session>,
@@ -176,12 +193,15 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
         settings_issue = Some(error.to_string());
     }
     let settings = &pref.settings;
+    let (height, fps, bitrate) = settings.video();
     log::write(format_args!(
-        "Reclip {} started. {:?}, {} s, audio {:?}, mic {}{}",
+        "Reclip {} started. {:?} ({height}p{fps}, {} Mbps), {} s, audio {:?}, {} other app(s), mic {}{}",
         reclip_core::VERSION,
         settings.quality,
+        bitrate / 1_000_000,
         settings.buffer_seconds,
         settings.audio,
+        settings.recorded_apps().count(),
         if settings.mic_enabled() { "on" } else { "off" },
         if pref.paused { ", paused" } else { "" },
     ));
@@ -242,6 +262,7 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
         audio: AudioPanel::default(),
         storage: Default::default(),
         watch_windows: false,
+        listening: false,
         sent: None,
         config_path: path,
         #[cfg(windows)]
@@ -262,6 +283,7 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
         manual: None,
         desktop: Desktop::default(),
         last_scan: Instant::now(),
+        app_scan: Instant::now(),
         next_id: 0,
         session: None,
         stopping: None,
@@ -316,6 +338,9 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
         }
         if Instant::now() >= scan_at {
             app.timer();
+            if app.app_scan.elapsed() >= APP_SCAN {
+                app.sync_apps();
+            }
             app.check_if_idle();
             scan_at = Instant::now() + app.interval();
         } else {
@@ -446,6 +471,7 @@ impl Controller {
         self.gallery = Some(Gallery::open(self.tx.clone())?);
         self.state.start_on_login = platform::start_on_login();
         self.watch_windows = false;
+        self.listening = false;
         self.state.windows.clear();
         self.sent = None;
         Ok(())
@@ -520,15 +546,23 @@ impl Controller {
         }
         self.state.buffered_ms = displayed_buffer(buffered_ms);
         self.state.held = buffered_ms > 0 && !live;
-        self.state.hotkey_registered = self.tray.publish(
+        self.state.busy_shortcuts = self.tray.publish(
             &self.state,
             self.saves,
             self.state.update_reminder().is_some(),
+            self.listening,
         );
+        let busy: Vec<_> = self
+            .state
+            .busy_shortcuts
+            .iter()
+            .map(ToString::to_string)
+            .collect();
         let hotkey_issue = self.state.shortcut_conflict().then(|| {
             format!(
-                "{} is in use. Choose another key in Settings → Shortcuts.",
-                self.state.settings.save_key.label()
+                "{} {} in use. Choose another key in Settings → Shortcuts.",
+                busy.join(" and "),
+                if busy.len() == 1 { "is" } else { "are" }
             )
         });
         self.state.warning = self
@@ -591,6 +625,7 @@ impl Controller {
                 self.audio
                     .watch(false, &mut self.state, self.session.as_mut(), &self.tx)?;
                 self.watch_windows = false;
+                self.listening = false;
                 self.state.windows.clear();
                 self.desktop = Desktop::default();
                 self.tick();
@@ -659,6 +694,7 @@ impl Controller {
                 }
                 self.state.state = state;
                 self.sync_microphone();
+                self.sync_apps();
             }
             Input::Microphone(id, token, status)
                 if self
@@ -675,6 +711,15 @@ impl Controller {
                     self.notice(text.clone(), true);
                 }
                 self.audio_issue = issue;
+            }
+            Input::AppAudio(id, pid, issue) if self.active(id) => {
+                if let Some(session) = &mut self.session
+                    && let Some(exe) = session.app_result(pid, issue.clone())
+                    && let Some(issue) = issue
+                {
+                    log::write(format_args!("Can't record {exe}. {issue}"));
+                }
+                self.show_apps();
             }
             Input::Ended(id, outcome) if self.active(id) => {
                 let window = self.session.as_ref().unwrap().window.clone();
@@ -699,6 +744,20 @@ impl Controller {
                     match result {
                         Ok(devices) => inputs.devices = devices,
                         Err(error) => inputs.error = Some(format!("Can't list inputs. {error}")),
+                    }
+                }
+            }
+            Input::SoundApps(result) => {
+                let list = &mut self.state.sound_apps;
+                list.loading = false;
+                if self.audio.watching {
+                    // The current game already has its own row.
+                    let game = self.session.as_ref().map(|s| s.window.exe.as_str());
+                    let other =
+                        |exe: &String| !game.is_some_and(|game| game.eq_ignore_ascii_case(exe));
+                    match result {
+                        Ok(apps) => list.apps = apps.into_iter().filter(other).collect(),
+                        Err(error) => list.error = Some(format!("Can't list apps. {error}")),
                     }
                 }
             }
@@ -788,7 +847,7 @@ impl Controller {
         self.session.as_ref().is_some_and(|s| s.id == id)
     }
 
-    fn save(&mut self) -> Result<()> {
+    fn save(&mut self, seconds: Option<u32>) -> Result<()> {
         // Reject a third press before locking the live buffer or copying
         // thousands of packet handles. Only this controller enqueues jobs.
         ensure!(
@@ -798,12 +857,14 @@ impl Controller {
         let current = self
             .session
             .as_ref()
-            .and_then(|s| Some((s.replay.lock().snapshot()?, None, &s.window)));
-        let (clip, kept, window) = match (current, &self.kept) {
+            .and_then(|s| Some((s.replay.lock().recent(seconds)?, None, &s.window)));
+        let (mut clip, kept, window) = match (current, &self.kept) {
             (Some(live), _) => live,
             (None, Some(old)) if !old.saving => {
-                let clip = old.replay.snapshot().context("The replay is empty")?;
-                (clip, Some(old.id), &old.window)
+                let clip = old.replay.recent(seconds).context("The replay is empty")?;
+                // Only a save of everything uses it up.
+                let whole = seconds.is_none_or(|s| u64::from(s) * 1000 >= old.replay.buffered_ms());
+                (clip, whole.then_some(old.id), &old.window)
             }
             (None, Some(_)) => anyhow::bail!("This replay is already saving"),
             (None, None) if self.session.is_some() => {
@@ -811,6 +872,7 @@ impl Controller {
             }
             (None, None) => anyhow::bail!("Choose a game window to start recording"),
         };
+        apply_levels(&mut clip, &self.state.settings.apps);
         let job = Save {
             clip,
             kept,
@@ -886,7 +948,12 @@ impl Controller {
     fn command(&mut self, command: Command) -> Result<()> {
         let in_place = matches!(
             command,
-            Command::SetSaveKey(_)
+            Command::SetShortcuts(_)
+                | Command::EditShortcuts(_)
+                | Command::AddApp(_)
+                | Command::SetAppEnabled(..)
+                | Command::SetAppLevel(..)
+                | Command::RemoveApp(_)
                 | Command::SetMicrophone(_)
                 | Command::SelectMicrophone(_)
                 | Command::SetMix(_)
@@ -898,7 +965,7 @@ impl Controller {
         let was_paused = self.paused;
         let settings = &mut self.state.settings;
         match command {
-            Command::Save => return self.save(),
+            Command::Save(seconds) => return self.save(seconds),
             Command::Pause => {
                 // Pause drops buffered data, but unlike Stop it retains the chosen
                 // window for this session. Resume revalidates its HWND, PID and exe.
@@ -941,7 +1008,11 @@ impl Controller {
                 return Ok(());
             }
             Command::SetAuto(enabled) => settings.auto = enabled,
-            Command::SetSaveKey(key) => settings.save_key = key,
+            Command::SetShortcuts(list) => settings.shortcuts = valid_shortcuts(&list),
+            Command::EditShortcuts(listening) => {
+                self.listening = listening && self.gallery.is_some();
+                return Ok(());
+            }
             Command::SetHideCaptureBorder(hide) => {
                 if self.state.border == BorderStatus::Requesting {
                     return Ok(());
@@ -965,6 +1036,7 @@ impl Controller {
                     &self.tx,
                 );
             }
+            Command::ListApps => return self.audio.list_apps(&mut self.state, &self.tx),
             Command::RefreshInputs => return self.audio.refresh(&mut self.state, &self.tx),
             Command::TestInput(start) => return self.audio.test(start, &mut self.state, &self.tx),
             Command::SetStartOnLogin(enabled) => {
@@ -996,8 +1068,46 @@ impl Controller {
                 settings.audio = audio;
                 self.retry = None;
             }
+            Command::SetGameSound(enabled) => {
+                settings.game_sound = enabled;
+                self.retry = None;
+            }
+            Command::AddApp(input) => {
+                let exe = config::sound_app(&input)?;
+                if !settings
+                    .apps
+                    .iter()
+                    .any(|a| a.exe.eq_ignore_ascii_case(&exe))
+                {
+                    ensure!(
+                        settings.apps.len() < MAX_APPS,
+                        "You can add up to {MAX_APPS} apps. Remove one first."
+                    );
+                    settings.apps.push(AppSound::new(exe));
+                }
+            }
+            Command::SetAppEnabled(exe, enabled) => {
+                let mut apps = settings.apps.iter_mut();
+                if let Some(app) = apps.find(|a| a.exe.eq_ignore_ascii_case(&exe)) {
+                    app.enabled = enabled;
+                }
+            }
+            Command::SetAppLevel(exe, level) => {
+                let mut apps = settings.apps.iter_mut();
+                if let Some(app) = apps.find(|a| a.exe.eq_ignore_ascii_case(&exe)) {
+                    app.level = level.min(reclip_core::RecordingMix::MAX_LEVEL);
+                }
+            }
+            Command::RemoveApp(exe) => {
+                settings.apps.retain(|a| !a.exe.eq_ignore_ascii_case(&exe));
+            }
             Command::SetQuality(quality) => {
                 settings.quality = quality;
+                self.retry = None;
+            }
+            Command::SetCustomQuality(custom) => {
+                settings.custom_quality = custom.clamped();
+                settings.quality = Quality::Custom;
                 self.retry = None;
             }
             Command::SetBuffer(seconds) => {
@@ -1083,14 +1193,61 @@ impl Controller {
         // Earlier footage follows the same privacy rules as a live replay.
         // Check after the tick, which can end a session and keep its footage.
         let settings = &self.state.settings;
-        if old.audio != settings.audio {
+        let recorded = |list: &Settings, app: &AppSound| {
+            let same = |other: &&AppSound| other.exe.eq_ignore_ascii_case(&app.exe);
+            list.apps.iter().find(same).is_some_and(|app| app.enabled)
+        };
+        // An app that was turned off or removed takes its unsaved sound along.
+        for app in old.apps.iter().filter(|app| !recorded(settings, app)) {
+            if let Some(session) = &mut self.session {
+                session.stop_app(&app.exe);
+            }
+            if let Some(kept) = &mut self.kept {
+                kept.replay.clear_app(&app.exe);
+            }
+        }
+        if old.audio != settings.audio || old.game_sound != settings.game_sound {
             self.kept = None;
         } else if let Some(kept) = &mut self.kept
             && (!settings.mic_enabled() || old.microphone_device != settings.microphone_device)
         {
             kept.replay.clear_mic();
         }
+        if old.apps != self.state.settings.apps {
+            self.sync_apps();
+        }
         Ok(())
+    }
+
+    /// Match the captures to the chosen apps that are running now.
+    fn sync_apps(&mut self) {
+        self.app_scan = Instant::now();
+        if matches!(self.state.state, State::Recording { .. })
+            && let Some(session) = &mut self.session
+        {
+            let settings = &self.state.settings;
+            // Read nothing about other programs unless one was chosen.
+            let processes = if settings.recorded_apps().next().is_some() {
+                match platform::processes() {
+                    Ok(list) => list,
+                    // Keep what is running and look again shortly.
+                    Err(_) => return,
+                }
+            } else {
+                Vec::new()
+            };
+            let plan = apps::plan(&processes, settings, session.window.pid);
+            session.sync_apps(plan, &self.tx);
+        }
+        self.show_apps();
+    }
+
+    fn show_apps(&mut self) {
+        let apps = &self.state.settings.apps;
+        self.state.app_status = match &self.session {
+            Some(session) => session.app_status(apps),
+            None => vec![AppStatus::Idle; apps.len()],
+        };
     }
 
     fn sync_microphone(&mut self) {
@@ -1124,6 +1281,7 @@ impl Controller {
             self.stopping = Some(session);
         }
         self.audio_issue = None;
+        self.show_apps();
     }
 
     fn tick(&mut self) {
@@ -1271,6 +1429,7 @@ mod tests {
             SendMessageW(window.0 as _, WM_SETICON, ICON_BIG as usize, icon as isize);
         }
         println!("hwnd={}", window.0 as u64);
+        thread::spawn(|| crate::session::live::play_note(Duration::from_secs(60)));
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(60) {
             if !std::path::Path::new(&freeze).exists() && !window.pump(start.elapsed()) {
@@ -1332,6 +1491,7 @@ mod tests {
             audio: AudioPanel::default(),
             storage: Default::default(),
             watch_windows: false,
+            listening: false,
             sent: None,
             releases: Checker::load(&path),
             config_path: path,
@@ -1351,6 +1511,7 @@ mod tests {
             manual: Some(window),
             desktop: Desktop::default(),
             last_scan: Instant::now(),
+            app_scan: Instant::now(),
             next_id: 0,
             session: None,
             stopping: None,
@@ -1400,8 +1561,8 @@ mod tests {
         // Freeze for longer than the capture gap. The key keeps working.
         std::fs::write(&freeze, "").unwrap();
         wait(&mut app, "a frozen game", &|s| s.held);
-        assert!(app.state.can_save() && app.state.hotkey_registered);
-        app.command(Command::Save).unwrap();
+        assert!(app.state.can_save() && app.tray.held() == 1);
+        app.command(Command::Save(None)).unwrap();
         let frozen = jobs.try_recv().unwrap();
         assert!(frozen.kept.is_none() && frozen.clip.pictures.len() > 30);
         app.handle(saved(None)).unwrap();
@@ -1409,22 +1570,33 @@ mod tests {
         wait(&mut app, "new footage after the freeze", &|s| {
             !s.held && s.buffered_ms >= 1_000
         });
-        app.command(Command::Save).unwrap();
+        app.command(Command::Save(None)).unwrap();
         let fresh = jobs.try_recv().unwrap();
         let end = frozen.clip.pictures.last().unwrap().pts;
         assert!(fresh.clip.pictures[0].pts > end);
         app.handle(saved(None)).unwrap();
 
         // Minimizing ends the session but not the footage.
+        wait(&mut app, "a few seconds of footage", &|s| {
+            s.buffered_ms >= 3_000
+        });
         unsafe { ShowWindowAsync(hwnd as _, SW_MINIMIZE) };
         wait(&mut app, "a minimized game", &|s| {
             matches!(s.state, State::Suspended { .. })
         });
         assert!(app.session.is_none() && app.state.held);
-        assert!(app.state.can_save() && app.state.hotkey_registered);
-        app.command(Command::Save).unwrap();
+        assert!(app.state.can_save() && app.tray.held() == 1);
+        // A short save leaves the rest of that footage available.
+        app.command(Command::Save(Some(1))).unwrap();
+        let short = jobs.try_recv().unwrap();
+        assert!(short.kept.is_none());
+        app.handle(saved(None)).unwrap();
+        app.publish();
+        assert!(app.state.can_save());
+        app.command(Command::Save(None)).unwrap();
         let minimized = jobs.try_recv().unwrap();
-        assert!(minimized.kept.is_some() && minimized.clip.pictures.len() > 10);
+        assert!(minimized.kept.is_some());
+        assert!(minimized.clip.pictures.len() > short.clip.pictures.len() + 10);
         // It is a real recording, not just a set of packets.
         let height = minimized.clip.height;
         let file = mux::save_recording(
@@ -1438,15 +1610,15 @@ mod tests {
         assert!(file.duration_ms >= 1_000);
         assert_eq!(reclip_media::probe(&file.path).unwrap().height, height);
         // A failed write allows another try. A finished one releases it.
-        assert!(app.command(Command::Save).is_err());
+        assert!(app.command(Command::Save(None)).is_err());
         let failed = Input::Saved(minimized.kept, Err(anyhow!("Disk full")));
         assert!(app.handle(failed).is_err());
         app.publish();
         assert!(app.state.can_save());
-        app.command(Command::Save).unwrap();
+        app.command(Command::Save(None)).unwrap();
         app.handle(saved(minimized.kept)).unwrap();
         app.publish();
-        assert!(!app.state.can_save() && !app.state.hotkey_registered);
+        assert!(!app.state.can_save() && app.tray.held() == 0);
 
         // Restore, then leave footage behind again. Pause still discards it.
         unsafe { ShowWindowAsync(hwnd as _, SW_RESTORE) };
@@ -1457,7 +1629,44 @@ mod tests {
         app.command(Command::Pause).unwrap();
         app.publish();
         assert!(app.kept.is_none() && !app.state.can_save());
-        assert!(!app.state.hotkey_registered);
+        assert!(app.tray.held() == 0);
+    }
+
+    #[test]
+    fn saved_apps_use_the_current_volume_and_leave_out_silent_ones() {
+        let track = |exe: &str| crate::replay::AppTrack {
+            exe: exe.into(),
+            level: 100,
+            sounds: Vec::new(),
+        };
+        let mut clip = Clip {
+            trim_lead_ms: 0,
+            width: 2,
+            height: 2,
+            pictures: Vec::new(),
+            sounds: Vec::new(),
+            mic: Vec::new(),
+            apps: ["Discord.exe", "Spotify.exe", "Old.exe", "Off.exe"]
+                .map(track)
+                .into(),
+        };
+        let app = |exe: &str, enabled, level| AppSound {
+            exe: exe.into(),
+            enabled,
+            level,
+        };
+        let apps = [
+            app("discord.exe", true, 60),
+            app("Spotify.exe", true, 0),
+            app("Off.exe", false, 80),
+        ];
+        apply_levels(&mut clip, &apps);
+        let kept: Vec<_> = clip
+            .apps
+            .iter()
+            .map(|a| (a.exe.as_str(), a.level))
+            .collect();
+        assert_eq!(kept, [("Discord.exe", 60)]);
     }
 
     fn game(pid: u32) -> GameWindow {

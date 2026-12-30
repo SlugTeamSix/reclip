@@ -6,6 +6,7 @@ use reclip_core::{Command, State};
 
 use crate::{
     Gallery, Panel, Toast,
+    audio::Picker,
     editor::{Edit, Editor},
     theme::*,
     timeline::Marker,
@@ -271,9 +272,9 @@ impl Gallery {
                                             return;
                                         }
                                         if app.library_error.is_some() {
-                                            app.pick_path(false, cx);
+                                            app.pick_path(crate::panels::Pick::Folder, cx);
                                         } else if app.can_save() {
-                                            app.send(Command::Save, cx);
+                                            app.send(Command::Save(None), cx);
                                         } else if matches!(app.snapshot.state, State::Paused) {
                                             app.send(Command::Resume, cx);
                                         } else {
@@ -454,6 +455,11 @@ impl Gallery {
     }
 
     fn keyboard(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hear_key(event, cx) {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
         if mods.alt || mods.platform {
@@ -503,8 +509,7 @@ impl Gallery {
                 window.focus_next(cx);
             }
         } else if key == "escape" {
-            if self.panel == Some(Panel::Audio) && self.audio.choosing {
-                self.audio.choosing = false;
+            if self.panel == Some(Panel::Audio) && self.audio.choosing.take().is_some() {
                 window.focus(&self.panel_focus, cx);
                 cx.notify();
             } else if self.panel.is_some() {
@@ -522,6 +527,9 @@ impl Gallery {
         } else if let Some(panel) = self.panel {
             match (key, panel) {
                 ("f5", Panel::Windows) => self.send(Command::Refresh, cx),
+                ("f5", Panel::Audio) if self.audio.choosing == Some(Picker::App) => {
+                    self.send(Command::ListApps, cx)
+                }
                 ("f5", Panel::Audio) => self.send(Command::RefreshInputs, cx),
                 _ => return,
             }

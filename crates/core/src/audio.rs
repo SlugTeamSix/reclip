@@ -16,6 +16,70 @@ pub struct InputList {
     pub test_error: Option<String>,
 }
 
+/// Each app is a separate capture with its own unsaved history.
+pub const MAX_APPS: usize = 6;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppSound {
+    /// The program's filename, such as Discord.exe.
+    pub exe: String,
+    #[serde(default = "enabled")]
+    pub enabled: bool,
+    #[serde(default = "full_level")]
+    pub level: u8,
+}
+
+fn enabled() -> bool {
+    true
+}
+
+fn full_level() -> u8 {
+    100
+}
+
+impl AppSound {
+    pub fn new(exe: impl Into<String>) -> Self {
+        Self {
+            exe: exe.into(),
+            enabled: enabled(),
+            level: full_level(),
+        }
+    }
+
+    pub fn clamped(self) -> Self {
+        Self {
+            level: self.level.min(RecordingMix::MAX_LEVEL),
+            ..self
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AppStatus {
+    /// Nothing is being recorded, or this app is turned off.
+    #[default]
+    Idle,
+    NotRunning,
+    Live,
+    /// The game started this app, so the game's own sound includes it.
+    InGame,
+    /// This app started the game. Recording it would add the game twice.
+    HoldsGame,
+    /// Another chosen app started this one and records it.
+    InApp(String),
+    /// This app started a listed app that is turned off.
+    HoldsApp(String),
+    Unavailable(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppList {
+    /// Program filenames, with the ones playing sound first.
+    pub apps: Vec<String>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RecordingMix {
@@ -81,6 +145,13 @@ impl SaveFeedback {
 pub struct AudioLevels {
     pub game_db: i8,
     pub mic_db: i8,
+    /// In the order of the settings' apps.
+    #[serde(default = "silence")]
+    pub apps_db: [i8; MAX_APPS],
+}
+
+fn silence() -> [i8; MAX_APPS] {
+    [-96; MAX_APPS]
 }
 
 impl Default for AudioLevels {
@@ -88,6 +159,7 @@ impl Default for AudioLevels {
         Self {
             game_db: -96,
             mic_db: -96,
+            apps_db: silence(),
         }
     }
 }

@@ -40,11 +40,17 @@ Record
   footage until new footage replaces it.
 
   Settings > Recorder lets you choose the clips folder, quality and replay
-  length (20-120 seconds). Game captures the game and apps it launches.
-  All apps can include calls and notifications. Audio Off saves silent
-  video. Changing the audio source or choosing Pause clears the unsaved
-  replay. Hide capture border asks Windows to remove
-  the yellow outline. Other recorders or work policies can require it.
+  length (20-120 seconds). Custom quality lets you set the resolution,
+  frame rate and bitrate, such as 720p at 60 fps and 7 Mbps. Changing the
+  quality or audio source, or choosing Pause, clears the unsaved replay.
+  Hide capture border asks Windows to remove the yellow outline. Other
+  recorders or work policies can require it.
+
+  Settings > Audio starts on Game, which records the game and the apps
+  it launches. Use Add app for Discord, music or another program.
+  Each has its own volume. Nothing else is recorded. For Steam voice,
+  pick Steam chat. All apps can include calls and notifications. Audio
+  Off saves silent video.
 
   Under Recorder, choose Overlay, Sound, Both or Off for saves.
   The overlay appears at the top left of your game. If exclusive
@@ -56,8 +62,10 @@ Record
   To add a game, type its filename. Use * for a part that changes, such
   as Game_*.exe.
 
-  F1 shows shortcuts and lets you change the save key. Closing the gallery
-  leaves the recorder running. Right-click its tray icon to save, pause
+  F1 shows shortcuts. Add several for saving, each with its own length,
+  such as F8 for the full replay and Alt+F10 for 30 seconds. Middle and
+  side mouse buttons and two or more Xbox controller buttons work too, but
+  the game also sees them. Closing the gallery leaves the recorder running. Right-click its tray icon to save, pause
   or quit. Manage automatic recording in Settings > Known games.
 
 Find and edit clips
@@ -99,9 +107,10 @@ Manage storage
 Share
   Recordings use one mix by default. To remove your voice later, turn on
   Keep separate audio tracks under Settings > Audio before saving. With
-  audio from both sources, this adds about 0.9 MB to a 30 second file.
+  at least two sources, this adds about 1 MB to a 30 second file.
   In the editor, pick Adjust audio > Game only > Apply and play. Export
-  for one track at the chosen levels. The original keeps all three.
+  for one track at the chosen levels. The original keeps every track.
+  Added apps share one track.
 
   M only mutes playback. Choose Remove audio from exports for silent video.
   Copying an original MP4 includes every audio track. For imported files

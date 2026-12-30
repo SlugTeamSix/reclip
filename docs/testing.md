@@ -69,7 +69,7 @@ cargo test --locked -p reclip-recorder interrupted_footage -- --ignored
 2. Open a game in borderless mode. Confirm **Settings → Recorder** names the correct game and shows an encoder. If needed, add its executable under **Open windows**. Check that closing the gallery leaves the tray icon active.
 3. With the replay set to 20 seconds, press **F8** after a few seconds and again after 25 seconds. Right-click the tray icon and choose **Open clips folder**. The second file should be selected. Open both files. Expect a short first clip and roughly 20 seconds in the second. Listen for sync on a visible sound cue.
 4. Alt-tab to another app, minimize the game, restore it, then close it. Reclip should keep the game as its source across an ordinary alt-tab, suspend on minimize, refill after restore, and return to idle when the last known game closes. While minimized and after closing, the status should say the last replay is ready. Press **F8** once each time and check the saved footage. A second press should do nothing until new footage arrives. Test **Pause** and **Resume** in the tray.
-5. Open **Shortcuts** with **F1**, select another free key and check that the replay stays full. Save once, then select **Off**. Confirm the tray can still save. If another app owns F8, check the warning, try F9 and verify the selected key after restarting.
+5. Open **Shortcuts** with **F1**, click **F8**, press another free key and check that the replay stays full. Add **Alt+F10** with 30 s and a side mouse button. Save with each and compare the lengths. With an Xbox-compatible controller, record a two-button combo too. Remove every shortcut and confirm the tray can still save. If another app owns F8, check the warning, try F9 and verify the selected key after restarting.
 6. With **Game** selected and **Record microphone** unchecked, play a separate sound in another process. Only the game and its children should be audible. With **All apps**, repeat the check, then switch the default output from speakers to a headset during play. Test a 44.1 to 48 kHz change if possible. Check for silence, gaps or drift. A PC that requires the fixed-device fallback may need pause and resume after switching.
 7. Compare the same in-game scene with recording paused, then with **Performance** and **Balanced**. Keep the gallery closed for all three runs. Check frame times, GPU video encode load, CPU load and memory once the buffer is full. Repeat at 120 seconds and press F8 during play.
 
@@ -197,14 +197,18 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 ```
 
-Run the Windows-only device checks on an interactive desktop with Reclip closed and F8 and F9 free. The video tests include real hardware and software H.264 negotiation. A missing encoder can fail its corresponding test even if the other path works.
+Run the Windows-only device checks on an interactive desktop with Reclip closed and F8, F9 and Alt+F9 free. The video tests include real hardware and software H.264 negotiation. A missing encoder can fail its corresponding test even if the other path works.
 
 ```powershell
 cargo test --locked -p reclip-video win:: -- --ignored --test-threads=1
 cargo test --locked -p reclip-recorder tray_hotkey_lifecycle -- --ignored
 cargo test --locked -p reclip-recorder save_overlay_replaces_the_previous_popup_and_expires -- --ignored
 cargo test --locked -p reclip-recorder restore_invalidates_cached_window -- --ignored
+cargo test --locked -p reclip-recorder lists_running_apps -- --ignored
+cargo test --locked -p reclip-recorder chosen_apps -- --ignored
 ```
+
+The last one plays three quiet notes from separate programs: a test game, a chosen app and another app. It checks that each recording contains only its own note, then saves, plays back and exports three-track and four-track clips. It includes the 0.1 layout, whose mix and game tracks look alike to Windows.
 
 The separate ignored test `copied_file_survives_worker_exit` replaces the Windows clipboard. Run it only on an isolated test desktop.
 

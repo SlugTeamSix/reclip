@@ -5,7 +5,7 @@ use gpui::{
     Role, ScrollHandle, UniformListDecoration, UniformListScrollHandle, WeakEntity, Window, canvas,
     div, point, prelude::*, px, relative, rgb,
 };
-use reclip_core::{Command, MAX_SECONDS, MIN_SECONDS};
+use reclip_core::{Command, CustomQuality, MAX_SECONDS, MIN_SECONDS};
 
 use crate::{
     Gallery,
@@ -21,6 +21,7 @@ pub enum Track {
     Seek,
     Volume,
     Buffer,
+    Bitrate,
     Audio(crate::audio::Knob),
 }
 
@@ -39,6 +40,11 @@ pub enum Drag {
         travel: f32,
         extent: f32,
     },
+}
+
+fn bitrate(fraction: f32) -> u32 {
+    let (min, max) = (CustomQuality::MIN_MBPS, CustomQuality::MAX_MBPS);
+    min + ((max - min) as f32 * fraction.clamp(0., 1.)).round() as u32
 }
 
 impl Drag {
@@ -172,6 +178,7 @@ impl Gallery {
             Track::Seek => ("seek", "Playback position in seconds"),
             Track::Volume => ("volume", "Preview volume"),
             Track::Buffer => ("buffer", "Replay length in seconds"),
+            Track::Bitrate => ("bitrate", "Video bitrate in megabits per second"),
             Track::Audio(knob) => knob.label(),
         };
         div()
@@ -243,6 +250,10 @@ impl Gallery {
         let bar = if large { 4. } else { 3. };
         let (min, max) = match track {
             Track::Buffer => (MIN_SECONDS as f64, MAX_SECONDS as f64),
+            Track::Bitrate => (
+                CustomQuality::MIN_MBPS.into(),
+                CustomQuality::MAX_MBPS.into(),
+            ),
             Track::Audio(knob) => knob.bounds(),
             _ => (0., 100.),
         };
@@ -261,6 +272,10 @@ impl Gallery {
                     };
                     if let Track::Audio(knob) = track {
                         app.nudge_audio(knob, step, cx);
+                    } else if track == Track::Bitrate {
+                        let quality = app.snapshot.settings.custom_quality;
+                        let mbps = quality.mbps.saturating_add_signed(step);
+                        app.set_bitrate(mbps, cx);
                     } else if large {
                         let value = (app.snapshot.settings.buffer_seconds as i32 + step)
                             .clamp(MIN_SECONDS as i32, MAX_SECONDS as i32);
@@ -329,6 +344,7 @@ impl Gallery {
                     Track::Volume => self.set_volume(fraction),
                     Track::Audio(knob) => self.drag_audio(*knob, fraction),
                     Track::Buffer => self.buffer_preview = Some(buffer_seconds(fraction)),
+                    Track::Bitrate => self.bitrate_preview = Some(bitrate(fraction)),
                 }
             }
             None => return,
@@ -351,6 +367,33 @@ impl Gallery {
         {
             self.send(Command::SetBuffer(value), cx);
         }
+        if let Some(value) = self.bitrate_preview.take() {
+            self.set_bitrate(value, cx);
+        }
         cx.notify();
+    }
+
+    // Every change restarts capture, so send only a different final value.
+    fn set_bitrate(&mut self, mbps: u32, cx: &mut Context<Self>) {
+        let current = self.snapshot.settings.custom_quality;
+        let next = CustomQuality { mbps, ..current }.clamped();
+        if next != current {
+            self.send(Command::SetCustomQuality(next), cx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bitrate_slider_reaches_every_value() {
+        let span = (CustomQuality::MAX_MBPS - CustomQuality::MIN_MBPS) as f32;
+        for mbps in CustomQuality::MIN_MBPS..=CustomQuality::MAX_MBPS {
+            let fraction = (mbps - CustomQuality::MIN_MBPS) as f32 / span;
+            assert_eq!(bitrate(fraction), mbps);
+        }
+        assert_eq!((bitrate(-1.), bitrate(2.)), (1, 50));
     }
 }

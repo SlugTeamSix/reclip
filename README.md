@@ -19,7 +19,7 @@ The download is portable and unsigned. There is no installer or account, and you
 1. Extract the entire ZIP. Keep the two programs together and open **reclip.exe**. **Windows 11 N** also needs Microsoft's [Media Feature Pack](https://support.microsoft.com/en-us/windows/experience/platform-variants/media-feature-pack-for-windows-n) and a restart.
 2. For a quick hardware check, click the gear and choose **Test with mic**. Keep the test window visible and speak for five seconds. Play the resulting clip to check your voice and a quiet test tone. **Test recording** skips the microphone when it’s off. With **Audio → Off**, the test is silent.
 3. Launch a game. Reclip starts buffering when it sees a [known executable](docs/games.md). For another game, go to **Settings → Open windows**. Use **+** to remember its executable or **Record** to capture this window once.
-4. Press **F8** while playing. The default replay is **30 seconds**. Pressing early saves what's available. To change F8, press **F1** in the gallery. **Save replay** also works in the gallery and tray.
+4. Press **F8** while playing. The default replay is **30 seconds**. Pressing early saves what's available. To change F8 or add more shortcuts, press **F1** in the gallery. **Save replay** also works in the gallery and tray.
 5. Click a clip to play it. Press **Space** to pause and drag the timeline handles. Use the menu beside **Export MP4** to pick a size. Click **Export MP4** to save, or hold **Shift** while clicking to copy the finished file too. The original stays intact.
 
 **Saving keeps the replay rolling.** With a full 30-second buffer, saving again four seconds later gives you about 26 seconds in common and four new seconds. **Save again** takes a second snapshot even if the previous file is still being written. One save can wait behind the active write.
@@ -32,13 +32,15 @@ The download is portable and unsigned. There is no installer or account, and you
 
 - **Known games** manages automatic detection. Reclip includes [279 executable names for 259 game labels](docs/games.md). **Add missing games** restores all absent defaults. For another game, type its filename or choose **Browse**. Use `*` for a part that changes between updates, such as `Game_*.exe`. Avoid shared launchers and browsers.
 - **Window selection** follows the foreground game when several games are open. Alt-tabbing to another app keeps the same game window. A manual selection takes priority until you press **Stop**, close that window or quit Reclip. **Resume** checks that the window still belongs to the same process.
-- **Audio source** starts on **Game** and includes apps the game launches. **All apps** includes calls and notifications on the default output. A game audio failure never switches to system sound. **Off** disables all audio, including the microphone.
+- **Audio source** starts on **Game** and includes apps the game launches. It becomes **Game + apps** once you [add Discord or another app](#add-discord-music-or-another-app). **All apps** includes calls and notifications on the default output. A game or app audio failure never switches to system sound. **Off** disables all audio, including the microphone.
 - **Settings → Recorder → Hide capture border** asks Windows for permission to hide the yellow outline around the recorded window. The outline stays on by default. Changing this option keeps the replay. Use **Windows settings** beside the checkbox to inspect screenshot border permissions. [Another recorder](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.isborderrequired) or [workplace policy](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-privacy#letappsaccessgraphicscapturewithoutborder) may require the outline.
 
 ### The replay
 
 - **Replay length** changes live, in one-second steps from **20 to 120 seconds**. Shortening evicts older footage. Lengthening lets the buffer grow from the footage it still has.
-- **Settings → Shortcuts** lets you pick **F6** through **F11** or **Off**. The recorder registers the key only while there is something to record or save. Rebinding keeps the current replay. If another app owns the key, choose another one or use the tray.
+- **Settings → Shortcuts** holds up to six save shortcuts, each with its own clip length. Keep **F8** for the full replay and add **Alt+F10** for the last 30 seconds, for example. Click a shortcut, then press the new one. Letters, numbers and similar keys need Ctrl or Alt so they still work in the game.
+- **Mouse and controller shortcuts** use the middle or side mouse buttons, or two or more buttons on an Xbox-compatible controller. PlayStation controllers need Steam Input or a similar tool. These presses also reach the game, so choose ones it doesn't use. If the game runs as administrator, Windows may hide mouse buttons from Reclip.
+- **Shortcuts are active only while there is something to record or save.** Changing them keeps the current replay. If another app owns a key, the row turns yellow. Choose another one or use the tray.
 - **An interrupted replay stays available.** If the game freezes, minimizes or closes, **F8**, the tray and **Save replay** still save its last footage. New footage replaces it as soon as recording starts again. After a game closes or minimizes, saving that footage once also frees its memory.
 - **Pause** clears the unsaved replay and persists across restarts. Changing the audio source clears it too. Save first.
 - **Settings → Recorder → On save** offers **Overlay**, **Sound**, **Both** or **Off**. The [save overlay](docs/save-overlay.png) briefly shows the saved duration at the top left of your game. It lets clicks through and keeps the game focused. Exclusive fullscreen can hide it. Try borderless mode or choose **Both** for an audible cue too. When the gallery has focus, it shows **Show in folder** instead. Errors still appear.
@@ -52,12 +54,15 @@ The download is portable and unsigned. There is no installer or account, and you
 | Performance | 720p | 30 fps | 5 Mbps |
 | Balanced (default) | 1080p | 60 fps | 12 Mbps |
 | High | 1440p | 60 fps | 20 Mbps |
+| Custom | 480p to 2160p | 30 to 120 fps | 1 to 50 Mbps |
+
+**Custom** starts at 720p, 60 fps and 7 Mbps, which keeps files small and motion smooth. 2160p is limited to 60 fps so other devices can play it. Changing the quality clears the unsaved replay.
 
 These rates are ceilings for small windows. For instance, Balanced targets about 6.9 Mbps at 640 × 360. The recorder sets its output dimensions when capture starts. If a small game launcher grows to fill the screen, save any replay you want to keep, then pause and resume to pick up the larger size.
 
 The recorder tries GPU encoding first. If needed it tries a smaller format, then a CPU encoder capped at 720p30. Check **Settings → Recorder** while recording for the active encoder and resolution. Use **Performance** if game frame times suffer.
 
-The replay slider estimates memory for compressed video, stereo playback and mono mic audio. At target rates with both sources active, 30 seconds on Balanced uses about 54 MB and two minutes on High uses about 335 MB. The microphone adds about 2.9 MB per 30 seconds. These estimates exclude the programs, graphics surfaces, keyframe alignment and saves in progress. Clips normally start on a nearby keyframe and can include up to three extra seconds. If the keyframe is farther back, the writer can trim the extra footage before saving. That uncommon case takes more time and temporary disk space.
+The replay slider estimates memory for compressed video, stereo playback and mono mic audio. At target rates with both sources active, 30 seconds on Balanced uses about 54 MB and two minutes on High uses about 335 MB. The microphone adds about 2.9 MB per 30 seconds and each extra app about 5.8 MB. These estimates exclude the programs, graphics surfaces, keyframe alignment and saves in progress. Clips normally start on a nearby keyframe and can include up to three extra seconds. If the keyframe is farther back, the writer can trim the extra footage before saving. That uncommon case takes more time and temporary disk space.
 
 ## Microphone and game sound
 
@@ -67,11 +72,21 @@ Open [**Settings → Audio**](docs/audio.png). **Windows default** follows your 
 2. **Noise suppression** is on by default to reduce steady fan noise. For a noisy room, enable **Noise gate** and start at **−45 dB**. Raise the threshold toward −35 dB if the fan is still audible in pauses. Lower it toward −55 dB if quiet words disappear. Use **Test with mic** on the Recorder tab to hear the result in a saved clip.
 3. Set game and mic volumes independently from 0 to 150%. The active mix and filters apply to the whole replay when you press **F8**. At 0%, that source is omitted from the save. **Turning off the mic or switching inputs clears the old mic audio from the unsaved replay.** Video and game sound keep rolling. Earlier saves and saves already requested stay unchanged.
 
+### Add Discord, music or another app
+
+With **Audio source** on **Game**, click **Add app** in **Settings → Audio** and pick a program that is playing sound, or browse for its .exe. Add up to six. Each has its own tick, volume and level meter.
+
+- Reclip records only the apps in the list. Unticking or removing one also clears its sound from the unsaved replay. Closing the app keeps what it already played.
+- An app's sound includes programs it starts. If one of those is in the list too, it shows **Part of another app** and follows the first app's volume. If you untick it, the first app shows **Can't separate** and isn't recorded either.
+- **Not running** means Reclip will pick the app up when it starts. **Part of the game** means the game launched it, so the game's sound already includes it. An app that launched the game also shows **Can't separate**, because recording it would record the game twice.
+- For Steam voice chat, choose **Steam chat** instead of Steam.
+- Untick **Game** to record only the other apps and your mic.
+
 ### Remove your voice after recording
 
-By default, clips have one stereo mix. Turn on **Keep separate audio tracks** before saving to keep a playable mix, the game and your mic in one MP4. Both sources must have recorded audio at nonzero volume. The extra tracks add about 0.9 MB per 30 seconds on disk. They use the same replay buffer.
+By default, clips have one stereo mix. Turn on **Keep separate audio tracks** before saving to keep a playable mix, the game and your mic in one MP4. The apps you add share a fourth track. At least two of these need recorded audio at nonzero volume. The extra tracks add about 1 MB per 30 seconds on disk. They use the same replay buffer.
 
-In the editor, click [**Adjust audio → Game only → Apply and play**](docs/clip-audio.png). You can also choose **Mic only** or adjust both sliders. Check the result and use **Export MP4** to share one mix. **Copying the original MP4 includes all three tracks**, even when you have turned down the mic in the editor.
+In the editor, click [**Adjust audio → Game only → Apply and play**](docs/clip-audio.png). You can also choose **Mic only** or **Apps only**, or adjust the sliders. Check the result and use **Export MP4** to share one mix. **Copying the original MP4 includes every track**, even when you have turned down the mic in the editor.
 
 ## Browse your clips
 
@@ -143,8 +158,8 @@ Use a local NTFS folder without links or junctions. Reclip keeps favorites, game
 
 | Key | Action |
 | --- | --- |
-| F8 by default | Save the replay |
-| F1 | View shortcuts and change the save key |
+| F8 by default | Save the replay. Add more keys, buttons and lengths in Settings |
+| F1 | View and change shortcuts |
 | Ctrl+F | Search by game or filename in Clips |
 | Ctrl+D | Toggle favorite on the selected or open clip |
 | F2 | Rename the selected or open MP4 |

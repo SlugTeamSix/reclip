@@ -50,7 +50,7 @@ pub(super) struct Draft {
 impl Draft {
     fn has_edits(&self) -> bool {
         self.looping
-            || self.mix != reclip_media::TrackMix::default()
+            || !self.mix.unity()
             || self.trim.start != 0
             || self.trim.end != self.trim.duration
             || !self.history.is_empty()
@@ -94,7 +94,7 @@ impl Editor {
         cx: &mut Context<Gallery>,
     ) -> Self {
         let mix = draft.as_ref().map(|d| d.mix).unwrap_or_default();
-        let custom = (mix != reclip_media::TrackMix::default()).then_some(mix);
+        let custom = (!mix.unity()).then_some(mix);
         let player = Player::open_with_mix(clip.path.clone(), PREVIEW_MAX, custom);
         player.set_volume(volume);
         player.set_muted(muted);
@@ -329,6 +329,9 @@ impl Gallery {
             } else {
                 editor.trim = Timeline::new(info.duration_ms, info.fps);
             }
+            if editor.mix.unity() {
+                editor.mix = info.recorded_mix();
+            }
             self.export_options.mix = info.split_audio.then_some(editor.mix);
             editor.info = Some(info);
         }
@@ -502,7 +505,7 @@ impl Gallery {
                 .gap(px(10.))
                 .child(reveal)
                 .child(delete)
-                .when(editor.mix != reclip_media::TrackMix::default(), |row| {
+                .when(!editor.mix.unity(), |row| {
                     row.child(
                         action("restore-recorded", "Use recorded mix", false)
                             .child("Use recorded mix")

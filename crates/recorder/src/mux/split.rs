@@ -1,6 +1,6 @@
 //! Join two of our own disposable, finalized MP4s without copying video.
 //! The video can come from the encoder or the platform's long-GOP trim.
-//! Only the three AAC tracks are round-tripped through the mp4 crate.
+//! Only the AAC tracks are round-tripped through the mp4 crate.
 use std::{
     fs::File,
     io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write},
@@ -9,8 +9,11 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use mp4::{BoxHeader, BoxType, MoovBox, ReadBox, WriteBox};
 
-const LABELS: [&str; 3] = ["Reclip Mix", "Game", "Microphone"];
+const LABELS: [&str; 4] = ["Reclip Mix", "Game", "Microphone", "Apps"];
 const MARKER: &[u8; 16] = b"\x00\x00\x00\x10freeRCL7MIX1";
+// The fourth track needs its own marker. Versions before 0.2 then play the mix
+// instead of refusing the file.
+const APPS_MARKER: &[u8; 16] = b"\x00\x00\x00\x10freeRCL8MIX1";
 
 #[derive(Clone, Copy)]
 struct Atom {
@@ -149,18 +152,21 @@ pub(super) fn attach(video: &mut File, audio: &mut File) -> Result<()> {
     };
     let timescale = u32::from_be_bytes(header[scale..scale + 4].try_into()?);
     ensure!(timescale > 0 && video_id > 0, "Invalid video timing or ID");
-    let next = video_id.checked_add(4).context("Track ID overflow")?;
-    header[next_id..next_id + 4].copy_from_slice(&next.to_be_bytes());
-
     audio.seek(SeekFrom::Start(a.moov.body))?;
     let mut sound = MoovBox::read_box(
         &mut BufReader::new(&mut *audio),
         a.moov.end - a.moov.body + 8,
     )?;
-    ensure!(
-        sound.traks.len() == LABELS.len() && sound.mvhd.timescale > 0,
-        "Invalid replay audio layout"
-    );
+    let marker = match sound.traks.len() {
+        3 => MARKER,
+        4 => APPS_MARKER,
+        _ => bail!("Invalid replay audio layout"),
+    };
+    ensure!(sound.mvhd.timescale > 0, "Invalid replay audio timing");
+    let next = video_id
+        .checked_add(sound.traks.len() as u32 + 1)
+        .context("Track ID overflow")?;
+    header[next_id..next_id + 4].copy_from_slice(&next.to_be_bytes());
     let append = if v.moov.end == v.len {
         v.moov.start
     } else {
@@ -188,7 +194,7 @@ pub(super) fn attach(video: &mut File, audio: &mut File) -> Result<()> {
         );
         tkhd.track_id += video_id;
         tkhd.alternate_group = if video_group == 1 { 2 } else { 1 };
-        // All three are available for playback. Enable only the mix by default.
+        // All of them are available for playback. Enable only the mix by default.
         tkhd.flags = 0x6 | u32::from(i == 0);
         track.mdia.hdlr.name = label.into();
 
@@ -250,7 +256,7 @@ pub(super) fn attach(video: &mut File, audio: &mut File) -> Result<()> {
     }
     BoxHeader::new(BoxType::MoovBox, movie.len() as u64 + 8).write(video)?;
     video.write_all(&movie)?;
-    video.write_all(MARKER)?;
+    video.write_all(marker)?;
     Ok(())
 }
 
@@ -261,11 +267,11 @@ mod tests {
     use mp4::{AvcConfig, Mp4Reader, Mp4Sample, Mp4Writer, TrackConfig};
     use std::process::Command;
 
-    fn audio(samples: u64) -> Result<File> {
+    fn audio(samples: u64, tracks: &[(u32, usize)]) -> Result<File> {
         let mut file = tempfile::tempfile()?;
         let mut writer = Mp4Writer::write_start(&mut file, &mp4_config()?)?;
-        for (id, channels) in [(1, 2), (2, 2), (3, 1)] {
-            let mut track = AacStream::add(&mut writer, id, channels == 1)?;
+        for &(id, channels) in tracks {
+            let mut track = AacStream::add(&mut writer, id, (channels as u32, 160_000))?;
             let mut block = vec![0.; channels * BLOCK];
             for t in (0..samples).step_by(BLOCK) {
                 for (i, value) in block.iter_mut().enumerate() {
@@ -282,7 +288,14 @@ mod tests {
     }
 
     #[test]
-    fn rust_video_keeps_its_samples_and_all_three_audio_tracks() -> Result<()> {
+    fn rust_video_keeps_its_samples_and_every_audio_track() -> Result<()> {
+        joins(&[(1, 2), (2, 2), (3, 1)], MARKER)?;
+        joins(&[(1, 2), (2, 2), (3, 1), (4, 2)], APPS_MARKER)?;
+        assert!(joins(&[(1, 2), (2, 2)], MARKER).is_err());
+        Ok(())
+    }
+
+    fn joins(tracks: &[(u32, usize)], expected: &[u8; 16]) -> Result<()> {
         let mut video = tempfile::tempfile()?;
         let mut writer = Mp4Writer::write_start(&mut video, &mp4_config()?)?;
         let mut track = TrackConfig::from(AvcConfig {
@@ -303,19 +316,24 @@ mod tests {
         writer.write_sample(1, &picture)?;
         writer.write_end()?;
 
-        let mut audio = audio(1600)?;
+        let mut audio = audio(1600, tracks)?;
         attach(&mut video, &mut audio)?;
         video.seek(SeekFrom::End(-16))?;
         let mut marker = [0; 16];
         video.read_exact(&mut marker)?;
-        assert_eq!(&marker, MARKER);
+        assert_eq!(&marker, expected);
         video.rewind()?;
         audio.rewind()?;
         let mut joined = Mp4Reader::read_header(&video, video.metadata()?.len())?;
         let mut source = Mp4Reader::read_header(&audio, audio.metadata()?.len())?;
-        assert_eq!(joined.moov.mvhd.next_track_id, 5);
+        let count = tracks.len() as u32;
+        assert_eq!(joined.moov.mvhd.next_track_id, count + 2);
         assert_eq!(joined.read_sample(1, 1)?.unwrap().bytes, picture.bytes);
-        for id in 2..=4 {
+        for id in 2..=count + 1 {
+            assert_eq!(
+                joined.tracks()[&id].trak.mdia.hdlr.name,
+                LABELS[id as usize - 2]
+            );
             let header = &joined.tracks()[&id].trak.tkhd;
             assert_eq!(header.alternate_group, 1);
             assert_eq!(header.duration, 1600);
@@ -335,7 +353,7 @@ mod tests {
     fn split_tracks_keep_trimmed_video_and_its_edit_list() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("trim.mp4");
-        let mut sound = audio(108_000)?;
+        let mut sound = audio(108_000, &[(1, 2), (2, 2), (3, 1)])?;
         for (layout, scale) in [
             ("faststart", 1000u64),
             ("0", 10_000_000),

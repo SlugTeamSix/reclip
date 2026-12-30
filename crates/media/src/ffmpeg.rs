@@ -71,7 +71,7 @@ fn codec_listing_requires_decode_and_the_exact_software_encoder() {
 pub(super) fn open(
     path: &Path,
     expected: Option<Codec>,
-    split_audio: bool,
+    split: Option<usize>,
 ) -> Result<(Info, Source)> {
     let path = std::path::absolute(path)?;
     let output = Command::new("ffprobe")
@@ -123,18 +123,18 @@ pub(super) fn open(
         .and_then(|(n, d)| Some(n.parse::<f64>().ok()? / d.parse::<f64>().ok()?))
         .unwrap_or(30.0);
     let audio = streams.iter().filter(|s| s["codec_type"] == "audio");
-    if split_audio {
+    if let Some(tracks) = split {
         ensure!(
             audio
                 .clone()
                 .map(|stream| {
                     if stream["codec_name"] == "aac" && stream["sample_rate"] == "48000" {
-                        stream["channels"].as_u64().unwrap_or_default()
+                        stream["channels"].as_u64().unwrap_or_default() as u32
                     } else {
                         0
                     }
                 })
-                .eq([2, 2, 1]),
+                .eq(super::SPLIT_TRACKS[..tracks].iter().map(|t| t.0)),
             "Unexpected Reclip audio layout. Can't identify the microphone track."
         );
     }
@@ -146,7 +146,7 @@ pub(super) fn open(
             fps,
             bytes: 0,
             audio_tracks: audio.count().try_into()?,
-            split_audio,
+            split_audio: split.is_some(),
         },
         path,
     ))
@@ -236,19 +236,30 @@ fn thumbnail(path: &Path, ms: u64, (width, height): (u32, u32), info: &Info) -> 
 }
 
 /// Select only the requested stems. Pan a mono mic to the center at its
-/// recorded level. Remove any seek preroll independently on both inputs.
+/// recorded level. Remove any seek preroll independently on every input.
 fn remix(cmd: &mut Command, mix: TrackMix) {
-    let game = format!("[0:a:1]atrim=start=0,volume={}/100", mix.game);
-    let mic = format!(
-        "[0:a:2]atrim=start=0,pan=stereo|c0=c0|c1=c0,volume={}/100",
-        mix.mic
-    );
-    let filter = if mix.mic == 0 {
-        format!("{game}[out]")
-    } else if mix.game == 0 {
-        format!("{mic}[out]")
+    let stems: Vec<_> = mix
+        .stems()
+        .map(|(index, level)| {
+            let pan = match super::SPLIT_TRACKS[index as usize].0 {
+                1 => "pan=stereo|c0=c0|c1=c0,",
+                _ => "",
+            };
+            (
+                index,
+                format!("[0:a:{index}]atrim=start=0,{pan}volume={level}/100"),
+            )
+        })
+        .collect();
+    let filter = if let [(_, only)] = &stems[..] {
+        format!("{only}[out]")
     } else {
-        format!("{game}[game];{mic}[mic];[game][mic]amix=inputs=2:normalize=0[out]")
+        let chains: String = stems.iter().map(|(n, f)| format!("{f}[s{n}];")).collect();
+        let inputs: String = stems.iter().map(|(n, _)| format!("[s{n}]")).collect();
+        format!(
+            "{chains}{inputs}amix=inputs={}:normalize=0[out]",
+            stems.len()
+        )
     };
     cmd.args([
         "-filter_complex_threads",
@@ -418,7 +429,7 @@ pub(super) struct AudioReader {
 }
 
 impl AudioReader {
-    pub fn open(path: &Path, index: u32, duration_ms: u64) -> Result<Self> {
+    pub fn open(path: &Path, index: u32, _: Option<usize>, duration_ms: u64) -> Result<Self> {
         use std::os::{fd::OwnedFd, unix::net::UnixStream};
         let channels = if index == 2 { 1 } else { 2 };
         let (pipe, writer) = UnixStream::pair()?;

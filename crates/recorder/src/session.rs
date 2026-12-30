@@ -1,14 +1,15 @@
 use crate::{
     Input,
+    apps::Plan,
     audio_panel::Meter,
     platform,
     platform::AudioSource,
-    replay::{Picture, Replay},
+    replay::{AppId, Picture, Replay},
     selection,
 };
 use anyhow::{Result, anyhow};
 use parking_lot::Mutex;
-use reclip_core::{Audio, GameWindow, MicStatus, Quality, Settings, State};
+use reclip_core::{AppSound, AppStatus, Audio, GameWindow, MAX_APPS, MicStatus, Settings, State};
 use reclip_video::{CaptureBorder, EncoderSettings, Event, Target};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
@@ -18,15 +19,16 @@ use std::{
         mpsc::Sender,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub struct Session {
     pub id: u64,
     pub window: GameWindow,
     pub replay: Arc<Mutex<Replay>>,
-    quality: Quality,
+    video_settings: (u32, u32, u32),
     audio: Audio,
+    game_sound: bool,
     stop: Arc<AtomicBool>,
     video: Option<JoinHandle<()>>,
     mic_stop: Option<Arc<AtomicBool>>,
@@ -34,12 +36,30 @@ pub struct Session {
     mic_meter: Arc<Meter>,
     meter_enabled: bool,
     mic_device: Option<String>,
+    apps: Vec<AppCapture>,
+    app_status: Vec<(String, AppStatus)>,
+    apps_checked: Instant,
+}
+
+/// One running copy of an app that is recorded beside the game.
+struct AppCapture {
+    id: AppId,
+    stop: Arc<AtomicBool>,
+    meter: Arc<Meter>,
+    issue: Option<String>,
+}
+
+impl Drop for AppCapture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
 }
 
 impl Session {
     pub fn matches(&self, window: &GameWindow, settings: &Settings) -> bool {
-        self.quality == settings.quality
+        self.video_settings == settings.video()
             && self.audio == settings.audio
+            && self.game_sound == settings.game_sound
             && selection::same(&self.window, window)
     }
 
@@ -55,15 +75,18 @@ impl Session {
             pid: window.pid,
         };
         let game = selection::label(&window);
-        let (max_height, fps, bitrate) = settings.quality.parameters();
+        let video_settings = settings.video();
+        let (max_height, fps, bitrate) = video_settings;
         let profile = EncoderSettings {
             max_height,
             fps,
             bitrate,
         };
         let scope = settings.audio;
+        let game_sound = settings.game_sound;
         let stop = Arc::new(AtomicBool::new(false));
-        let replay = Arc::new(Mutex::new(Replay::new(settings.buffer_seconds)));
+        let replay = Replay::for_bitrate(settings.buffer_seconds, bitrate);
+        let replay = Arc::new(Mutex::new(replay));
         let game_meter = Arc::new(Meter::default());
         let meter = game_meter.clone();
         let ring = replay.clone();
@@ -101,6 +124,7 @@ impl Session {
                             };
                             let _ = control.send(Input::Started(id, state));
                             if !audio_started
+                                && (game_sound || scope != Audio::Game)
                                 && let Some(source) = AudioSource::playback(scope, target.pid)
                             {
                                 audio_started = true;
@@ -143,8 +167,9 @@ impl Session {
             id,
             window,
             replay,
-            quality: settings.quality,
+            video_settings,
             audio: scope,
+            game_sound,
             stop,
             video: Some(video),
             mic_stop: None,
@@ -152,6 +177,9 @@ impl Session {
             mic_meter: Arc::new(Meter::default()),
             meter_enabled: false,
             mic_device: settings.microphone_device.as_ref().map(|d| d.id.clone()),
+            apps: Vec::new(),
+            app_status: Vec::new(),
+            apps_checked: Instant::now(),
         })
     }
 
@@ -159,13 +187,114 @@ impl Session {
         self.meter_enabled = enabled;
         self.game_meter.enable(enabled);
         self.mic_meter.enable(enabled);
+        for app in &self.apps {
+            app.meter.enable(enabled);
+        }
     }
 
-    pub fn read_meters(&self) -> reclip_core::AudioLevels {
-        reclip_core::AudioLevels {
+    /// App levels follow the order of the settings.
+    pub fn read_meters(&self, settings: &Settings) -> reclip_core::AudioLevels {
+        let mut levels = reclip_core::AudioLevels {
             game_db: self.game_meter.read(),
             mic_db: self.mic_meter.read(),
+            ..Default::default()
+        };
+        for capture in &self.apps {
+            let index = settings
+                .apps
+                .iter()
+                .position(|app| app.exe.eq_ignore_ascii_case(&capture.id.exe));
+            if let Some(index) = index.filter(|&index| index < MAX_APPS) {
+                let level = &mut levels.apps_db[index];
+                *level = (*level).max(capture.meter.read());
+            }
         }
+        levels
+    }
+
+    /// Follow the chosen apps as they start and close. A closed app keeps what
+    /// it already recorded. Only turning it off discards that.
+    pub fn sync_apps(&mut self, plan: Plan, tx: &Sender<Input>) {
+        if self.stop.load(Ordering::Acquire) {
+            return;
+        }
+        self.app_status = plan.status;
+        // An app that is turned off may have started since the last check.
+        let unchecked = self.apps_checked.elapsed() + Duration::from_secs(1);
+        self.apps_checked = Instant::now();
+        let mut blocked = Vec::new();
+        self.apps.retain(|app| {
+            if plan.blocked.contains(&app.id) {
+                blocked.push(app.id.clone());
+            }
+            plan.targets.contains(&app.id)
+        });
+        // The captures above have stopped, so nothing can follow the cut.
+        let mut replay = self.replay.lock();
+        for id in blocked {
+            replay.trim_app(&id, unchecked);
+        }
+        for (pid, exe) in plan.shared {
+            replay.share_app(pid, exe);
+        }
+        drop(replay);
+        for id in plan.targets {
+            if self.apps.iter().any(|app| app.id == id) {
+                continue;
+            }
+            let mut capture = AppCapture {
+                id: id.clone(),
+                issue: None,
+                stop: Arc::new(AtomicBool::new(false)),
+                meter: Arc::new(Meter::default()),
+            };
+            capture.meter.enable(self.meter_enabled);
+            let started = start_capture(
+                self.id,
+                Sink::App(id.clone()),
+                AudioSource::App(id.pid),
+                None,
+                capture.meter.clone(),
+                capture.stop.clone(),
+                Arc::downgrade(&self.replay),
+                tx.clone(),
+            );
+            capture.issue = started.err().map(|error| error.to_string());
+            self.apps.push(capture);
+        }
+    }
+
+    /// Record how a capture is going. Returns the app's name if that changed.
+    pub fn app_result(&mut self, pid: u32, issue: Option<String>) -> Option<&str> {
+        let app = self.apps.iter_mut().find(|app| app.id.pid == pid)?;
+        let changed = app.issue != issue;
+        app.issue = issue;
+        changed.then_some(app.id.exe.as_str())
+    }
+
+    /// One status for each listed app. A new one is idle until the next scan.
+    pub fn app_status(&self, apps: &[AppSound]) -> Vec<AppStatus> {
+        let status = |app: &AppSound| {
+            let same = |exe: &str| exe.eq_ignore_ascii_case(&app.exe);
+            let planned = self.app_status.iter().find(|(exe, _)| same(exe));
+            let mut captures = self.apps.iter().filter(|c| same(&c.id.exe)).peekable();
+            match planned
+                .map(|(_, status)| status.clone())
+                .unwrap_or_default()
+            {
+                AppStatus::Live if captures.peek().is_some() => captures
+                    .try_fold(String::new(), |_, capture| capture.issue.clone())
+                    .map_or(AppStatus::Live, AppStatus::Unavailable),
+                status => status,
+            }
+        };
+        apps.iter().map(status).collect()
+    }
+
+    pub fn stop_app(&mut self, exe: &str) {
+        self.apps
+            .retain(|app| !app.id.exe.eq_ignore_ascii_case(exe));
+        self.replay.lock().clear_app(exe);
     }
 
     pub fn select_microphone(&mut self, id: Option<String>, tx: &Sender<Input>) {
@@ -220,6 +349,7 @@ impl Session {
         if let Some(stop) = self.mic_stop.take() {
             stop.store(true, Ordering::Release);
         }
+        self.apps.clear();
     }
 
     pub fn finished(&self) -> bool {
@@ -249,80 +379,114 @@ fn start_audio(
     replay: Weak<Mutex<Replay>>,
     tx: Sender<Input>,
 ) -> Result<()> {
-    let mic = source == AudioSource::Microphone;
-    thread::Builder::new()
-        .name(if mic { "microphone" } else { "loopback" }.into())
-        .spawn(move || {
-            let report = |error: Option<String>| {
-                let message = match source {
-                    AudioSource::Microphone => Input::Microphone(
-                        id,
-                        stop.clone(),
-                        error.map_or(MicStatus::Live, MicStatus::Unavailable),
-                    ),
-                    _ => Input::Audio(id, error),
-                };
-                let _ = tx.send(message);
+    let sink = if source == AudioSource::Microphone {
+        Sink::Microphone
+    } else {
+        Sink::Playback
+    };
+    start_capture(id, sink, source, device, meter, stop, replay, tx)
+}
+
+/// Where a capture's sound belongs in the replay.
+enum Sink {
+    Playback,
+    Microphone,
+    App(AppId),
+}
+
+#[expect(clippy::too_many_arguments, reason = "each one is moved to the thread")]
+fn start_capture(
+    id: u64,
+    sink: Sink,
+    source: AudioSource,
+    device: Option<String>,
+    meter: Arc<Meter>,
+    stop: Arc<AtomicBool>,
+    replay: Weak<Mutex<Replay>>,
+    tx: Sender<Input>,
+) -> Result<()> {
+    let name = match sink {
+        Sink::Playback => "loopback",
+        Sink::Microphone => "microphone",
+        Sink::App(_) => "app-loopback",
+    };
+    thread::Builder::new().name(name.into()).spawn(move || {
+        let report = |error: Option<String>| {
+            let message = match &sink {
+                Sink::Microphone => Input::Microphone(
+                    id,
+                    stop.clone(),
+                    error.map_or(MicStatus::Live, MicStatus::Unavailable),
+                ),
+                Sink::Playback => Input::Audio(id, error),
+                // The app may have closed while this was on its way.
+                Sink::App(_) if stop.load(Ordering::Acquire) => return,
+                Sink::App(app) => Input::AppAudio(id, app.pid, error),
             };
-            let mut failures = 0_u32;
-            while !stop.load(Ordering::Acquire) {
-                let result = catch_unwind(AssertUnwindSafe(|| {
-                    platform::capture_audio(
-                        source,
-                        device.as_deref(),
-                        &stop,
-                        || report(None),
-                        |sound| {
-                            // Device activation and waits can outlive this session.
-                            // Never pin its entire video history on the audio thread.
-                            let Some(replay) = replay.upgrade() else {
-                                return;
-                            };
-                            failures = 0;
-                            meter.observe(&sound.pcm);
-                            // Serialize the final cancellation check with clear_mic.
-                            // Even a pending callback cannot restore muted audio.
-                            let mut replay = replay.lock();
-                            if !stop.load(Ordering::Acquire) {
-                                if mic {
-                                    replay.push_mic(sound);
-                                } else {
-                                    replay.push_sound(sound);
-                                }
+            let _ = tx.send(message);
+        };
+        let mut failures = 0_u32;
+        while !stop.load(Ordering::Acquire) {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                platform::capture_audio(
+                    source,
+                    device.as_deref(),
+                    &stop,
+                    || report(None),
+                    |sound| {
+                        // Device activation and waits can outlive this session.
+                        // Never pin its entire video history on the audio thread.
+                        let Some(replay) = replay.upgrade() else {
+                            return;
+                        };
+                        failures = 0;
+                        meter.observe(&sound.pcm);
+                        // Serialize the final cancellation check with clear_mic.
+                        // Even a pending callback cannot restore muted audio.
+                        let mut replay = replay.lock();
+                        if !stop.load(Ordering::Acquire) {
+                            match &sink {
+                                Sink::Microphone => replay.push_mic(sound),
+                                Sink::Playback => replay.push_sound(sound),
+                                Sink::App(app) => replay.push_app(app, sound),
                             }
-                        },
-                    )
-                }))
-                .unwrap_or_else(|_| Err(anyhow!("Audio capture stopped unexpectedly")));
-                if stop.load(Ordering::Acquire) {
-                    break;
-                }
-                let Err(error) = result else {
-                    break;
-                };
-                failures = failures.saturating_add(1);
-                let issue = match source {
-                    AudioSource::Game(_) => "Game audio unavailable",
-                    AudioSource::System => "App audio unavailable",
-                    AudioSource::Microphone => {
-                        "Mic unavailable. Check your Windows input device and microphone access"
-                    }
-                };
-                report(Some(format!("{issue} · {error}")));
-                if !mic && failures >= 3 {
-                    break;
-                }
-                // An absent mic or a denied permission can recover mid-game.
-                // Back off after two quick retries. Reopening it must not
-                // require toggling mute and erasing the earlier conversation.
-                let delay = if failures >= 3 { 150 } else { 20 };
-                for _ in 0..delay {
-                    if stop.load(Ordering::Acquire) {
-                        return;
-                    }
-                    thread::sleep(Duration::from_millis(100));
-                }
+                        }
+                    },
+                )
+            }))
+            .unwrap_or_else(|_| Err(anyhow!("Audio capture stopped unexpectedly")));
+            if stop.load(Ordering::Acquire) {
+                break;
             }
-        })?;
+            let Err(error) = result else {
+                break;
+            };
+            failures = failures.saturating_add(1);
+            let issue = match source {
+                AudioSource::Game(_) => "Game audio unavailable",
+                AudioSource::System | AudioSource::App(_) => "App audio unavailable",
+                AudioSource::Microphone => {
+                    "Mic unavailable. Check your Windows input device and microphone access"
+                }
+            };
+            report(Some(format!("{issue} · {error}")));
+            if matches!(sink, Sink::Playback) && failures >= 3 {
+                break;
+            }
+            // An absent mic, a denied permission or an app can recover mid-game.
+            // Back off after two quick retries. Reopening it must not
+            // require toggling mute and erasing the earlier conversation.
+            let delay = if failures >= 3 { 150 } else { 20 };
+            for _ in 0..delay {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    })?;
     Ok(())
 }
+
+#[cfg(all(test, windows))]
+pub mod live;

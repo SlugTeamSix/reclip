@@ -1,7 +1,9 @@
 //! Event-driven WASAPI. Process loopback includes the target’s children
 //! only. Failure never broadens the capture scope to system audio.
 mod inputs;
+mod sessions;
 pub use inputs::devices;
+pub use sessions::sound_apps;
 
 use anyhow::{Context, Result, ensure};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,9 +55,9 @@ fn direction(device: Device) -> Direction {
 
 fn automatic_client(route: Route) -> Result<AudioClient> {
     Ok(match route {
-        Route::Game(pid) => AudioClient::new_application_loopback_client(pid, true)
+        Route::Process(pid) => AudioClient::new_application_loopback_client(pid, true)
             .join()
-            .context("Game audio requires a Windows version with process loopback")?,
+            .context("Recording one app requires a Windows version with process loopback")?,
         // Let Windows follow a change to the default input or output.
         Route::FollowDefault(device) => {
             AudioClient::new_default_device_client(direction(device)).join()?
