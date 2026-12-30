@@ -4101,6 +4101,7 @@ dependencies = [
 name = "reclip-core"
 version = "0.1.0-preview.9"
 dependencies = [
+ "chrono",
  "directories",
  "libc",
  "semver",

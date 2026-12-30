@@ -151,12 +151,13 @@ impl Tray {
     pub fn publish(&mut self, snapshot: &Snapshot, saves: usize, update: bool) -> bool {
         let state = &snapshot.state;
         let key = snapshot.settings.save_key;
-        let savable = snapshot.buffered_ms > 0;
+        let savable = snapshot.buffered_ms > 0 && *state != State::Paused;
         let mic = (snapshot.settings.audio != Audio::Off).then_some(snapshot.settings.microphone);
         let active = matches!(state, State::Starting { .. } | State::Recording { .. });
         // Register on the window's owning thread. A busy key is retried at
         // the next publication. Never leave the old key active after a change.
-        let requested = (active && key != SaveKey::Off).then_some(key);
+        // Footage from an ended capture still needs the key.
+        let requested = ((active || savable) && key != SaveKey::Off).then_some(key);
         if self.registered != requested {
             let vk = requested.map_or(0, virtual_key);
             let registered = unsafe { SendMessageW(self.hwnd, ARM_HOTKEY, vk, 0) } == 1;
@@ -167,7 +168,7 @@ impl Tray {
             State::Paused => "Reclip · Paused".into(),
             State::Idle => "Reclip · Idle".into(),
             State::Starting { game } => format!("Reclip · Starting {game}"),
-            State::Recording { game, .. } if !savable => {
+            State::Recording { game, .. } if !savable || snapshot.held => {
                 format!("Reclip · Waiting for frames · {game}")
             }
             State::Recording { game, .. } => format!("Reclip · Recording {game}"),
@@ -181,6 +182,9 @@ impl Tray {
                 (MicStatus::Unavailable(_), _) => " · Mic unavailable",
                 _ => " · Mic starting",
             });
+        }
+        if savable && snapshot.held {
+            tip.push_str(" · Last replay ready");
         }
         if saves >= MAX_PENDING_SAVES {
             tip.push_str(" · Saving two replays");
@@ -603,6 +607,20 @@ mod tests {
             assert_ne!(RegisterHotKey(null_mut(), 2, MOD_NOREPEAT, VK_F8 as u32), 0);
             assert_ne!(UnregisterHotKey(null_mut(), 2), 0);
         }
+        // The key stays armed while a minimized game's footage can be saved.
+        let minimized = State::Suspended {
+            game: "Test".into(),
+        };
+        assert!(publish(&mut tray, &minimized, SaveKey::F8, true, 0, false));
+        assert!(tray.status.lock().savable);
+        assert!(!publish(
+            &mut tray,
+            &minimized,
+            SaveKey::F8,
+            false,
+            0,
+            false
+        ));
         assert!(publish(&mut tray, &active, SaveKey::F8, true, 0, false));
         assert!(!publish(
             &mut tray,

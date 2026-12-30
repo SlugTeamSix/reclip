@@ -135,6 +135,10 @@ pub struct Replay {
     video_count: usize,
     playback: AudioBuffer<PCM_FRAME>,
     mic: AudioBuffer<MIC_FRAME>,
+    // Footage from before an interruption. It stays savable until the first
+    // new keyframe, then waits here for its owner to free it off this thread.
+    kept: Option<Box<Replay>>,
+    replaced: Option<Box<Replay>>,
 }
 
 impl Replay {
@@ -154,25 +158,46 @@ impl Replay {
             video_count: 0,
             playback: AudioBuffer::default(),
             mic: AudioBuffer::default(),
+            kept: None,
+            replaced: None,
         }
     }
 
     pub fn resize(&mut self, seconds: u32) {
+        if let Some(kept) = &mut self.kept {
+            kept.resize(seconds);
+        }
         self.span = span(seconds);
         self.prune();
     }
 
     pub fn start(&mut self, width: u32, height: u32) {
         // A new encoder may have different parameter sets, even at the same size.
-        self.received = None;
-        self.earliest = 0;
-        self.groups.clear();
-        self.video_bytes = 0;
-        self.video_count = 0;
-        self.width = width;
-        self.height = height;
-        self.playback = AudioBuffer::default();
-        self.clear_mic();
+        // Keep the finished footage aside until the encoder delivers a picture.
+        let fresh = Self {
+            width,
+            height,
+            ..Self::empty(self.span)
+        };
+        let mut old = std::mem::replace(self, fresh);
+        self.replaced = old.replaced.take();
+        self.kept = if old.groups.is_empty() {
+            old.kept.take()
+        } else {
+            Some(Box::new(old))
+        };
+    }
+
+    /// Take the savable footage out of a session that is ending. Late packets
+    /// find an unstarted replay and are dropped.
+    pub fn detach(&mut self) -> Option<Self> {
+        let mut old = std::mem::replace(self, Self::empty(self.span));
+        old.replaced = None;
+        if old.groups.is_empty() {
+            old.kept.take().map(|kept| *kept)
+        } else {
+            Some(old)
+        }
     }
 
     pub fn push_picture(&mut self, picture: Picture) {
@@ -209,6 +234,9 @@ impl Replay {
         }
         // Skip deltas at startup and after an unusually large or long GOP.
         if let Some(group) = self.groups.back_mut() {
+            if self.kept.is_some() {
+                self.replaced = self.kept.take();
+            }
             self.received = Some(Instant::now());
             self.video_count += 1;
             // Count retained allocations, including any spare capacity left
@@ -236,6 +264,9 @@ impl Replay {
 
     pub fn clear_mic(&mut self) {
         self.mic = AudioBuffer::default();
+        if let Some(kept) = &mut self.kept {
+            kept.clear_mic();
+        }
     }
 
     fn last(&self) -> Option<&Picture> {
@@ -291,32 +322,21 @@ impl Replay {
         self.received.is_some_and(|last| last.elapsed() > FRAME_GAP)
     }
 
-    /// Give the controller ownership of unusable packets so it can drop them
-    /// outside the replay lock. Keep the stale warning and reject audio and
-    /// delta frames until a new keyframe arrives.
-    pub fn take_stale(&mut self) -> Option<Self> {
-        if !self.stale()
-            || (self.groups.is_empty()
-                && self.playback.packets.is_empty()
-                && self.mic.packets.is_empty())
-        {
-            return None;
-        }
-        let empty = Self {
-            width: self.width,
-            height: self.height,
-            received: self.received,
-            ..Self::empty(self.span)
-        };
-        Some(std::mem::replace(self, empty))
+    /// Pictures are arriving. Otherwise a save returns the footage from before
+    /// the interruption.
+    pub fn live(&self) -> bool {
+        !self.groups.is_empty() && !self.stale()
+    }
+
+    /// Give the controller ownership of replaced packets so it can drop them
+    /// outside the replay lock.
+    pub fn take_replaced(&mut self) -> Option<Box<Self>> {
+        self.replaced.take()
     }
 
     pub fn buffered_ms(&self) -> u64 {
-        if self.stale() {
-            return 0;
-        }
         let Some(group) = self.groups.front() else {
-            return 0;
+            return self.kept.as_ref().map_or(0, |kept| kept.buffered_ms());
         };
         self.end()
             .saturating_sub(group.start.max(self.earliest))
@@ -327,10 +347,10 @@ impl Replay {
 
     // F8 only copies Arc handles. MP4 writing & AAC encoding run with no replay lock.
     pub fn snapshot(&self) -> Option<Clip> {
-        if self.stale() {
-            return None;
-        }
-        let start = self.groups.front()?.start;
+        let Some(first) = self.groups.front() else {
+            return self.kept.as_ref()?.snapshot();
+        };
+        let start = first.start;
         let end = self.end();
         let mut pictures = Vec::with_capacity(self.video_count);
         for group in &self.groups {
@@ -538,7 +558,10 @@ mod tests {
         assert_eq!(replay.video_bytes, 1200 * 16);
         assert_eq!(first.pictures.len(), 300);
         replay.start(640, 360);
-        assert!(replay.snapshot().is_none());
+        assert_eq!(replay.video_count, 0);
+        replay.push_picture(frame(1600, true));
+        let restarted = replay.snapshot().unwrap();
+        assert_eq!((restarted.width, restarted.pictures.len()), (640, 1));
         assert_eq!(first.pictures[0].pts, 6 * SECOND);
     }
 
@@ -573,10 +596,14 @@ mod tests {
         replay.push_picture(frame(49, false));
         replay.push_picture(frame(50, true));
         assert_eq!(replay.video_count, 1);
+        // The gap itself holds nothing decodable. Offer the earlier footage.
         replay.push_picture(frame(300, false));
-        assert!(replay.snapshot().is_none());
+        assert_eq!(replay.snapshot().unwrap().pictures[0].pts, 5 * SECOND);
+        assert_eq!(replay.video_count, 0);
         replay.push_picture(frame(301, true));
-        assert_eq!(replay.snapshot().unwrap().pictures.len(), 1);
+        let clip = replay.snapshot().unwrap();
+        assert_eq!(clip.pictures.len(), 1);
+        assert_eq!(clip.pictures[0].pts, 301 * SECOND / 10);
     }
 
     #[test]
@@ -596,68 +623,75 @@ mod tests {
     }
 
     #[test]
-    fn no_stale_saves_or_pcm_across_a_capture_gap() {
+    fn a_frozen_replay_stays_savable_until_a_new_keyframe_replaces_it() {
         let mut replay = Replay::new(30);
         replay.start(640, 360);
-        replay.push_picture(frame(0, true));
+        for n in 0..50 {
+            replay.push_picture(frame(n, n % 10 == 0));
+            replay.push_sound(Sound {
+                pts: n * SECOND / 10,
+                pcm: vec![1; PCM_FRAME],
+            });
+        }
+        assert!(replay.live());
         replay.received = Some(Instant::now() - Duration::from_secs(4));
-        assert!(replay.snapshot().is_none());
-        assert_eq!(replay.buffered_ms(), 0);
+        assert!(replay.stale() && !replay.live());
+        assert_eq!(replay.buffered_ms(), 5_000);
+        // Sound and undecodable pictures after the freeze never join it.
         replay.push_sound(Sound {
-            pts: 2 * SECOND,
-            pcm: vec![1; 480 * 4],
+            pts: 6 * SECOND,
+            pcm: vec![1; PCM_FRAME],
         });
-        assert_eq!(replay.playback.bytes, 0);
-        replay.push_picture(frame(40, false));
-        assert!(replay.snapshot().is_none());
-        replay.push_picture(frame(41, true));
+        replay.push_picture(frame(90, false));
+        let frozen = replay.snapshot().unwrap();
+        assert_eq!((frozen.pictures.len(), frozen.sounds.len()), (50, 50));
+        assert!(replay.take_replaced().is_none());
+        replay.push_picture(frame(91, true));
+        assert!(replay.live());
         assert_eq!(replay.buffered_ms(), 100);
-        replay.push_picture(frame(99, true));
-        assert_eq!(replay.snapshot().unwrap().pictures.len(), 1);
+        let fresh = replay.snapshot().unwrap();
+        assert_eq!((fresh.pictures.len(), fresh.sounds.len()), (1, 0));
+        assert_eq!((fresh.width, fresh.height), (640, 360));
+        // The owner frees the old packets. A pending save keeps its own handles.
+        assert_eq!(Arc::strong_count(&frozen.pictures[0]), 2);
+        drop(replay.take_replaced().unwrap());
+        assert_eq!(Arc::strong_count(&frozen.pictures[0]), 1);
+        assert!(replay.take_replaced().is_none());
+        assert_eq!(replay.span, 30 * SECOND);
     }
 
     #[test]
-    fn stale_history_is_detached_once_without_breaking_pending_saves() {
-        let mut replay = Replay::new(120);
+    fn restarted_encoders_and_ended_sessions_keep_one_earlier_replay() {
+        let mut replay = Replay::new(30);
         replay.start(1280, 720);
-        replay.push_picture(frame(0, true));
-        replay.push_sound(Sound {
-            pts: 0,
-            pcm: vec![1; 480 * PCM_FRAME],
+        for n in 0..250 {
+            replay.push_picture(frame(n, n % 10 == 0));
+        }
+        replay.push_mic(Sound {
+            pts: 24 * SECOND,
+            pcm: vec![2; MIC_FRAME],
         });
-        let pending = replay.snapshot().unwrap();
-        assert!(replay.take_stale().is_none());
-        replay.received = Some(Instant::now() - Duration::from_secs(4));
-        let expired = replay.take_stale().unwrap();
-        assert_eq!(
-            (
-                replay.video_bytes,
-                replay.video_count,
-                replay.playback.bytes
-            ),
-            (0, 0, 0)
-        );
-        assert!(replay.groups.is_empty() && replay.playback.packets.is_empty());
-        assert!(replay.take_stale().is_none());
-        assert_eq!(Arc::strong_count(&pending.pictures[0]), 2);
-        drop(expired);
-        assert_eq!(Arc::strong_count(&pending.pictures[0]), 1);
-        assert_eq!(Arc::strong_count(&pending.sounds[0]), 1);
-        assert_eq!(pending.sounds[0].pcm[0], 1);
-        replay.push_picture(frame(40, false));
-        replay.push_sound(Sound {
-            pts: 4 * SECOND,
-            pcm: vec![1; PCM_FRAME],
-        });
-        assert!(replay.stale() && replay.playback.bytes == 0);
-        assert!(replay.snapshot().is_none());
-        replay.push_picture(frame(41, true));
-        assert!(!replay.stale());
-        assert_eq!(replay.span, 120 * SECOND);
-        let fresh = replay.snapshot().unwrap();
-        assert_eq!((fresh.width, fresh.height), (1280, 720));
-        assert_eq!(fresh.pictures.len(), 1);
-        assert!(fresh.sounds.is_empty());
+        // Several restarts without a picture must not lose or stack footage.
+        replay.start(640, 360);
+        replay.start(800, 600);
+        assert!(!replay.live());
+        let clip = replay.snapshot().unwrap();
+        assert_eq!((clip.width, clip.pictures.len()), (1280, 250));
+        assert_eq!(clip.mic.len(), 1);
+        // Settings still apply to footage nobody has saved.
+        replay.clear_mic();
+        replay.resize(20);
+        let clip = replay.snapshot().unwrap();
+        assert!(clip.mic.is_empty());
+        assert_eq!(replay.buffered_ms(), 20_000);
+        let mut kept = replay.detach().unwrap();
+        assert_eq!(kept.buffered_ms(), 20_000);
+        assert!(replay.detach().is_none() && replay.snapshot().is_none());
+        // A late packet from the ended capture has nowhere to go.
+        replay.push_picture(frame(251, true));
+        assert_eq!(replay.buffered_ms(), 0);
+        kept.clear_mic();
+        assert_eq!(kept.snapshot().unwrap().width, 1280);
     }
 
     #[test]

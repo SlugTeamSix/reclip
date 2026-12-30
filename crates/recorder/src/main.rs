@@ -8,6 +8,7 @@ mod check_stats;
 mod config;
 mod controller;
 mod gallery;
+mod leftovers;
 mod mic_filter;
 mod mux;
 mod platform;
@@ -47,7 +48,8 @@ enum Input {
         reclip_core::MicStatus,
     ),
     Ended(u64, Result<()>),
-    Saved(Result<SavedClip>),
+    /// Names the earlier footage this save used, if capture had ended.
+    Saved(Option<u64>, Result<SavedClip>),
     Indexed(PathBuf, std::io::Result<bool>),
     Cleaned(std::io::Result<usize>),
     Inputs(Result<Vec<reclip_core::MicrophoneDevice>>),
@@ -67,6 +69,7 @@ fn run() -> Result<()> {
             updates::query::serve(args.get(1).and_then(|s| s.to_str()));
             return Ok(());
         }
+        reclip_core::log::start("recorder");
         let test = args.iter().any(|arg| arg == "--check");
         if test || !exit {
             platform::require_media()?;
@@ -85,6 +88,7 @@ fn run() -> Result<()> {
 
 fn main() -> std::process::ExitCode {
     if let Err(error) = run() {
+        reclip_core::log::write(format_args!("Reclip stopped: {error:#}"));
         platform::show_error(&format!("{error:#}"));
         return std::process::ExitCode::FAILURE;
     }

@@ -379,6 +379,10 @@ impl Gallery {
         error: bool,
         cx: &mut Context<Self>,
     ) {
+        let message = message.into();
+        if error {
+            reclip_core::log::write(&message);
+        }
         let timer = cx
             .background_executor()
             .timer(Duration::from_secs(if error { 10 } else { 6 }));
@@ -390,7 +394,7 @@ impl Gallery {
             });
         });
         self.toast = Some(Toast {
-            message: message.into(),
+            message,
             file,
             error,
             _timeout: timeout,
@@ -696,6 +700,7 @@ impl Gallery {
 
 fn report(message: &str) {
     eprintln!("{message}");
+    reclip_core::log::write(message);
     #[cfg(windows)]
     {
         use windows::{
@@ -757,6 +762,8 @@ fn start() -> Result<(), String> {
     if !std::env::args_os().skip(1).any(|arg| arg == "--linked") {
         return open_recorder();
     }
+    reclip_core::log::start("gallery");
+    reclip_core::log::write(format_args!("Gallery {} opened", reclip_core::VERSION));
     let (updates, commands) =
         workers::connect().map_err(|err| format!("Cannot connect to the recorder. {err}"))?;
     let previews =

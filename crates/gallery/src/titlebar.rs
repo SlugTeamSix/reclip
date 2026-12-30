@@ -189,6 +189,11 @@ impl Gallery {
             )
         } else if self.snapshot.saving {
             ("Saving…", "Writing the previous replay to disk.".to_owned())
+        } else if ready && self.snapshot.held {
+            (
+                if wide { "Save replay" } else { "Save" },
+                "Save the last footage from before capture stopped.".to_owned(),
+            )
         } else {
             (
                 if wide { "Save replay" } else { "Save" },

@@ -38,7 +38,7 @@ pub fn connect() -> io::Result<(Receiver<Update>, Sender<Command>)> {
                     serde_json::from_str(&line).map(Update::State)
                 };
                 let Ok(state) = message else {
-                    eprintln!("Reclip received an invalid recorder update");
+                    reclip_core::log::write("Received an invalid recorder update");
                     continue;
                 };
                 if publish.send_blocking(state).is_err() {

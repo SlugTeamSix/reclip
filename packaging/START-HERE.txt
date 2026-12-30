@@ -1,7 +1,7 @@
 Reclip   /   Windows 11 x64   /   0.1.0-preview.9   /   Local preview 9
 
 Extract the entire ZIP. Keep both programs together and open reclip.exe.
-This portable preview is unsigned. To upgrade, quit Reclip in the tray
+Reclip is portable and unsigned. To upgrade, quit Reclip in the tray
 before replacing both programs. Your settings and clips live separately.
 Windows 11 N needs the Media Feature Pack in Optional features and a restart.
 
@@ -36,12 +36,14 @@ Record
   the last 30 seconds or however much is ready. The replay keeps rolling.
   Saving again four seconds later gives about 26 seconds of overlap once
   the buffer is full. One more save can wait behind the current write.
+  If the game freezes, minimizes or closes, you can still save its last
+  footage until new footage replaces it.
 
   Settings > Recorder lets you choose the clips folder, quality and replay
   length (20-120 seconds). Game captures the game and apps it launches.
   All apps can include calls and notifications. Audio Off saves silent
-  video. Changing audio source or quality starts a new replay. Pause
-  clears the unsaved replay. Hide capture border asks Windows to remove
+  video. Changing the audio source or choosing Pause clears the unsaved
+  replay. Hide capture border asks Windows to remove
   the yellow outline. Other recorders or work policies can require it.
 
   Under Recorder, choose Overlay, Sound, Both or Off for saves.
@@ -86,7 +88,7 @@ Manage storage
   what would move. Enable it only if you want automatic cleanup.
   With the gallery closed, Reclip moves the oldest unstarred replays to
   the Recycle Bin. It keeps the newest replay, favorites, renamed clips,
-  imports, exports and recordings from before Preview 8. Protected files
+  imports, exports and recordings from early builds. Protected files
   do not count toward the limit. Empty the bin yourself to free disk space.
   Use a local NTFS folder without links. Choose Turn off to stop cleanup.
 
@@ -112,6 +114,11 @@ Updates
   to stop automatic checks and reminders. Check now still works.
   Reclip never downloads or installs updates. Use View on GitHub
   to get the latest release.
+
+If something goes wrong
+  Type %TEMP%\Reclip in the File Explorer address bar. recorder.log and
+  gallery.log list errors and crashes. They can include game names and
+  file paths. Nothing is uploaded, and Windows may clean them up.
 
 Reclip uses the MIT license. See LICENSE.txt and THIRD-PARTY-NOTICES.txt.
 https://github.com/ihyajb/reclip

@@ -1,6 +1,6 @@
 # Building and testing Reclip
 
-## Run the preview
+## Run Reclip
 
 Extract the ZIP and keep both executables together. Double-click `reclip.exe`. It starts the tray process and opens the gallery. A second launch reopens the existing instance. No installer, browser runtime, FFmpeg download or administrator rights are required for the Windows app. Windows 11 N needs the [Media Feature Pack](https://support.microsoft.com/en-us/windows/experience/platform-variants/media-feature-pack-for-windows-n) and a restart. Quit older copies in the tray before updating both executables.
 
@@ -53,12 +53,22 @@ The default tests use local data. Run the optional live test separately when onl
 cargo test --locked -p reclip-recorder github_conditional_check -- --ignored
 ```
 
+## Logs
+
+The recorder and gallery write `recorder.log` and `gallery.log` to `%TEMP%\Reclip`, with one older file each after 512 KB. The [log](../crates/core/src/log.rs) covers starts, state changes, the encoder, saves, warnings and panics. A native crash inside Windows or a driver leaves no line of its own. A start without a preceding **Quitting** points to one, or to Windows shutting down. Check Windows Event Viewer for the module. Logs can include game names and file paths. Review them before attaching one to a public issue.
+
+With Reclip closed and **F8** free, this test records a temporary window with the real encoder, freezes, minimizes, restores and closes it, and checks what stays savable.
+
+```powershell
+cargo test --locked -p reclip-recorder interrupted_footage -- --ignored
+```
+
 ## First run on a gaming PC
 
 1. Run **Test with mic** and say a few words. Check that the stripe moves in the saved video. Listen for your voice and a short tone. The result reports mic and playback sound separately, along with the encoder, H.264 profile, compression mode, bitrate and frame timing. These measurements describe the small test window. Game recording can behave differently.
 2. Open a game in borderless mode. Confirm **Settings → Recorder** names the correct game and shows an encoder. If needed, add its executable under **Open windows**. Check that closing the gallery leaves the tray icon active.
 3. With the replay set to 20 seconds, press **F8** after a few seconds and again after 25 seconds. Right-click the tray icon and choose **Open clips folder**. The second file should be selected. Open both files. Expect a short first clip and roughly 20 seconds in the second. Listen for sync on a visible sound cue.
-4. Alt-tab to another app, minimize the game, restore it, then close it. Reclip should keep the game as its source across an ordinary alt-tab, suspend on minimize, refill after restore, and return to idle when the last known game closes. Test **Pause** and **Resume** in the tray.
+4. Alt-tab to another app, minimize the game, restore it, then close it. Reclip should keep the game as its source across an ordinary alt-tab, suspend on minimize, refill after restore, and return to idle when the last known game closes. While minimized and after closing, the status should say the last replay is ready. Press **F8** once each time and check the saved footage. A second press should do nothing until new footage arrives. Test **Pause** and **Resume** in the tray.
 5. Open **Shortcuts** with **F1**, select another free key and check that the replay stays full. Save once, then select **Off**. Confirm the tray can still save. If another app owns F8, check the warning, try F9 and verify the selected key after restarting.
 6. With **Game** selected and **Record microphone** unchecked, play a separate sound in another process. Only the game and its children should be audible. With **All apps**, repeat the check, then switch the default output from speakers to a headset during play. Test a 44.1 to 48 kHz change if possible. Check for silence, gaps or drift. A PC that requires the fixed-device fallback may need pause and resume after switching.
 7. Compare the same in-game scene with recording paused, then with **Performance** and **Balanced**. Keep the gallery closed for all three runs. Check frame times, GPU video encode load, CPU load and memory once the buffer is full. Repeat at 120 seconds and press F8 during play.
@@ -68,7 +78,7 @@ If the game fails to record, check whether the built-in test works, whether Wind
 ## Check the rolling replay and capture border
 
 1. Set **Replay length** to 30 seconds. Record a window with a visible running clock and continuous motion. Use **Save replay** or **F8** at 30, 34, 60 and 64 seconds. All four files should cover about 30 seconds, allowing a little extra time at a keyframe. Check that the second file includes the first clip's final 26 seconds and the next four. A save takes its snapshot at the time of the request, even when another file is still being written.
-2. Repeat with a window which changes only a couple of times a second. With a driver that spaces out keyframes, saving may take longer. Use **Save again** or **F8** while the first file is being written. Check both results. A third save must wait for one to finish. A genuine interruption of more than three seconds, a minimized target, a new encoder or a change of source can begin a new replay.
+2. Repeat with a window which changes only a couple of times a second. With a driver that spaces out keyframes, saving may take longer. Use **Save again** or **F8** while the first file is being written. Check both results. A third save must wait for one to finish. A genuine interruption of more than three seconds, a minimized target, a new encoder or another game begins a new replay. Until its first keyframe arrives, saving returns the earlier footage. **Pause** and a change of audio source discard it.
 3. With a window you have permission to record, select **Settings → Recorder → Hide capture border**. Accept or deny the Windows request if prompted. Verify the live replay time continues. If allowed and no other recorder requires the border, check the outline clears, then disable the option and check the outline returns. Denial should leave capture running. Use **Windows settings** next to the checkbox to check the machine's screenshot border permissions. On a managed PC, leave policy in place.
 
 ## Check the microphone

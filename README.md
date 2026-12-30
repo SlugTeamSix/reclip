@@ -6,17 +6,17 @@ Press **F8** to keep the last 30 seconds of a game. Browse your clips, trim a hi
 
 [**Download Preview 9 for Windows x64**](https://github.com/ihyajb/reclip/releases/download/v0.1.0-preview.9/reclip-windows-x64.zip) · [What changed](https://github.com/ihyajb/reclip/releases/tag/v0.1.0-preview.9)
 
-**Manual deletion is now permanent.** The confirmation deletes the entire source MP4 and skips the Recycle Bin. Optional storage cleanup still uses the bin.
-
-[Windows releases](https://github.com/ihyajb/reclip/releases) · [Build and test locally](docs/testing.md) · [Performance and quality research](docs/research.md)
+The download is portable and unsigned. There is no installer or account, and your clips stay on your PC.
 
 ![Reclip’s scrollable Clips grid with gameplay previews, recording times and durations](docs/gallery.png)
 
-*Original test footage in the Linux development gallery with the Windows title bar and settings controls enabled. See the [editor](docs/editor.png), [fullscreen player](docs/fullscreen.png), [recorder settings](docs/settings.png), [shortcuts](docs/shortcuts.png) and [export menu](docs/export.png). Windows also has the recording check and file clipboard controls.*
+*See also the [editor](docs/editor.png), [fullscreen player](docs/fullscreen.png), [recorder settings](docs/settings.png), [shortcuts](docs/shortcuts.png) and [export menu](docs/export.png).*
+
+**Contents:** [First clip](#first-clip) · [Recording](#recording) · [Microphone and game sound](#microphone-and-game-sound) · [Browse your clips](#browse-your-clips) · [Trim and share](#trim-and-share) · [Delete a clip](#delete-a-clip) · [Manage storage](#manage-storage) · [Shortcuts](#shortcuts) · [Updates](#updates) · [Limitations and troubleshooting](#limitations-and-troubleshooting) · [Build it yourself](docs/testing.md)
 
 ## First clip
 
-1. Extract the entire ZIP. Keep the two programs together and open **reclip.exe**. The preview is portable and unsigned. To upgrade, quit Reclip in the tray before replacing both programs. Most Windows 11 PCs have the required media components. **Windows 11 N** needs Microsoft's [Media Feature Pack](https://support.microsoft.com/en-us/windows/experience/platform-variants/media-feature-pack-for-windows-n) and a restart.
+1. Extract the entire ZIP. Keep the two programs together and open **reclip.exe**. **Windows 11 N** also needs Microsoft's [Media Feature Pack](https://support.microsoft.com/en-us/windows/experience/platform-variants/media-feature-pack-for-windows-n) and a restart.
 2. For a quick hardware check, click the gear and choose **Test with mic**. Keep the test window visible and speak for five seconds. Play the resulting clip to check your voice and a quiet test tone. **Test recording** skips the microphone when it’s off. With **Audio → Off**, the test is silent.
 3. Launch a game. Reclip starts buffering when it sees a [known executable](docs/games.md). For another game, go to **Settings → Open windows**. Use **+** to remember its executable or **Record** to capture this window once.
 4. Press **F8** while playing. The default replay is **30 seconds**. Pressing early saves what's available. To change F8, press **F1** in the gallery. **Save replay** also works in the gallery and tray.
@@ -24,55 +24,28 @@ Press **F8** to keep the last 30 seconds of a game. Browse your clips, trim a hi
 
 **Saving keeps the replay rolling.** With a full 30-second buffer, saving again four seconds later gives you about 26 seconds in common and four new seconds. **Save again** takes a second snapshot even if the previous file is still being written. One save can wait behind the active write.
 
-Drag the dark title bar to move the window. Double-click it to maximize or restore. Closing the gallery releases its memory and leaves the recorder in the tray. Click the tray icon or launch Reclip again to reopen it. Right-click for microphone controls, **Pause**, **Open clips folder** or **Quit Reclip**. The folder action selects your last saved replay from this session.
+**Closing the gallery leaves the recorder in the tray.** Click the tray icon or launch Reclip again to reopen it. Right-click the icon for microphone controls, **Pause**, **Open clips folder** or **Quit Reclip**.
 
-## Browse your clips
+## Recording
 
-The gallery shows local MP4s, newest first. Hover over a clip for up to five seconds of silent playback. Move away to stop it. The same controls work in the grid and list. **F5** picks up files added outside Reclip and retries missing previews. Reclip keeps recently viewed thumbnails in memory so you can switch Favorites, search or change views without repeatedly decoding the same clips. Closing the gallery clears the cache.
+### What gets recorded
 
-- Press **Ctrl+F** to search filenames and games. Words can match in any order. **Enter** opens the first match. **Esc** in the search box clears the query.
-- Open [**Filters**](docs/filters.png) to combine one game with a specific date or choose **Today**, **Yesterday**, **Last 7 days** or **Last 30 days**. Reclip uses the original recording date where available and the file’s modified date for other MP4s. Click **Newest first** to reverse the order.
-- Click a star or press **Ctrl+D** on the selected clip. Choose **Favorites** to show only starred clips. The filters still apply.
-- Click the pencil or press **F2** to [rename the MP4](docs/rename.png). The game, recording date and favorite stay with the clip. You can rename in the editor without losing the current trim. Reclip won’t overwrite another file.
+- **Known games** manages automatic detection. Reclip includes [278 executable names for 258 game labels](docs/games.md). **Add missing games** restores all absent defaults. Use **Add .exe** for another game. Avoid shared launchers and browsers.
+- **Window selection** follows the foreground game when several games are open. Alt-tabbing to another app keeps the same game window. A manual selection takes priority until you press **Stop**, close that window or quit Reclip. **Resume** checks that the window still belongs to the same process.
+- **Audio source** starts on **Game** and includes apps the game launches. **All apps** includes calls and notifications on the default output. A game audio failure never switches to system sound. **Off** disables all audio, including the microphone.
+- **Settings → Recorder → Hide capture border** asks Windows for permission to hide the yellow outline around the recorded window. The outline stays on by default. Changing this option keeps the replay. Use **Windows settings** beside the checkbox to inspect screenshot border permissions. [Another recorder](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.isborderrequired) or [workplace policy](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-privacy#letappsaccessgraphicscapturewithoutborder) may require the outline.
 
-Click a thumbnail or use the arrow keys and **Enter**. The player opens with the timeline and export controls. Wide windows also show a sidebar for switching clips. Use **← Clips**, **Esc** or **Ctrl+L** to return to the collection.
-
-## Watch fullscreen
-
-Click the video once to play or pause immediately. Double-click to switch fullscreen and restore the previous play state. If you want to keep a paused clip silent between clicks, use **F**, **F11** or the [fullscreen button](docs/editor.png). Move the pointer to show the [playback controls](docs/fullscreen.png). They hide after about two seconds of playback with the pointer away from the bar.
-
-Press **Esc** to return to the editor or **Ctrl+L** to go straight to Clips. If F11 is your replay hotkey, use **F** during capture.
-
-## Manage storage
-
-[**Settings → Storage**](docs/storage.png) shows the entire clips folder, even when filters are active. **Automatic cleanup starts off.** To set a limit for this folder, enter a whole number of GB, select **Review limit** and check the [list of files](docs/storage-review.png) before choosing **Enable limit**. Use **Turn off** to stop cleanup.
-
-Only unstarred, unrenamed replays saved by Reclip from Preview 8 onward count. The recorder moves the oldest of these to the Recycle Bin as needed while the gallery is closed. It keeps the newest replay even if that one file exceeds the limit. Star clips you want to keep before closing the gallery.
-
-**The folder can exceed the limit.** Favorites, renamed files, imports, exports, recording checks and clips saved before Preview 8 stay outside the budget. Files in the Recycle Bin still take up disk space until you empty it. Reclip never empties the bin.
-
-Use a local NTFS folder without links or junctions. Reclip keeps favorites, game labels and storage settings per folder under `%LOCALAPPDATA%\Reclip\libraries`. Renaming or moving files outside Reclip can break those associations.
-
-## Updates
-
-The title bar shows the installed version beside **Reclip**. Open [**Settings → Updates**](docs/updates.png) for the last check and **Check now**. Starting with Preview 5, Reclip checks GitHub once a day while the recorder is idle. Preview builds look for newer previews and stable releases. Stable builds only recommend stable releases.
-
-A [small banner](docs/update-reminder.png) and the tray menu let you know when a newer release is available. Close the banner to skip that version. Turn off **Update reminders** to stop background checks and hide both reminders. **Check now** still works. Checks request the public release list and compare versions on your PC. Your clips, game names and settings stay local.
-
-**Updates are always manual.** Select **View on GitHub**, download the Windows ZIP, quit Reclip from the tray and replace both programs together. Preview 4 and earlier need that first manual upgrade before they can show reminders.
-
-## Recording controls
+### The replay
 
 - **Replay length** changes live, in one-second steps from **20 to 120 seconds**. Shortening evicts older footage. Lengthening lets the buffer grow from the footage it still has.
-- **Settings → Shortcuts** lets you pick **F6** through **F11** or **Off**. The recorder registers the key only during capture. Rebinding keeps the current replay. If another app owns the key, choose another one or use the tray.
-- **Known games** manages automatic detection. Reclip includes [278 executable names for 258 game labels](docs/games.md). Upgrading from Preview 6 expands an untouched list and preserves custom and empty lists. **Add missing games** restores all absent defaults. Use **Add .exe** for another game. Avoid shared launchers and browsers.
+- **Settings → Shortcuts** lets you pick **F6** through **F11** or **Off**. The recorder registers the key only while there is something to record or save. Rebinding keeps the current replay. If another app owns the key, choose another one or use the tray.
+- **An interrupted replay stays available.** If the game freezes, minimizes or closes, **F8**, the tray and **Save replay** still save its last footage. New footage replaces it as soon as recording starts again. After a game closes or minimizes, saving that footage once also frees its memory.
+- **Pause** clears the unsaved replay and persists across restarts. Changing the audio source clears it too. Save first.
 - **Settings → Recorder → On save** offers **Overlay**, **Sound**, **Both** or **Off**. The [save overlay](docs/save-overlay.png) briefly shows the saved duration at the top left of your game. It lets clicks through and keeps the game focused. Exclusive fullscreen can hide it. Try borderless mode or choose **Both** for an audible cue too. When the gallery has focus, it shows **Show in folder** instead. Errors still appear.
-- **Start with Windows** opens the recorder quietly in the tray at sign-in. It starts off. Turn it off before moving the folder, then enable it in the new location.
-- **Window selection** follows the foreground game when several games are open. Alt-tabbing to another app keeps the same game window. A manual selection takes priority until you press **Stop**, close that window or quit Reclip. **Resume** checks that the window still belongs to the same process.
-- **Settings → Recorder → Hide capture border** asks Windows for permission to hide the yellow outline around the recorded window. The outline stays on by default. Changing this option keeps the replay. Use **Windows settings** beside the checkbox to inspect screenshot border permissions. [Another recorder](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.isborderrequired) or [workplace policy](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-privacy#letappsaccessgraphicscapturewithoutborder) may require the outline.
-- **Pause** clears the unsaved replay and persists across restarts. Minimizing the selected game suspends that capture. Restoring it starts a fresh replay. Switching games, changing quality or switching the audio source also starts fresh. Save first. A capture interruption longer than three seconds can also start a new buffer.
-- **Audio source** starts on **Game** and includes apps the game launches. **All apps** includes calls and notifications on the default output. A game audio failure never switches to system sound. **Off** disables all audio, including the microphone.
 - **Clips folder** starts at `Videos\Reclip`. Changing it switches the gallery and future saves, leaving older files in place. Use the folder icon to open it. Settings live in `%LOCALAPPDATA%\Reclip\settings.json`.
+- **Start with Windows** opens the recorder quietly in the tray at sign-in. It starts off. Turn it off before moving the folder, then enable it in the new location.
+
+### Quality and memory
 
 | Preset | Maximum height | Target frame rate | Target video bitrate |
 | --- | ---: | ---: | ---: |
@@ -100,15 +73,24 @@ By default, clips have one stereo mix. Turn on **Keep separate audio tracks** be
 
 In the editor, click [**Adjust audio → Game only → Apply and play**](docs/clip-audio.png). You can also choose **Mic only** or adjust both sliders. Check the result and use **Export MP4** to share one mix. **Copying the original MP4 includes all three tracks**, even when you have turned down the mic in the editor.
 
-## Deleting a clip
+## Browse your clips
 
-**Deleting a clip is permanent.** Click the trash icon on a thumbnail or beside the playback controls, or press **Delete** on a selected or open clip. Check the [filename and size](docs/delete.png). **Esc** cancels. **Delete permanently** skips the Recycle Bin and deletes the entire MP4, including footage outside the trim. Separate exports stay in place.
+The gallery shows local MP4s, newest first. Hover over a clip for up to five seconds of silent playback. Move away to stop it. The same controls work in the grid and list. **F5** picks up files added outside Reclip and retries missing previews.
 
-Wait for an export to finish or cancel it first. Reclip checks the identity of the file again before deleting it. If another app has replaced or locked the file, refresh the gallery with **F5** or close the other player and try again.
+- Press **Ctrl+F** to search filenames and games. Words can match in any order. **Enter** opens the first match. **Esc** in the search box clears the query.
+- Open [**Filters**](docs/filters.png) to combine one game with a specific date or choose **Today**, **Yesterday**, **Last 7 days** or **Last 30 days**. Reclip uses the original recording date where available and the file’s modified date for other MP4s. Click **Newest first** to reverse the order.
+- Click a star or press **Ctrl+D** on the selected clip. Choose **Favorites** to show only starred clips. The filters still apply.
+- Click the pencil or press **F2** to [rename the MP4](docs/rename.png). The game, recording date and favorite stay with the clip. You can rename in the editor without losing the current trim. Reclip won’t overwrite another file.
 
-[Automatic storage cleanup](#manage-storage) still uses the Recycle Bin.
+Click a thumbnail or use the arrow keys and **Enter**. The player opens with the timeline and export controls. Wide windows also show a sidebar for switching clips. Use **← Clips**, **Esc** or **Ctrl+L** to return to the collection.
 
-## Trimming and sharing
+### Watch fullscreen
+
+Click the video once to play or pause immediately. Double-click to switch fullscreen and restore the previous play state. If you want to keep a paused clip silent between clicks, use **F**, **F11** or the [fullscreen button](docs/editor.png). Move the pointer to show the [playback controls](docs/fullscreen.png). They hide after about two seconds of playback with the pointer away from the bar.
+
+Press **Esc** to return to the editor or **Ctrl+L** to go straight to Clips. If F11 is your replay hotkey, use **F** during capture.
+
+## Trim and share
 
 The timeline fills in one thumbnail at a time. Each shows the middle of its interval. Click the time ruler or drag the orange playhead to inspect any part of a clip. Press **I** to mark the start and **O** to mark the end. You can scrub past either handle to extend a cut. Playback and export use only the selection.
 
@@ -138,9 +120,29 @@ For imported clips with multiple audio tracks, a [notice above the timeline](doc
 
 The [export progress bar](docs/progress.png) replaces the export controls until the job finishes. It shows the stage, elapsed time, **Cancel** and a percentage when available. If an encoder goes quiet, the clock keeps running and a message explains the delay. You can browse other clips. Closing the window lets the export finish. Files stay local.
 
+## Delete a clip
+
+**Deleting a clip is permanent.** Click the trash icon on a thumbnail or beside the playback controls, or press **Delete** on a selected or open clip. Check the [filename and size](docs/delete.png). **Esc** cancels. **Delete permanently** skips the Recycle Bin and deletes the entire MP4, including footage outside the trim. Separate exports stay in place.
+
+Wait for an export to finish or cancel it first. Reclip checks the identity of the file again before deleting it. If another app has replaced or locked the file, refresh the gallery with **F5** or close the other player and try again.
+
+[Automatic storage cleanup](#manage-storage) still uses the Recycle Bin.
+
+## Manage storage
+
+[**Settings → Storage**](docs/storage.png) shows the entire clips folder, even when filters are active. **Automatic cleanup starts off.** To set a limit for this folder, enter a whole number of GB, select **Review limit** and check the [list of files](docs/storage-review.png) before choosing **Enable limit**. Use **Turn off** to stop cleanup.
+
+Only unstarred, unrenamed replays saved by Reclip count. The recorder moves the oldest of these to the Recycle Bin as needed while the gallery is closed. It keeps the newest replay even if that one file exceeds the limit. Star clips you want to keep before closing the gallery.
+
+**The folder can exceed the limit.** Favorites, renamed files, imports, exports, recording checks and clips from early builds stay outside the budget. Files in the Recycle Bin still take up disk space until you empty it. Reclip never empties the bin.
+
+Use a local NTFS folder without links or junctions. Reclip keeps favorites, game labels and storage settings per folder under `%LOCALAPPDATA%\Reclip\libraries`. Renaming or moving files outside Reclip can break those associations.
+
+## Shortcuts
+
 | Key | Action |
 | --- | --- |
-| F8 by default | Save the replay during capture |
+| F8 by default | Save the replay |
 | F1 | View shortcuts and change the save key |
 | Ctrl+F | Search by game or filename in Clips |
 | Ctrl+D | Toggle favorite on the selected or open clip |
@@ -164,9 +166,22 @@ The [export progress bar](docs/progress.png) replaces the export controls until 
 | F5 | Refresh the gallery or open window list |
 | Esc | Exit fullscreen, close the current panel or return from the editor to Clips |
 
-## Preview limitations
+## Updates
 
-Reclip targets a single capturable game window and SDR video. Protected content and some exclusive fullscreen games may show black frames or block capture. Try borderless windowed mode. The recorder keeps an active asynchronous encoder alive for an extra 250 ms on shutdown to reduce [a crash reported on NVIDIA hardware](https://github.com/ihyajb/reclip/pull/2). Allow for this when switching games. GPU performance, audio sync and Windows-native editing still need testing on your machine. See the [verification notes](docs/testing.md) for what's been exercised so far.
+Reclip checks GitHub once a day while the recorder is idle. A [small banner](docs/update-reminder.png) and the tray menu let you know about a newer release. Close the banner to skip that version. Checks request the public release list and compare versions on your PC. Your clips, game names and settings stay local.
+
+**Updates are always manual.** Select **View on GitHub**, download the Windows ZIP, quit Reclip from the tray and replace both programs together. Your settings and clips stay in place.
+
+Open [**Settings → Updates**](docs/updates.png) for the installed version, the last check and **Check now**. Turn off **Update reminders** to stop background checks and hide both reminders. **Check now** still works.
+
+## Limitations and troubleshooting
+
+- Reclip records one capturable window at a time, in SDR. Protected content and some exclusive fullscreen games may show black frames or block capture. Try borderless windowed mode.
+- When switching games, allow a moment for the old encoder to close. Reclip waits an extra 250 ms to reduce [a crash reported on NVIDIA hardware](https://github.com/ihyajb/reclip/pull/2).
+- Something went wrong? Look for `recorder.log` and `gallery.log` in `%TEMP%\Reclip`. They list versions, encoder details, errors and crashes, and can include game names and file paths. They stay on your PC, never grow beyond about 1 MB each and may be cleaned up by Windows.
+- If a crash interrupts a save, Reclip removes the unfinished file from your clips folder on a later start, once it is at least an hour old.
+
+The [verification notes](docs/testing.md) list what has been tested so far. See also the [performance and quality research](docs/research.md) and [all releases](https://github.com/ihyajb/reclip/releases).
 
 ## License
 

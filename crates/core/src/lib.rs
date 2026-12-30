@@ -1,6 +1,7 @@
 //! Types shared across Reclip's two processes. Only the gallery needs a renderer.
 mod audio;
 pub mod library;
+pub mod log;
 pub use audio::{AudioLevels, InputList, MicrophoneDevice, RecordingMix, SaveFeedback};
 pub mod updates;
 
@@ -224,6 +225,10 @@ pub struct Snapshot {
     pub windows: Vec<GameWindow>,
     pub state: State,
     pub buffered_ms: u64,
+    /// The buffered footage predates an interruption. Nothing is being added
+    /// to it, and new footage will replace it.
+    #[serde(default)]
+    pub held: bool,
     pub manual: bool,
     pub saving: bool,
     /// A second snapshot is waiting behind the current write.
@@ -239,13 +244,14 @@ pub struct Snapshot {
 
 impl Snapshot {
     pub fn can_save(&self) -> bool {
-        matches!(self.state, State::Recording { .. }) && self.buffered_ms > 0 && !self.save_queued
+        self.state != State::Paused && self.buffered_ms > 0 && !self.save_queued
     }
 
     pub fn shortcut_conflict(&self) -> bool {
         self.settings.save_key != SaveKey::Off
             && !self.hotkey_registered
-            && matches!(self.state, State::Starting { .. } | State::Recording { .. })
+            && (self.buffered_ms > 0
+                || matches!(self.state, State::Starting { .. } | State::Recording { .. }))
     }
 
     pub fn visible_key(&self) -> Option<&'static str> {
@@ -320,6 +326,20 @@ mod tests {
         assert!(!state.can_save());
         state.save_queued = false;
         assert!(state.can_save());
+        // A minimized, closed or failed game leaves its last footage behind.
+        for ended in [
+            State::Idle,
+            State::Suspended {
+                game: "Test".into(),
+            },
+            State::Error {
+                message: "Capture stopped".into(),
+            },
+        ] {
+            state.state = ended;
+            assert!(state.can_save());
+            assert!(state.shortcut_conflict());
+        }
         state.state = State::Paused;
         assert!(!state.can_save());
     }

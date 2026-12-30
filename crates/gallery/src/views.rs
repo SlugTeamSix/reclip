@@ -31,7 +31,7 @@ impl Gallery {
             State::Idle => (MUTED, "Choose a window".into()),
             State::Error { .. } => (ALERT, "Recorder error".into()),
             State::Starting { game } => (ACCENT, format!("Starting {game}")),
-            State::Recording { game, .. } if snapshot.buffered_ms == 0 => {
+            State::Recording { game, .. } if snapshot.buffered_ms == 0 || snapshot.held => {
                 (ALERT, format!("Waiting for frames · {game}"))
             }
             State::Recording { game, .. } => {
@@ -169,6 +169,13 @@ impl Gallery {
                 "Clips folder unavailable",
                 self.library_error.clone().unwrap_or_default(),
                 "Change folder",
+            )
+        } else if self.snapshot.held && self.can_save() {
+            (
+                "Last replay ready",
+                "Capture has stopped. You can still save the last footage until new footage replaces it."
+                    .into(),
+                "Save replay",
             )
         } else if let State::Error { .. } = &self.snapshot.state {
             (
