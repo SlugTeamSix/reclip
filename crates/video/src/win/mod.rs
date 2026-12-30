@@ -6,7 +6,7 @@ mod transform;
 
 use std::{
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -15,7 +15,10 @@ use std::{
 use anyhow::{Context, Result};
 use windows::Win32::{
     Media::MediaFoundation::{MF_VERSION, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup},
-    System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
+    System::{
+        Com::CoIncrementMTAUsage,
+        WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
+    },
 };
 
 use crate::{
@@ -25,12 +28,24 @@ use crate::{
 use capture::Capture;
 use encoder::Encoder;
 
+/// Keep the multithreaded apartment alive between captures. Otherwise the last
+/// RoUninitialize unloads GraphicsCapture.dll while one of its own threads can
+/// still be returning from a callback, which crashes the whole recorder.
+fn keep_apartment() -> Result<()> {
+    static KEPT: OnceLock<windows::core::Result<()>> = OnceLock::new();
+    // The usage cookie is dropped on purpose. It is held until the process exits.
+    KEPT.get_or_init(|| unsafe { CoIncrementMTAUsage() }.map(|_| ()))
+        .clone()
+        .context("Keeping the Windows runtime loaded")
+}
+
 /// Balance every successful initialization on the same worker thread. Declared
 /// before the capture resources so their COM references are released first.
 struct Runtime;
 
 impl Runtime {
     fn enter() -> Result<Self> {
+        keep_apartment()?;
         unsafe {
             RoInitialize(RO_INIT_MULTITHREADED)?;
             if let Err(err) = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) {
