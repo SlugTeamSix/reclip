@@ -310,6 +310,7 @@ mod tests {
         let mut capture = Capture::new(target, item, &device)?;
         capture.start(30)?;
         let mut initial = None;
+        let mut even = false;
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             unsafe {
@@ -317,6 +318,15 @@ mod tests {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     DispatchMessageW(&msg);
                 }
+                // Games keep drawing. Without a repaint, Windows has nothing
+                // new to deliver after the resize.
+                even = !even;
+                let title = if even {
+                    w!("Reclip capture")
+                } else {
+                    w!("Reclip test")
+                };
+                let _ = SetWindowTextW(window.0, title);
             }
             let Some(frame) = capture.next()? else {
                 continue;
