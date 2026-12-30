@@ -9,7 +9,7 @@ use std::{
 use async_channel::{Receiver, Sender, bounded};
 use gpui::{App, RenderImage};
 use reclip_core::{Command, Snapshot, library::Clip};
-use reclip_media::{ExportControl, ExportOptions, Frame, card, thumbnails};
+use reclip_media::{ExportControl, ExportOptions, ExportProgress, Frame, card, thumbnails};
 
 pub const CELLS: u64 = 12;
 pub type Picture = Arc<RenderImage>;
@@ -78,6 +78,12 @@ pub struct Response {
 }
 
 impl Request {
+    pub fn clip(&self) -> &Clip {
+        match self {
+            Self::Card(clip) | Self::Strip(clip, _) => clip,
+        }
+    }
+
     fn decode(self) -> Response {
         let (duration, frames) = match &self {
             Self::Card(clip) => match card(&clip.path, 224) {
@@ -109,7 +115,8 @@ impl Request {
 pub struct Previews {
     wanted: Vec<Request>,
     cache: Vec<Response>,
-    busy: bool,
+    active: Option<Clip>,
+    on_finish: Option<Sender<()>>,
     visible: bool,
     requests: Sender<Request>,
     pub results: Receiver<Response>,
@@ -131,7 +138,8 @@ impl Previews {
         Ok(Self {
             wanted: vec![],
             cache: vec![],
-            busy: false,
+            active: None,
+            on_finish: None,
             visible: true,
             requests,
             results,
@@ -164,18 +172,30 @@ impl Previews {
 
     fn schedule(&mut self) {
         if self.visible
-            && !self.busy
+            && self.active.is_none()
             && let Some(request) = self
                 .wanted
                 .iter()
                 .find(|item| !self.cache.iter().any(|cached| cached.request == **item))
+            && self.requests.try_send(request.clone()).is_ok()
         {
-            self.busy = self.requests.try_send(request.clone()).is_ok();
+            self.active = Some(request.clip().clone());
         }
     }
 
+    // Once removed from the wanted set, the only remaining file handle
+    // can belong to a single in-flight decode. Signal its completion.
+    pub fn wait_for_clip(&mut self, clip: &Clip) -> Option<Receiver<()>> {
+        (self.active.as_ref() == Some(clip)).then(|| {
+            let (send, receive) = bounded(1);
+            self.on_finish = Some(send);
+            receive
+        })
+    }
+
     pub fn accept(&mut self, response: Response) {
-        self.busy = false;
+        self.active = None;
+        self.on_finish = None;
         if self.wanted.contains(&response.request) {
             self.cache.push(response);
         }
@@ -201,7 +221,7 @@ impl Previews {
 }
 
 pub enum Export {
-    Progress(u8),
+    Progress(ExportProgress),
     Cancelled,
     Done(Result<(PathBuf, Option<u64>), String>),
 }
@@ -227,9 +247,10 @@ pub fn export_clip(
                     return;
                 }
             };
-            let result = control.export(&source.path, &folder, start, end, options, |pct| {
-                let _ = post.force_send(Export::Progress(pct));
-            });
+            let result =
+                control.export_with_progress(&source.path, &folder, start, end, options, |step| {
+                    let _ = post.force_send(Export::Progress(step));
+                });
             if control.cancelled() {
                 let _ = post.force_send(Export::Cancelled);
                 return;
@@ -257,6 +278,7 @@ mod tests {
                 name: name.into(),
                 modified: std::time::SystemTime::UNIX_EPOCH,
                 bytes: 500,
+                identity: None,
             })
         };
         let done = |name| Response {
@@ -268,18 +290,23 @@ mod tests {
         let mut previews = Previews {
             wanted: vec![request("active"), request("old")],
             cache: vec![],
-            busy: false,
+            active: None,
+            on_finish: None,
             visible: true,
             requests,
             results: bounded(1).1,
         };
         previews.schedule();
         assert_eq!(queue.try_recv().unwrap(), request("active"));
+        let released = previews.wait_for_clip(request("active").clip()).unwrap();
+        assert!(!released.is_closed());
+        assert!(previews.wait_for_clip(request("other").clip()).is_none());
         previews.wanted = vec![request("active"), request("new")];
         previews.schedule();
         assert!(queue.is_empty());
         previews.set_visible(false);
         previews.accept(done("active"));
+        assert!(released.is_closed());
         assert!(queue.is_empty());
         previews.set_visible(true);
         assert_eq!(queue.try_recv().unwrap(), request("new"));
@@ -287,7 +314,7 @@ mod tests {
         previews.accept(done("new"));
         assert!(queue.is_empty());
         assert_eq!(previews.cache.len(), 1);
-        assert!(!previews.busy);
+        assert!(previews.active.is_none());
     }
 
     #[test]

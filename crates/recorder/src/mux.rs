@@ -1,5 +1,5 @@
-//! Package the compressed video without another lossy encode. Raw 48 kHz
-//! loopback audio is only converted to AAC for clips the player actually saves.
+//! Package compressed video directly when the encoder honors the keyframe
+//! interval. AAC encoding and any exceptional long-GOP trim run only on save.
 use std::{
     fs,
     io::{BufWriter, Seek, Write},
@@ -18,22 +18,59 @@ use crate::replay::{AUDIO_JITTER_FRAMES, Clip, PCM_FRAME, Picture, SAMPLE_RATE, 
 const AUDIO_BITRATE: u32 = 160_000;
 const BLOCK: usize = 1024;
 
-pub fn save(clip: &Clip, folder: &Path, game: &str, when: DateTime<Local>) -> Result<PathBuf> {
+pub fn save(clip: Clip, folder: &Path, game: &str, when: DateTime<Local>) -> Result<PathBuf> {
     fs::create_dir_all(folder).context("Cannot create the clips folder")?;
-    let mut output = tempfile::Builder::new()
-        .prefix(".reclip-")
-        .suffix(".part")
-        .tempfile_in(folder)
-        .context("Cannot write to the clips folder")?;
+    // A long GOP needs a decoder input with extra footage. Keep it in
+    // system temp, even if the user's clips folder syncs to a cloud drive.
+    // Stage the trimmed output on the final volume for atomic publication.
+    let scratch = (clip.trim_lead_ms > 0)
+        .then(|| {
+            tempfile::Builder::new()
+                .prefix(".reclip-")
+                .tempdir_in(folder)
+        })
+        .transpose()?;
+    let mut file = tempfile::Builder::new();
+    file.prefix(".reclip-");
+    let mut output = if scratch.is_some() {
+        file.suffix(".mp4")
+            .tempfile()
+            .context("Cannot stage the decoder input")?
+    } else {
+        file.suffix(".part")
+            .tempfile_in(folder)
+            .context("Cannot write to the clips folder")?
+    };
     {
         let mut stream = BufWriter::with_capacity(256 * 1024, output.as_file_mut());
-        mux(clip, &mut stream)?;
+        mux(&clip, &mut stream)?;
         stream.flush()?;
     }
-    output
-        .as_file()
-        .sync_all()
-        .context("Could not flush the video to disk")?;
+    // The temporary MP4 now owns all the data the renderer needs. Let
+    // the replay evict its old packets even during a slow precise trim.
+    let trim_lead_ms = clip.trim_lead_ms;
+    let last_duration = clip.pictures.last().context("Empty replay")?.duration;
+    drop(clip);
+    let mut output = if let Some(scratch) = &scratch {
+        // Close the muxer file handle before asking Windows to open it.
+        let original = output.into_temp_path();
+        let period = last_duration.clamp(1, SECOND);
+        let fps = ((SECOND + period / 2) / period).clamp(1, 120) as u32;
+        let trimmed = reclip_media::trim_replay(&original, scratch.path(), trim_lead_ms, fps)
+            .context("Could not trim the replay from its preceding keyframe")?;
+        fs::File::options()
+            .write(true)
+            .open(&trimmed)?
+            .sync_all()
+            .context("Could not flush the trimmed replay to disk")?;
+        trimmed
+    } else {
+        output
+            .as_file()
+            .sync_all()
+            .context("Could not flush the video to disk")?;
+        output.into_temp_path()
+    };
 
     // Prefixing with a date also avoids reserved DOS names (CON, AUX, etc).
     let title: String = game
@@ -53,8 +90,8 @@ pub fn save(clip: &Clip, folder: &Path, game: &str, when: DateTime<Local>) -> Re
             format!("{} ({index}).mp4", base.trim_end())
         });
         match output.persist_noclobber(&path) {
-            Ok(_) => return Ok(path),
-            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => output = e.file,
+            Ok(()) => return Ok(path),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => output = e.path,
             Err(e) => return Err(e.error).context("Cannot publish the clip"),
         }
     }
@@ -126,7 +163,9 @@ fn mux(clip: &Clip, stream: &mut (impl Write + Seek)) -> Result<()> {
         .context("Invalid replay timestamp")?
         .saturating_add(last.duration.clamp(1, SECOND));
     ensure!(
-        span <= 125 * SECOND,
+        clip.trim_lead_ms <= crate::replay::MAX_DECODE_LEAD / 10_000
+            && span > clip.trim_lead_ms * 10_000
+            && span - clip.trim_lead_ms * 10_000 <= 125 * SECOND,
         "The replay timestamp range is invalid"
     );
     let end = samples(span).max(1);

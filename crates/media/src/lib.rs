@@ -13,7 +13,8 @@ mod export;
 mod player;
 
 pub use export::{
-    Estimate, ExportControl, ExportOptions, OptionalEncoders, Quality, export, optional_encoders,
+    Estimate, ExportControl, ExportOptions, ExportProgress, OptionalEncoders, Quality, export,
+    optional_encoders, trim_replay,
 };
 pub use player::{Player, Snapshot};
 

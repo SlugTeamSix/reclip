@@ -12,7 +12,14 @@ pub use reclip_core::{PCM_FRAME, SAMPLE_RATE};
 pub const SECOND: u64 = 10_000_000; // QPC ticks in 100 ns units
 pub const AUDIO_JITTER_FRAMES: usize = SAMPLE_RATE as usize / 500; // 2 ms
 const FRAME_GAP: Duration = Duration::from_secs(3);
+// Short keyframe alignment is cheap to keep in the finished recording.
+// A sparse source with a frame-count GOP can take much longer to produce
+// the next IDR. Bound that decode-only history separately from the audio.
 const KEY_SLACK: u64 = 3 * SECOND;
+// A fractional frame period can put the exact IDR one QPC tick beyond
+// the cutoff. A single MP4 timestamp tick is below audio/video precision.
+const TRACK_TICK: u64 = SECOND / SAMPLE_RATE as u64;
+pub const MAX_DECODE_LEAD: u64 = 60 * SECOND;
 const VIDEO_BYTES: usize = 352 * 1024 * 1024;
 const AUDIO_BYTES: usize = 25 * 1024 * 1024;
 
@@ -49,7 +56,11 @@ impl Sound {
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub struct Clip {
+    /// When the preceding keyframe is unusually far away, decode from it
+    /// but remove the excess from the saved file on the writer thread.
+    pub trim_lead_ms: u64,
     pub width: u32,
     pub height: u32,
     pub pictures: Vec<Arc<Picture>>,
@@ -66,6 +77,9 @@ pub struct Replay {
     width: u32,
     height: u32,
     span: u64,
+    // An older IDR may still be needed to decode the visible interval.
+    // Expanding the replay cannot make that discarded history public again.
+    earliest: u64,
     received: Option<Instant>,
     groups: VecDeque<Group>,
     video_bytes: usize,
@@ -84,6 +98,7 @@ impl Replay {
             width: 0,
             height: 0,
             span,
+            earliest: 0,
             received: None,
             groups: VecDeque::new(),
             video_bytes: 0,
@@ -101,6 +116,7 @@ impl Replay {
     pub fn start(&mut self, width: u32, height: u32) {
         // A new encoder may have different parameter sets, even at the same size.
         self.received = None;
+        self.earliest = 0;
         self.groups.clear();
         self.video_bytes = 0;
         self.video_count = 0;
@@ -179,14 +195,15 @@ impl Replay {
     }
 
     fn prune(&mut self) {
-        let cutoff = self.end().saturating_sub(self.span);
+        let cutoff = self.end().saturating_sub(self.span).max(self.earliest);
+        let aligned = cutoff.saturating_add(TRACK_TICK);
         // Retain the closest IDR at or before the requested in-point. Put
         // hard bounds on both payload and bookkeeping for broken encoders.
-        while self.groups.get(1).is_some_and(|next| next.start <= cutoff)
+        while self.groups.get(1).is_some_and(|next| next.start <= aligned)
             || self
                 .groups
                 .front()
-                .is_some_and(|g| cutoff.saturating_sub(g.start) > KEY_SLACK)
+                .is_some_and(|g| cutoff.saturating_sub(g.start) > MAX_DECODE_LEAD)
             || self.video_bytes > VIDEO_BYTES
             || self.video_count > 16_000
         {
@@ -195,6 +212,13 @@ impl Replay {
             };
             self.video_bytes -= group.bytes;
             self.video_count -= group.pictures.len();
+        }
+        if self
+            .groups
+            .front()
+            .is_some_and(|g| cutoff.saturating_sub(g.start) > KEY_SLACK)
+        {
+            self.earliest = cutoff;
         }
         self.prune_audio();
     }
@@ -206,6 +230,7 @@ impl Replay {
         let history = if self.groups.is_empty() { 0 } else { self.span };
         let cutoff = newest
             .saturating_sub(history + KEY_SLACK)
+            .max(self.earliest)
             .max(self.groups.front().map_or(0, |g| g.start));
         while self.sounds.front().is_some_and(|a| a.end() <= cutoff)
             || self.audio_bytes > AUDIO_BYTES
@@ -245,7 +270,11 @@ impl Replay {
         let Some(group) = self.groups.front() else {
             return 0;
         };
-        self.end().saturating_sub(group.start).min(self.span) / 10_000
+        self.end()
+            .saturating_sub(group.start.max(self.earliest))
+            .saturating_add(TRACK_TICK)
+            .min(self.span)
+            / 10_000
     }
 
     // F8 only copies Arc handles. MP4 writing & AAC encoding run with no replay lock.
@@ -266,6 +295,7 @@ impl Replay {
             .cloned()
             .collect();
         Some(Clip {
+            trim_lead_ms: self.earliest.saturating_sub(start).div_ceil(10_000),
             width: self.width,
             height: self.height,
             pictures,
@@ -289,6 +319,142 @@ mod tests {
             key,
             data: vec![1; 16],
         }
+    }
+
+    #[test]
+    fn saving_every_four_seconds_preserves_the_previous_twenty_six() {
+        let mut replay = Replay::new(30);
+        replay.start(1280, 720);
+        let mut previous: Option<Clip> = None;
+        // Save at 30s, 34s, ... 126s, crossing several full buffer lengths.
+        for n in 0..1260 {
+            let picture = frame(n, n % 10 == 0);
+            replay.push_sound(Sound {
+                pts: picture.pts,
+                pcm: vec![1; PCM_FRAME],
+            });
+            replay.push_picture(picture);
+            if n < 299 || !(n - 299).is_multiple_of(40) {
+                continue;
+            }
+            let clip = replay.snapshot().unwrap();
+            let start = (n - 299) * SECOND / 10;
+            assert_eq!(replay.buffered_ms(), 30_000);
+            assert_eq!(clip.trim_lead_ms, 0);
+            assert_eq!((clip.pictures.len(), clip.sounds.len()), (300, 300));
+            assert!(clip.pictures[0].key);
+            assert_eq!(clip.pictures[0].pts, start);
+            assert_eq!(clip.sounds[0].pts, start);
+            let last = clip.pictures.last().unwrap();
+            assert_eq!(last.pts + last.duration, start + 30 * SECOND);
+            if let Some(prior) = previous {
+                for i in 0..260 {
+                    assert!(Arc::ptr_eq(&prior.pictures[i + 40], &clip.pictures[i]));
+                    assert!(Arc::ptr_eq(&prior.sounds[i + 40], &clip.sounds[i]));
+                }
+            }
+            previous = Some(clip);
+        }
+    }
+
+    #[test]
+    fn a_long_gop_on_sparse_input_keeps_a_decodable_thirty_seconds() {
+        let mut replay = Replay::new(30);
+        replay.start(1280, 720);
+        // A 60 fps preset, 2 actual frames/second and one IDR per 60 inputs.
+        // Every source frame is timely, but the next IDR is 30 seconds away.
+        for n in 0..=188 {
+            replay.push_picture(Picture {
+                pts: n * SECOND / 2,
+                duration: SECOND / 60,
+                key: n % 60 == 0,
+                data: vec![1; 16],
+            });
+            if n >= 60 && matches!(n % 60, 0 | 8) {
+                let clip = replay.snapshot().unwrap();
+                assert!(clip.pictures[0].key);
+                assert_eq!(clip.pictures[0].pts, (n / 60 - 1) * 30 * SECOND);
+                assert_eq!(replay.buffered_ms(), 30_000, "saved at {}s", n / 2);
+                if n % 60 == 0 {
+                    assert_eq!(clip.trim_lead_ms, 0);
+                } else {
+                    assert!((4016..=4017).contains(&clip.trim_lead_ms));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extra_decoder_history_is_bounded_and_does_not_extend_pcm_history() {
+        let mut replay = Replay::new(120);
+        replay.start(1280, 720);
+        for n in 0..180 {
+            let mut picture = frame(n * 10, n == 0);
+            picture.duration = SECOND;
+            replay.push_picture(picture);
+            replay.push_sound(Sound {
+                pts: n * SECOND,
+                pcm: vec![1; PCM_FRAME],
+            });
+            if n == 122 {
+                // Three seconds of alignment still takes the fast remux path.
+                assert_eq!(replay.snapshot().unwrap().trim_lead_ms, 0);
+            }
+        }
+        let clip = replay.snapshot().unwrap();
+        assert_eq!(clip.trim_lead_ms, 60_000);
+        assert_eq!(clip.pictures.len(), 180);
+        assert_eq!(clip.sounds[0].pts, 60 * SECOND);
+        // No second IDR arrived. Discard an overlong group as a whole.
+        replay.push_picture(frame(1800, false));
+        assert!(replay.snapshot().is_none());
+        assert_eq!((replay.video_count, replay.video_bytes), (0, 0));
+        replay.push_picture(frame(1810, true));
+        assert_eq!(replay.snapshot().unwrap().trim_lead_ms, 0);
+    }
+
+    #[test]
+    fn extending_a_replay_never_exposes_its_discarded_decoder_lead() {
+        let mut replay = Replay::new(20);
+        replay.start(1280, 720);
+        for n in 0..54 {
+            let mut picture = frame(n * 10, n % 30 == 0);
+            picture.duration = SECOND;
+            replay.push_picture(picture);
+        }
+        assert_eq!(replay.snapshot().unwrap().trim_lead_ms, 4_000);
+        replay.resize(60);
+        assert_eq!(replay.buffered_ms(), 20_000);
+        let extended = replay.snapshot().unwrap();
+        assert_eq!(extended.pictures[0].pts, 30 * SECOND);
+        assert_eq!(extended.trim_lead_ms, 4_000);
+        let mut next = frame(540, false);
+        next.duration = SECOND;
+        replay.push_picture(next);
+        assert_eq!(replay.buffered_ms(), 21_000);
+        assert_eq!(replay.snapshot().unwrap().trim_lead_ms, 4_000);
+        replay.start(640, 360);
+        replay.push_picture(frame(0, true));
+        assert_eq!(replay.snapshot().unwrap().trim_lead_ms, 0);
+    }
+
+    #[test]
+    fn a_fractional_frame_tick_does_not_force_an_extra_group_or_transcode() {
+        let mut replay = Replay::new(30);
+        replay.start(1280, 720);
+        for i in 0..3600 {
+            replay.push_picture(Picture {
+                pts: i * SECOND / 60,
+                duration: SECOND / 60,
+                key: i % 1800 == 0,
+                data: vec![1; 16],
+            });
+        }
+        assert_eq!(replay.end(), 60 * SECOND - 1);
+        assert_eq!(replay.buffered_ms(), 30_000);
+        let clip = replay.snapshot().unwrap();
+        assert_eq!(clip.pictures[0].pts, 30 * SECOND);
+        assert_eq!(clip.trim_lead_ms, 0);
     }
 
     #[test]

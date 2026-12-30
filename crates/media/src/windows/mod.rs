@@ -290,10 +290,15 @@ pub(super) fn render(
     // WinRT may call back from an arbitrary thread. Keep caller's progress
     // callback on this worker, and never block a media thread on the gallery.
     let (send, updates) = mpsc::channel();
+    // Retain a sender even if Windows rejects both callbacks. In that
+    // case the same timed wait below can still observe completion.
+    let _keep_alive = send.clone();
     let done = send.clone();
     // Cap this queue at 99 distinct percentages plus one completion signal.
     let last = AtomicU8::new(0);
-    operation.SetProgress(
+    // The operation is already running. A driver that cannot install a
+    // progress handler can still finish, and the UI has an elapsed clock.
+    let _ = operation.SetProgress(
         &AsyncOperationProgressHandler::<TranscodeFailureReason, f64>::new(move |_, pct| {
             let pct = (*pct as u8).min(99);
             if last.fetch_max(pct, Ordering::Relaxed) < pct {
@@ -301,14 +306,14 @@ pub(super) fn render(
             }
             Ok(())
         }),
-    )?;
-    operation.SetCompleted(&AsyncOperationWithProgressCompletedHandler::<
+    );
+    let _ = operation.SetCompleted(&AsyncOperationWithProgressCompletedHandler::<
         TranscodeFailureReason,
         f64,
     >::new(move |_, _| {
         let _ = done.send(None);
         Ok(())
-    }))?;
+    }));
     // Some encoders post no progress during a long stage. Observe a cancel
     // even then, and wait for Windows to release the staged file before cleanup.
     let mut stopping = false;
@@ -320,6 +325,11 @@ pub(super) fn render(
         match updates.recv_timeout(std::time::Duration::from_millis(250)) {
             Ok(Some(pct)) if !stopping => progress(pct),
             Ok(None) => break,
+            Err(mpsc::RecvTimeoutError::Timeout)
+                if operation.Status()? != windows_future::AsyncStatus::Started =>
+            {
+                break;
+            }
             Ok(Some(_)) | Err(mpsc::RecvTimeoutError::Timeout) => (),
             Err(mpsc::RecvTimeoutError::Disconnected) => bail!("Windows stopped exporting"),
         }

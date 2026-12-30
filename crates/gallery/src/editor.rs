@@ -79,6 +79,26 @@ impl Editor {
         }
     }
 
+    pub fn stop_preview(&mut self) -> async_channel::Receiver<()> {
+        self.resize = None;
+        self.player.stop()
+    }
+
+    // A failed recycle should not cost the user a careful trim or undo history.
+    pub fn reopen(&mut self, volume: f32, muted: bool, cx: &mut Context<Gallery>) {
+        let mut next = Self::open(self.clip.clone(), volume, muted, cx);
+        next.frame = self.frame.take();
+        if self.info.is_some() {
+            next.info = self.info.take();
+            next.trim = self.trim;
+            next.history = std::mem::take(&mut self.history);
+            next.looping = self.looping;
+            next.sync_range();
+            next.seek();
+        }
+        *self = next;
+    }
+
     pub fn measure_preview(&self, info: &Info, cx: &Context<Gallery>) -> impl IntoElement + use<> {
         let view = cx.weak_entity();
         let aspect = info.width as f32 / info.height as f32;
@@ -313,6 +333,7 @@ impl Gallery {
         let path = editor.clip.path.clone();
         let reveal = small("reveal", "Show clip in folder", Icon::Reveal)
             .on_click(cx.listener(move |app, _, _, cx| app.open_folder(Some(path.clone()), cx)));
+        let delete = self.delete_button(&editor.clip, false, cx);
         if editor.error.is_some() {
             return row()
                 .justify_center()
@@ -321,6 +342,7 @@ impl Gallery {
                 .bg(rgb(PANEL))
                 .gap(px(10.))
                 .child(reveal)
+                .child(delete)
                 .child(
                     action("retry-preview", "Retry preview", false)
                         .child(icon(Icon::Refresh, 15.))
@@ -341,7 +363,10 @@ impl Gallery {
                 .h(px(66.))
                 .flex_shrink_0()
                 .bg(rgb(PANEL))
-                .child(muted("Reading video…"));
+                .gap(px(8.))
+                .child(muted("Reading video…"))
+                .child(reveal)
+                .child(delete);
         };
         let trim = editor.trim;
         let step = |forward: bool, cx: &mut Context<Self>| {
@@ -431,7 +456,8 @@ impl Gallery {
                             .on_click(cx.listener(|app, _, _, cx| app.edit(Edit::Loop, cx))),
                     )
                     .child(divider().mx(px(3.)))
-                    .child(reveal),
+                    .child(reveal)
+                    .child(delete),
             );
         column()
             .bg(rgb(PANEL))
@@ -445,7 +471,10 @@ impl Gallery {
             })
             .child(controls)
             .child(self.filmstrip(trim, compact, cx))
-            .child(self.trim_options(trim, compact, info, cx))
+            .child(match &self.exporting {
+                Some(task) => self.export_progress(task, compact, cx),
+                None => self.trim_options(trim, compact, info, cx),
+            })
     }
 
     fn trim_options(
@@ -472,7 +501,7 @@ impl Gallery {
                 .on_click(cx.listener(move |app, _, _, cx| app.edit(Edit::Mark(point), cx)))
         };
         let output = self.export_options.estimate(info, trim.start, trim.end);
-        let ready = self.exporting.is_none() && output.is_some();
+        let ready = output.is_some();
         let export_text = if compact { "Export" } else { "Export MP4" };
         row()
             .h(px(if compact { 54. } else { 62. }))

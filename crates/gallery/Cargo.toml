@@ -3,6 +3,7 @@ name = "reclip-gallery"
 edition.workspace = true
 version.workspace = true
 publish.workspace = true
+license.workspace = true
 build = "../../assets/windows/build.rs"
 
 [dependencies]
@@ -15,6 +16,7 @@ serde_json = "1"
 
 # Use the native D3D11 backend directly so the app can supply its own Windows manifest.
 [target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
 windows = { version = "0.62.2", features = [
     "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell",
     "Win32_System_Com", "Win32_System_Ole", "Win32_System_DataExchange"

@@ -97,7 +97,7 @@ mod development {
             anyhow::ensure!(!background, "Tray mode requires Windows");
             Ok((!exit).then_some(Self))
         }
-        pub fn publish(&mut self, _: &State, _: reclip_core::SaveKey, _: bool, _: bool) -> bool {
+        pub fn publish(&mut self, _: &State, _: reclip_core::SaveKey, _: bool, _: usize) -> bool {
             false
         }
         pub fn notify(&self, text: &str, _: bool) {

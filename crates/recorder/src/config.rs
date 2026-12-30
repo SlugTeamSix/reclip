@@ -120,6 +120,8 @@ mod tests {
         .unwrap();
         let mut pref = load(&path).unwrap();
         assert_eq!(pref.settings.save_key, reclip_core::SaveKey::F8);
+        assert!(!pref.settings.hide_capture_border);
+        pref.settings.hide_capture_border = true;
         for key in reclip_core::SaveKey::ALL {
             pref.settings.save_key = key;
             store(&path, &pref).unwrap();

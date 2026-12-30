@@ -21,6 +21,7 @@ pub struct Settings {
     pub quality: Quality,
     pub audio: Audio,
     pub save_key: SaveKey,
+    pub hide_capture_border: bool,
 }
 
 impl Settings {
@@ -57,6 +58,7 @@ impl Default for Settings {
             quality: Quality::Balanced,
             audio: Audio::Game,
             save_key: SaveKey::F8,
+            hide_capture_border: false,
         }
     }
 }
@@ -207,14 +209,32 @@ pub enum State {
     },
 }
 
+/// Status for the settings UI only. Never persist a grant or assume the
+/// border is invisible. Another capture session or workplace policy can win.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BorderStatus {
+    #[default]
+    Normal,
+    Requesting,
+    Denied,
+    Restricted,
+    Unavailable,
+    ChangeFailed,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
+    #[serde(default)]
+    pub border: BorderStatus,
     pub settings: Settings,
     pub windows: Vec<GameWindow>,
     pub state: State,
     pub buffered_ms: u64,
     pub manual: bool,
     pub saving: bool,
+    /// A second snapshot is waiting behind the current write.
+    #[serde(default)]
+    pub save_queued: bool,
     pub notice: Option<String>,
     #[serde(default)]
     pub notice_is_error: bool,
@@ -224,6 +244,10 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    pub fn can_save(&self) -> bool {
+        matches!(self.state, State::Recording { .. }) && self.buffered_ms > 0 && !self.save_queued
+    }
+
     pub fn shortcut_conflict(&self) -> bool {
         self.settings.save_key != SaveKey::Off
             && !self.hotkey_registered
@@ -247,6 +271,7 @@ pub enum Command {
     SetBuffer(u32),
     SetAudio(Audio),
     SetSaveKey(SaveKey),
+    SetHideCaptureBorder(bool),
     SetQuality(Quality),
     SetFolder(PathBuf),
     AddGame(String),
@@ -259,6 +284,32 @@ pub enum Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_busy_writer_can_accept_one_more_live_replay() {
+        let mut state = Snapshot {
+            state: State::Recording {
+                game: "Test".into(),
+                encoder: "H.264".into(),
+                hardware: true,
+                width: 1280,
+                height: 720,
+                fps: 30,
+            },
+            ..Default::default()
+        };
+        assert!(!state.can_save());
+        state.buffered_ms = 30_000;
+        assert!(state.can_save());
+        state.saving = true;
+        assert!(state.can_save());
+        state.save_queued = true;
+        assert!(!state.can_save());
+        state.save_queued = false;
+        assert!(state.can_save());
+        state.state = State::Paused;
+        assert!(!state.can_save());
+    }
 
     #[test]
     fn shortcut_conflicts_only_apply_when_a_key_is_expected() {

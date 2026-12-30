@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::ErrorKind,
+    io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU8, Ordering},
 };
@@ -288,6 +288,35 @@ pub(super) struct Encoding {
     pub audio_bps: u32,
 }
 
+/// Make the recorder's exceptional long-GOP cut in a private staging folder.
+/// A variable-rate replay can average two frames per second but contain a
+/// 16 ms final picture. Using the average to resample it can drop that picture.
+/// The capture clock sets the output cadence for this cut only.
+pub fn trim_replay(path: &Path, stage: &Path, start_ms: u64, capture_fps: u32) -> Result<TempPath> {
+    let (mut info, source) = open(path)?;
+    let duration = info.duration_ms.saturating_sub(start_ms);
+    ensure!(
+        (1..=120).contains(&capture_fps),
+        "Invalid capture frame rate"
+    );
+    info.fps = f64::from(capture_fps);
+    let Plan::Render(settings) = ExportOptions::from(Quality::Source).plan(&info, duration)? else {
+        anyhow::bail!("The replay has no decoder lead to remove");
+    };
+    let output = staged_mp4(stage)?;
+    backend::render(
+        &source,
+        &output,
+        start_ms..info.duration_ms,
+        &settings,
+        &ExportControl::default(),
+        |_| {},
+    )?;
+    let (rendered, _) = open(&output)?;
+    check_render(&settings, &rendered, duration)?;
+    Ok(output)
+}
+
 /// Export a new MP4 into `output_folder`. The original is opened read-only.
 /// `progress` is invoked synchronously on the calling thread, in 0..=100. Only
 /// the last update means the finished file is visible in the gallery.
@@ -300,6 +329,46 @@ pub fn export(
     progress: impl FnMut(u8),
 ) -> Result<PathBuf> {
     ExportControl::default().export(path, output_folder, start_ms, end_ms, options, progress)
+}
+
+/// A snapshot, so a busy UI can safely discard older updates. Encoder
+/// percentages describe the current attempt. Some drivers never report one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportProgress {
+    Preparing,
+    Copying(u8),
+    Encoding { percent: u8, retry: bool },
+    Checking,
+    Publishing,
+    Complete,
+}
+
+/// Preserve the original strictly increasing callback for clients which
+/// don't display stages. Reserve some progress for a possible size retry.
+fn overall_progress(limited: bool, mut report: impl FnMut(u8)) -> impl FnMut(ExportProgress) {
+    let mut last = None;
+    move |step| {
+        let pct = match step {
+            ExportProgress::Preparing => 0,
+            ExportProgress::Copying(pct) => pct.min(99),
+            ExportProgress::Encoding { percent, retry } => {
+                let (start, end) = if retry {
+                    (85, 99)
+                } else if limited {
+                    (0, 85)
+                } else {
+                    (0, 99)
+                };
+                start + ((end - start) as u16 * u16::from(percent) / 100) as u8
+            }
+            ExportProgress::Checking | ExportProgress::Publishing => 99,
+            ExportProgress::Complete => 100,
+        };
+        if last.is_none_or(|old| pct > old) {
+            last = Some(pct);
+            report(pct);
+        }
+    }
 }
 
 const READY: u8 = 0;
@@ -356,7 +425,27 @@ impl ExportControl {
         start_ms: u64,
         end_ms: u64,
         options: impl Into<ExportOptions>,
-        mut progress: impl FnMut(u8),
+        progress: impl FnMut(u8),
+    ) -> Result<PathBuf> {
+        let options = options.into();
+        self.export_with_progress(
+            path,
+            output_folder,
+            start_ms,
+            end_ms,
+            options,
+            overall_progress(options.quality.limit().is_some(), progress),
+        )
+    }
+
+    pub fn export_with_progress(
+        &self,
+        path: &Path,
+        output_folder: &Path,
+        start_ms: u64,
+        end_ms: u64,
+        options: ExportOptions,
+        mut progress: impl FnMut(ExportProgress),
     ) -> Result<PathBuf> {
         if self
             .0
@@ -366,8 +455,10 @@ impl ExportControl {
             self.check()?;
             anyhow::bail!("Export control already used");
         }
-        let options = options.into();
+        progress(ExportProgress::Preparing);
+        self.check()?;
         let (info, source) = open(path)?;
+        self.check()?;
         let end_ms = end_ms.min(info.duration_ms);
         let duration = end_ms.saturating_sub(start_ms);
         let plan = options.plan(&info, duration)?;
@@ -378,16 +469,12 @@ impl ExportControl {
         let stage = Builder::new()
             .prefix(".reclip-")
             .tempdir_in(output_folder)?;
-        progress(0);
         self.check()?;
         let output = match plan {
             Plan::Copy => {
                 let output = staged_mp4(stage.path())?;
-                let copied = fs::copy(path, &output).context("Can't copy the original clip")?;
-                ensure!(
-                    copied == info.bytes,
-                    "The original clip changed during export"
-                );
+                self.copy_original(path, &output, info.bytes, &mut progress)
+                    .context("Can't copy the original clip")?;
                 output
             }
             Plan::Render(settings) => {
@@ -420,9 +507,11 @@ impl ExportControl {
                     },
                 )
                 .and_then(|output| {
+                    progress(ExportProgress::Checking);
                     self.check()?;
                     let (rendered, source) = open_expected(&output, codec)
                         .context("The encoded MP4 could not be opened")?;
+                    self.check()?;
                     check_render(&settings, &rendered, duration)?;
                     if codec.is_some() {
                         // A registered decoder can still reject this encoder's profile.
@@ -446,9 +535,48 @@ impl ExportControl {
             }
         };
         self.begin_publish()?;
+        progress(ExportProgress::Publishing);
         let file = publish(path, output_folder, output, duration == info.duration_ms)?;
-        progress(100);
+        progress(ExportProgress::Complete);
         Ok(file)
+    }
+
+    // Use bounded chunks so even a large original on a slow drive shows
+    // byte progress and can be cancelled before the whole file is copied.
+    fn copy_original(
+        &self,
+        path: &Path,
+        output: &Path,
+        size: u64,
+        mut progress: impl FnMut(ExportProgress),
+    ) -> Result<()> {
+        progress(ExportProgress::Copying(0));
+        self.check()?;
+        let mut reader = fs::File::open(path)?;
+        let mut writer = fs::OpenOptions::new().write(true).open(output)?;
+        let mut buffer = vec![0; 1024 * 1024];
+        let mut copied = 0_u64;
+        let mut last = 0;
+        loop {
+            self.check()?;
+            let count = match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err.into()),
+            };
+            copied += count as u64;
+            ensure!(copied <= size, "The original clip changed during export");
+            self.check()?;
+            writer.write_all(&buffer[..count])?;
+            let pct = (copied.saturating_mul(100) / size).min(99) as u8;
+            if pct > last {
+                progress(ExportProgress::Copying(pct));
+                last = pct;
+            }
+        }
+        ensure!(copied == size, "The original clip changed during export");
+        Ok(())
     }
 }
 
@@ -472,7 +600,9 @@ fn check_render(settings: &Encoding, rendered: &Info, duration: u64) -> Result<(
     // A truncated stream can open successfully and meet the byte limit.
     // Allow for frame rounding and AAC padding at the cut boundaries.
     // An output with bogus frame-rate metadata must not expand this window.
-    let tolerance = ((2_000.0 / settings.fps).ceil() as u64).max(80);
+    // Sparse footage may have seconds between frames. Never accept a
+    // renderer ignoring an entire multi-second trim on such an input.
+    let tolerance = ((2_000.0 / settings.fps).ceil() as u64).clamp(80, 1_000);
     ensure!(
         rendered.duration_ms.abs_diff(duration) <= tolerance,
         "The encoded clip duration does not match the selection"
@@ -492,20 +622,25 @@ fn render_staged(
     mut settings: Encoding,
     limit: Option<u64>,
     duration: u64,
-    mut progress: impl FnMut(u8),
+    mut progress: impl FnMut(ExportProgress),
     mut render: impl FnMut(&Path, &Encoding, &mut dyn FnMut(u8)) -> Result<()>,
 ) -> Result<TempPath> {
-    let mut last = 0;
     let mut retried = false;
     loop {
         let output = staged_mp4(stage)?;
-        let from = last;
-        let to = if limit.is_some() && !retried { 85 } else { 99 };
+        let mut last = 0;
+        let mut report = |percent| {
+            progress(ExportProgress::Encoding {
+                percent,
+                retry: retried,
+            })
+        };
+        report(0);
         render(&output, &settings, &mut |pct| {
-            let value = from + (u16::from(to - from) * u16::from(pct.min(100)) / 100) as u8;
-            if value > last {
-                progress(value);
-                last = value;
+            let pct = pct.min(99);
+            if pct > last {
+                report(pct);
+                last = pct;
             }
         })?;
         let Some(cap) = limit else { return Ok(output) };
@@ -568,6 +703,36 @@ mod tests {
             bytes: 36_000_000,
             audio_tracks: 1,
         }
+    }
+
+    #[test]
+    fn copying_a_large_original_can_stop_before_the_second_chunk() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("clip.mp4");
+        let mut file = fs::File::create(&input)?;
+        file.write_all(&vec![7; 4 * 1024 * 1024])?;
+        drop(file);
+        let size = input.metadata()?.len();
+        let output = staged_mp4(dir.path())?;
+        let control = ExportControl(AtomicU8::new(RUNNING));
+        let mut updates = vec![];
+        let copy = control.copy_original(&input, &output, size, |stage| {
+            updates.push(stage);
+            if stage == ExportProgress::Copying(25) {
+                assert!(control.cancel());
+            }
+        });
+        assert!(copy.is_err() && control.cancelled());
+        assert_eq!(
+            updates,
+            [ExportProgress::Copying(0), ExportProgress::Copying(25)]
+        );
+        assert_eq!(fs::metadata(&output)?.len(), size / 4);
+        assert_eq!(input.metadata()?.len(), size);
+        assert!(control.begin_publish().is_err());
+        drop(output);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
     }
 
     #[test]
@@ -955,7 +1120,7 @@ mod tests {
                 settings,
                 Some(cap),
                 src.duration_ms,
-                |pct| progress.push(pct),
+                |step| progress.push(step),
                 |dest, settings, report| {
                     assert_eq!(settings.audio_bps, 96_000);
                     attempts.push((dest.to_owned(), settings.video_bps));
@@ -976,8 +1141,24 @@ mod tests {
             assert_ne!(attempts[0].0, attempts[1].0);
             assert!(attempts[0].1 > attempts[1].1);
             assert!(!attempts[0].0.exists());
-            assert!(progress.windows(2).all(|w| w[0] < w[1]));
-            assert_eq!(progress.last(), Some(&99));
+            let expected: Vec<_> = [false, true]
+                .into_iter()
+                .flat_map(|retry| {
+                    [0, 50, 99].map(|percent| ExportProgress::Encoding { percent, retry })
+                })
+                .collect();
+            assert_eq!(progress, expected);
+            let mut overall = Vec::new();
+            progress
+                .into_iter()
+                .chain([
+                    ExportProgress::Checking,
+                    ExportProgress::Publishing,
+                    ExportProgress::Complete,
+                ])
+                .for_each(overall_progress(true, |pct| overall.push(pct)));
+            assert!(overall.windows(2).all(|w| w[0] < w[1]));
+            assert_eq!(overall.last(), Some(&100));
             if final_bytes <= cap {
                 assert_eq!(fs::metadata(result?)?.len(), cap);
             } else {

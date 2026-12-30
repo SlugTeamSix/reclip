@@ -124,6 +124,31 @@ pub fn control(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Butt
         .active(|s| s.opacity(0.78))
 }
 
+pub fn checkbox(id: &'static str, label: &'static str, checked: bool) -> Button {
+    control(id, label)
+        .role(Role::CheckBox)
+        .aria_toggled(if checked {
+            gpui::Toggled::True
+        } else {
+            gpui::Toggled::False
+        })
+        .justify_start()
+        .child(
+            row()
+                .justify_center()
+                .size(px(15.))
+                .rounded(px(3.))
+                .border_1()
+                .border_color(rgb(GUIDES))
+                .when(checked, |b| {
+                    b.bg(rgb(ACCENT))
+                        .border_color(rgb(ACCENT))
+                        .child(icon(Icon::Check, 13.).text_color(rgb(CANVAS)))
+                }),
+        )
+        .child(label)
+}
+
 pub fn action(id: impl Into<ElementId>, label: impl Into<SharedString>, primary: bool) -> Button {
     control(id, label)
         .h(px(32.))
@@ -172,6 +197,10 @@ pub enum Icon {
     OutPoint,
     Down,
     Close,
+    Minimize,
+    Maximize,
+    Restore,
+    Trash,
     Download,
     Folder,
     #[cfg(windows)]
@@ -216,6 +245,14 @@ pub fn icon(glyph: Icon, size: f32) -> Svg {
         OutPoint => stroke!(r#"<path d="M12 3h6v18h-6M14 12H3"/>"#),
         Down => stroke!(r#"<path d="m6 9 6 6 6-6"/>"#),
         Close => stroke!(r#"<path d="m6 6 12 12M6 18 18 6"/>"#),
+        Minimize => stroke!(r#"<path d="M5 12h14"/>"#),
+        Maximize => stroke!(r#"<rect x="5" y="5" width="14" height="14" rx="1"/>"#),
+        Restore => stroke!(
+            r#"<rect x="4" y="8" width="12" height="12" rx="1"/><path d="M8 8V4h12v12h-4"/>"#
+        ),
+        Trash => stroke!(
+            r#"<path d="M3 6h18M9 6V3h6v3M5 6l1 13a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2l1-13M10 10v7m4-7v7"/>"#
+        ),
         Download => stroke!(r#"<path d="M12 3v12m-5-5 5 5 5-5M3 16v3q0 2 2 2h14q2 0 2-2v-3"/>"#),
         Folder => stroke!(
             r#"<path d="M2.5 18.5v-13q0-2 2-2h5l2.5 3h7.5q2 0 2 2v10q0 2-2 2h-15q-2 0-2-2ZM3 10h18"/>"#

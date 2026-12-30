@@ -37,7 +37,7 @@ use windows::{
 };
 
 use crate::{
-    Target,
+    CaptureBorder, Event, Target,
     timing::{SECOND, Size},
 };
 
@@ -101,6 +101,7 @@ pub(super) struct Capture {
     item: GraphicsCaptureItem,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
+    requested_hide: bool,
     device: IDirect3DDevice,
     size: Size,
     wakeups: Receiver<()>,
@@ -155,6 +156,7 @@ impl Capture {
             item,
             pool,
             session,
+            requested_hide: false,
             device,
             size,
             wakeups,
@@ -170,6 +172,22 @@ impl Capture {
 
     pub fn running(&self) -> bool {
         !self.closed.load(Ordering::Acquire) && self.target.alive()
+    }
+
+    pub fn sync_border(&mut self, border: &CaptureBorder, emit: &mut impl FnMut(Event)) {
+        let hidden = border.hide_requested();
+        if self.requested_hide == hidden {
+            return;
+        }
+        // A rejected change must not stop capture, discard replay data or
+        // retry a failing COM call on every frame.
+        self.requested_hide = hidden;
+        let applied = self
+            .session
+            .SetIsBorderRequired(!hidden)
+            .and_then(|_| self.session.IsBorderRequired())
+            .is_ok_and(|required| required != hidden);
+        emit(Event::BorderChanged { hidden, applied });
     }
 
     pub fn start(&self, fps: u32) -> Result<()> {

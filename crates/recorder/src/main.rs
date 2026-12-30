@@ -27,6 +27,8 @@ enum Input {
     Command(Command),
     GalleryCommand(u32, Command),
     Started(u64, State),
+    BorderAccess(reclip_video::BorderAccess),
+    BorderChanged(u64, bool, bool),
     Audio(u64, Option<String>),
     Ended(u64, Result<()>),
     Saved(Result<PathBuf>),

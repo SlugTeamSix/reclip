@@ -206,11 +206,11 @@ impl Gallery {
                     "Show in folder",
                     Icon::Reveal,
                 )
-                .mr(px(10.))
                 .on_click(
                     cx.listener(move |app, _, _, cx| app.open_folder(Some(path.clone()), cx)),
                 ),
             )
+            .child(self.delete_button(clip, true, cx).mr(px(10.)))
         } else {
             r
         }

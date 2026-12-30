@@ -39,7 +39,17 @@ pub fn run() -> Result<()> {
         exe: "reclip.exe".into(),
     };
     let (tx, rx) = mpsc::channel();
-    let session = Session::start(1, target, &settings, tx)?;
+    let border = reclip_video::CaptureBorder::default();
+    if settings.hide_capture_border {
+        let capture = border.clone();
+        // Keep the diagnostic window pumping even if Windows prompts again.
+        let _ = thread::Builder::new()
+            .name("border-access".into())
+            .spawn(move || {
+                capture.apply(reclip_video::CaptureBorder::request_access());
+            });
+    }
+    let session = Session::start(1, target, &settings, border, tx)?;
     let started = Instant::now();
     let mut video = String::new();
     let mut audio = None;
@@ -117,8 +127,15 @@ pub fn run() -> Result<()> {
             "No sound detected. Check Windows audio output and process loopback support.".to_owned()
         })
     };
+    let longest = clip
+        .pictures
+        .windows(2)
+        .map(|pair| pair[1].pts.saturating_sub(pair[0].pts))
+        .max()
+        .unwrap_or(0);
+    let total = clip.pictures.len();
     let saving = Instant::now();
-    let path = mux::save(&clip, &settings.folder, "Reclip check", Local::now())?;
+    let path = mux::save(clip, &settings.folder, "Reclip check", Local::now())?;
     let save_ms = saving.elapsed().as_millis();
     let file = std::fs::File::open(&path)?;
     let len = file.metadata()?.len();
@@ -132,16 +149,10 @@ pub fn run() -> Result<()> {
         .context("Missing test video track")?;
     let encoding = crate::check_stats::video_summary(track)?;
     let count = track.sample_count() as usize;
-    if count != clip.pictures.len() {
+    if count != total {
         bail!("The saved test clip is missing video frames.");
     }
     let fps = count as f64 / track.duration().as_secs_f64();
-    let longest = clip
-        .pictures
-        .windows(2)
-        .map(|pair| pair[1].pts.saturating_sub(pair[0].pts))
-        .max()
-        .unwrap_or(0);
     let gap_ms = longest as f64 / 10_000.;
     let mb = len as f64 / 1_000_000.;
     let summary = format!(

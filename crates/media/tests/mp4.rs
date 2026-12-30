@@ -12,8 +12,8 @@ use std::{
 
 use anyhow::{Result, ensure};
 use reclip_media::{
-    Estimate, ExportControl, ExportOptions, Frame, Player, Quality, Snapshot, card, export,
-    optional_encoders, probe, thumbnails,
+    Estimate, ExportControl, ExportOptions, ExportProgress, Frame, Player, Quality, Snapshot, card,
+    export, optional_encoders, probe, thumbnails,
 };
 
 enum Audio {
@@ -177,12 +177,66 @@ fn preview_and_trim_mid_gop_preserve_duration_audio_and_original() -> Result<()>
         let copy = export(&path, dir.path(), 0, u64::MAX, quality, |p| {
             progress.push(p)
         })?;
-        assert_eq!(progress, [0, 100]);
+        assert_eq!(progress.first(), Some(&0));
+        assert_eq!(progress.last(), Some(&100));
+        assert!(progress.windows(2).all(|w| w[0] < w[1]));
         assert_eq!(fs::read(copy)?, original);
     }
     assert_eq!(fs::read(&path)?, original);
     assert!(export(&path, dir.path(), 900, 300, Quality::Compact, |_| {}).is_err());
     assert_eq!(fs::read_dir(dir.path())?.count(), 8);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs FFmpeg with libx264 for fixture generation"]
+fn staged_progress_distinguishes_copy_render_and_cancellation() -> Result<()> {
+    use ExportProgress::*;
+    let dir = tempfile::tempdir()?;
+    let path = fixture(dir.path(), Audio::Marker)?;
+    let original = fs::read(&path)?;
+    for (quality, cancel_at) in [
+        (Quality::Source, Some(Copying(99))),
+        (Quality::Compact, Some(Checking)),
+        (Quality::Compact, None),
+        (Quality::Source, None),
+    ] {
+        let control = ExportControl::default();
+        let mut steps = Vec::new();
+        let result =
+            control.export_with_progress(&path, dir.path(), 0, u64::MAX, quality.into(), |step| {
+                steps.push(step);
+                if Some(step) == cancel_at {
+                    assert!(control.cancel());
+                }
+                if step == Publishing {
+                    assert!(control.publishing() && !control.cancel());
+                }
+            });
+        assert_eq!(steps[0], Preparing);
+        if quality == Quality::Source {
+            assert_eq!(steps[1], Copying(0));
+            assert!(steps.contains(&Copying(99)) && !steps.contains(&Checking));
+        } else {
+            assert_eq!(
+                steps[1],
+                Encoding {
+                    percent: 0,
+                    retry: false
+                }
+            );
+            assert!(steps.contains(&Checking));
+        }
+        if let Some(step) = cancel_at {
+            assert!(result.is_err() && control.cancelled());
+            assert_eq!(steps.last(), Some(&step));
+            assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        } else {
+            assert!(result?.is_file());
+            assert!(steps.ends_with(&[Publishing, Complete]));
+        }
+        assert_eq!(fs::read(&path)?, original);
+    }
     Ok(())
 }
 

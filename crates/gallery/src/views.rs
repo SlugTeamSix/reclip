@@ -1,15 +1,15 @@
 use gpui::{
-    Context, CursorStyle, Div, FontWeight, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, Role, Window, div, img, prelude::*, px, rgb,
+    Context, Div, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ObjectFit, Role, Window,
+    div, img, prelude::*, px, rgb,
 };
 use reclip_core::{Command, State};
 
 use crate::{
     Gallery, Panel, Toast,
-    clips::caption,
     editor::{Edit, Editor},
     theme::*,
     timeline::Marker,
+    titlebar,
 };
 
 impl Gallery {
@@ -55,207 +55,6 @@ impl Gallery {
         } else {
             self.snapshot.warning.as_deref()
         }
-    }
-
-    fn header(&self, sidebar: f32, width: f32, cx: &mut Context<Self>) -> Div {
-        let (color, status) = self.status();
-        let wide = sidebar > 0.;
-        let clip = self
-            .editor
-            .as_ref()
-            .filter(|_| self.exporting.is_none())
-            .map(|e| &e.clip);
-        let video = self.editor.as_ref().and_then(|e| e.info.as_ref());
-        let saving = self.snapshot.saving;
-        row()
-            .h(px(54.))
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(rgb(BORDER))
-            .pr(px(14.))
-            .bg(rgb(PANEL))
-            .child(
-                row()
-                    .gap(px(9.))
-                    .pl(px(17.))
-                    .pr(px(12.))
-                    .h_full()
-                    .when(wide, |b| {
-                        b.w(px(sidebar))
-                            .flex_shrink_0()
-                            .border_r_1()
-                            .border_color(rgb(BORDER))
-                    })
-                    .child(icon(Icon::Logo, 26.))
-                    .child(
-                        title("Reclip")
-                            .text_size(px(18.))
-                            .font_weight(FontWeight::BOLD),
-                    )
-                    .when(wide, |r| {
-                        r.child(spacer()).child(
-                            small(
-                                "browse-library",
-                                "Expand clip library (Ctrl+L)",
-                                Icon::Expand,
-                            )
-                            .on_click(cx.listener(|app, _, w, cx| {
-                                app.change_panel(Some(Panel::Library), w, cx)
-                            })),
-                        )
-                    }),
-            )
-            .when(!wide, |r| {
-                r.child(
-                    control("library", "Browse clips (Ctrl+L)")
-                        .h(px(32.))
-                        .px(px(9.))
-                        .hover(|s| s.bg(rgb(HOVER)))
-                        .child("Clips")
-                        .child(icon(Icon::Down, 14.).text_color(rgb(MUTED)))
-                        .on_click(cx.listener(|app, _, w, cx| {
-                            app.change_panel(Some(Panel::Library), w, cx)
-                        })),
-                )
-            })
-            .child(
-                row()
-                    .min_w(px(0.))
-                    .flex_1()
-                    .pl(px(18.))
-                    .pr(px(10.))
-                    .gap(px(12.))
-                    .when_some(self.exporting.as_ref(), |r, task| {
-                        let stopping = task.control.cancelled();
-                        let finishing = task.control.publishing();
-                        let status = if stopping {
-                            "Cancelling…".to_owned()
-                        } else if finishing {
-                            "Finishing…".to_owned()
-                        } else {
-                            format!("Exporting {}%", task.percent)
-                        };
-                        r.child(title(status).whitespace_nowrap().flex_shrink_0())
-                            .when(wide, |r| {
-                                r.child(muted(task.name.clone()).truncate().min_w(px(0.)))
-                            })
-                            .when(!stopping && !finishing, |r| {
-                                r.child(
-                                    action("cancel-export", "Cancel export", false)
-                                        .h(px(30.))
-                                        .px(px(10.))
-                                        .child("Cancel")
-                                        .tooltip(hint(format!("Cancel export of {}", task.name)))
-                                        .on_click(cx.listener(|app, _, _, cx| {
-                                            if let Some(task) = &app.exporting {
-                                                task.control.cancel();
-                                                cx.notify();
-                                            }
-                                        })),
-                                )
-                            })
-                    })
-                    .when_some(clip, |r, clip| {
-                        r.child(
-                            title(caption(&clip.name).0.to_owned())
-                                .min_w(px(0.))
-                                .truncate()
-                                .id("clip-name")
-                                .tooltip(hint(clip.name.clone())),
-                        )
-                    })
-                    .when(
-                        wide && width - sidebar >= 766. && self.exporting.is_none(),
-                        |r| {
-                            r.when_some(video, |r, v| {
-                                r.child(
-                                    muted(format!(
-                                        "{} × {}   ·   {:.0} fps{}",
-                                        v.width,
-                                        v.height,
-                                        v.fps,
-                                        if v.has_audio() { "" } else { "   ·   Silent" }
-                                    ))
-                                    .text_size(px(12.))
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap(),
-                                )
-                            })
-                        },
-                    ),
-            )
-            .child(
-                control("status", status.clone())
-                    .h(px(32.))
-                    .px(px(9.))
-                    .mr(px(6.))
-                    .max_w(px(if width - sidebar >= 766. {
-                        229.
-                    } else if self.exporting.is_some() {
-                        154.
-                    } else {
-                        180.
-                    }))
-                    .text_color(rgb(MUTED))
-                    .hover(|s| s.bg(rgb(HOVER)))
-                    .tooltip(hint(format!("{status} · Recording settings")))
-                    .child(dot(color))
-                    .child(div().min_w(px(0.)).truncate().child(status))
-                    .on_click(cx.listener(|app, _, w, cx| {
-                        let panel = if matches!(app.snapshot.state, State::Idle)
-                            && !app.detecting_games()
-                        {
-                            Panel::Windows
-                        } else {
-                            Panel::Recorder
-                        };
-                        app.change_panel(Some(panel), w, cx)
-                    })),
-            )
-            .child(
-                action(
-                    "save",
-                    "Save replay",
-                    self.can_save() && self.editor.is_none(),
-                )
-                .gap(px(9.))
-                .px(px(10.))
-                .when(!self.can_save(), |b| {
-                    b.opacity(0.54).tab_stop(false).cursor(CursorStyle::Arrow)
-                })
-                .when(self.can_save(), |b| {
-                    b.on_click(cx.listener(|app, _, _, cx| app.send(Command::Save, cx)))
-                })
-                .tooltip(hint(format!(
-                    "Save up to {} seconds of buffered video",
-                    self.snapshot.settings.buffer_seconds
-                )))
-                .child(if saving {
-                    "Saving…"
-                } else if wide {
-                    "Save replay"
-                } else {
-                    "Save"
-                })
-                .when_some(self.snapshot.visible_key(), |b, key| {
-                    b.child(
-                        mono(key)
-                            .text_size(px(11.))
-                            .line_height(px(17.))
-                            .px(px(4.))
-                            .rounded(px(3.))
-                            .border_1()
-                            .border_color(rgb(0x666666)),
-                    )
-                }),
-            )
-            .child(
-                small("settings", "Recording settings (Ctrl+,)", Icon::Settings)
-                    .ml(px(9.))
-                    .on_click(
-                        cx.listener(|app, _, w, cx| app.change_panel(Some(Panel::Recorder), w, cx)),
-                    ),
-            )
     }
 
     fn preview(&self, editor: &Editor, cx: &mut Context<Self>) -> Div {
@@ -339,7 +138,9 @@ impl Gallery {
             .snapshot
             .visible_key()
             .map_or_else(|| "choose Save replay".into(), |key| format!("press {key}"));
-        let (heading, explanation, label) = if self.snapshot.saving {
+        let (heading, explanation, label) = if self.snapshot.save_queued {
+            ("Saving two replays…", String::new(), "")
+        } else if self.snapshot.saving {
             ("Saving replay…", String::new(), "")
         } else if busy {
             ("Opening clips…", String::new(), "")
@@ -438,7 +239,10 @@ impl Gallery {
                                 .mt(px(22.))
                                 .gap(px(9.))
                                 .child(action("first-clip", label, true).child(label).on_click(
-                                    cx.listener(|app, _, w, cx| {
+                                    cx.listener(|app, event: &gpui::ClickEvent, w, cx| {
+                                        if event.click_count() != 1 {
+                                            return;
+                                        }
                                         if app.library_error.is_some() {
                                             app.pick_path(false, cx);
                                         } else if app.can_save() {
@@ -513,7 +317,7 @@ impl Gallery {
         row()
             .absolute()
             .top(px(if self.panel.is_some() {
-                8.
+                titlebar::HEIGHT + 6.
             } else if self.warning().is_some() {
                 102.
             } else {
@@ -664,6 +468,11 @@ impl Gallery {
                 return;
             }
             match key {
+                "delete" if !mods.shift => {
+                    if let Some(editor) = &self.editor {
+                        self.ask_delete(editor.clip.clone(), window, cx);
+                    }
+                }
                 "f1" => self.change_panel(Some(Panel::Shortcuts), window, cx),
                 "f5" => self.scan(cx),
                 "space" => self.edit(Edit::Play, cx),
@@ -696,7 +505,7 @@ impl Render for Gallery {
             self.sidebar_visible = sidebar > 0.;
             self.request_previews(cx);
         }
-        let mut content = column().size_full().child(self.header(sidebar, width, cx));
+        let mut content = column().relative().flex_1().min_h(px(0.));
         if let Some(message) = self.warning()
             && (self.library_error.is_none() || self.editor.is_some())
         {
@@ -706,6 +515,16 @@ impl Render for Gallery {
             Some(editor) => content.child(self.clips_view(editor, sidebar, compact, cx)),
             None => content.child(self.empty(compact, cx)),
         };
+        // Keep the active job reachable even if a rescan, a folder change
+        // or a preview error removes the timeline.
+        if let Some(task) = &self.exporting
+            && self
+                .editor
+                .as_ref()
+                .is_none_or(|e| e.info.is_none() || e.error.is_some())
+        {
+            content = content.child(self.export_progress(task, compact, cx).px(px(16.)));
+        }
         column()
             .id("reclip")
             .role(Role::Application)
@@ -727,13 +546,14 @@ impl Render for Gallery {
             .on_key_down(cx.listener(Self::frame_keys))
             .capture_any_mouse_up(cx.listener(Self::finish_drag))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::finish_drag))
-            .child(content)
-            .when_some(self.panel, |r, panel| {
-                r.child(self.panel_view(panel, viewport.height.into(), cx))
-            })
-            .when_some(self.toast.as_ref(), |r, toast| {
-                r.child(self.notice(toast, sidebar, cx))
-            })
+            .child(self.header(sidebar, width, window, cx))
+            .child(content.when_some(self.panel, |r, panel| {
+                r.child(self.panel_view(panel, f32::from(viewport.height) - titlebar::HEIGHT, cx))
+            }))
+            .when_some(
+                self.toast.as_ref().filter(|_| self.deletion.is_none()),
+                |r, toast| r.child(self.notice(toast, sidebar, cx)),
+            )
             .when_some(self.drag.as_ref(), |r, drag| {
                 r.child(
                     div()

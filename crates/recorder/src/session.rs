@@ -6,7 +6,7 @@ use crate::{
 use anyhow::{Result, anyhow};
 use parking_lot::Mutex;
 use reclip_core::{Audio, GameWindow, Quality, Settings, State};
-use reclip_video::{EncoderSettings, Event, Target};
+use reclip_video::{CaptureBorder, EncoderSettings, Event, Target};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
@@ -39,6 +39,7 @@ impl Session {
         id: u64,
         window: GameWindow,
         settings: &Settings,
+        border: CaptureBorder,
         tx: Sender<Input>,
     ) -> Result<Self> {
         let target = Target {
@@ -69,6 +70,9 @@ impl Session {
                         return;
                     }
                     match event {
+                        Event::BorderChanged { hidden, applied } => {
+                            let _ = control.send(Input::BorderChanged(id, hidden, applied));
+                        }
                         Event::Started {
                             encoder,
                             hardware,
@@ -116,7 +120,7 @@ impl Session {
                     }
                 };
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    reclip_video::run(target, profile, flag.clone(), handler)
+                    reclip_video::run(target, profile, flag.clone(), border, handler)
                 }))
                 .unwrap_or_else(|_| Err(anyhow!("Video capture stopped unexpectedly")));
                 flag.store(true, Ordering::Release);

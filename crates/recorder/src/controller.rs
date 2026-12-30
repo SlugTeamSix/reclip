@@ -10,8 +10,10 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{DateTime, Local};
 use reclip_core::{
-    Command, GameWindow, MAX_SECONDS, MIN_SECONDS, Settings, Snapshot, State, library,
+    BorderStatus, Command, GameWindow, MAX_SECONDS, MIN_SECONDS, Settings, Snapshot, State, library,
 };
+
+use reclip_video::{BorderAccess, CaptureBorder};
 
 use crate::{
     Input,
@@ -23,6 +25,10 @@ use crate::{
     selection::{self, Desktop},
     session::Session,
 };
+
+// One write in progress and one queued snapshot. Count the active job
+// as well as the channel, even if the writer hasn't woken up yet.
+pub const MAX_PENDING_SAVES: usize = 2;
 
 struct Save {
     clip: Clip,
@@ -90,6 +96,7 @@ struct Controller {
     sent: Option<Snapshot>,
     config_path: PathBuf,
     state: Snapshot,
+    border: CaptureBorder,
     paused: bool,
     manual: Option<GameWindow>,
     desktop: Desktop,
@@ -120,7 +127,7 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
     if let Err(error) = config::check_folder(&pref.settings.folder) {
         settings_issue = Some(error.to_string());
     }
-    let (writer, requests) = mpsc::sync_channel::<Save>(1);
+    let (writer, requests) = mpsc::sync_channel::<Save>(MAX_PENDING_SAVES);
     let sender = tx.clone();
     let worker = thread::Builder::new()
         .name("mp4-writer".into())
@@ -128,7 +135,7 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
             platform::writer_priority();
             for job in requests {
                 let result = std::panic::catch_unwind(|| {
-                    mux::save(&job.clip, &job.folder, &job.game, job.when)
+                    mux::save(job.clip, &job.folder, &job.game, job.when)
                 })
                 .unwrap_or_else(|_| Err(anyhow!("The MP4 writer stopped unexpectedly")));
                 let _ = sender.send(Input::Saved(result));
@@ -146,6 +153,7 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
             settings: pref.settings,
             ..Default::default()
         },
+        border: CaptureBorder::default(),
         paused: pref.paused,
         manual: None,
         desktop: Desktop::default(),
@@ -162,6 +170,11 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
     };
     if !background {
         app.open()?;
+    }
+    // Persist only the user's preference. A new process must obtain its
+    // own permission. Never ask on a default installation.
+    if app.state.settings.hide_capture_border && app.request_border_access().is_err() {
+        app.border_result(BorderAccess::Unavailable);
     }
     app.tick();
     app.publish();
@@ -301,6 +314,7 @@ impl Controller {
         }
         self.state.manual = self.manual.is_some();
         self.state.saving = self.saves > 0;
+        self.state.save_queued = self.saves >= MAX_PENDING_SAVES;
         let (buffered_ms, stale) = self.session.as_ref().map_or((0, false), |session| {
             let mut replay = session.replay.lock();
             let expired = replay.take_stale();
@@ -315,7 +329,7 @@ impl Controller {
             &self.state.state,
             self.state.settings.save_key,
             self.state.buffered_ms > 0,
-            self.state.saving,
+            self.saves,
         );
         let hotkey_issue = self.state.shortcut_conflict().then(|| {
             format!(
@@ -397,6 +411,23 @@ impl Controller {
             {
                 self.command(cmd)?
             }
+            Input::BorderAccess(access) if self.state.border == BorderStatus::Requesting => {
+                self.border_result(access);
+            }
+            Input::BorderChanged(id, hidden, applied)
+                if self.active(id)
+                    && matches!(
+                        self.state.border,
+                        BorderStatus::Normal | BorderStatus::ChangeFailed
+                    )
+                    && hidden == self.border.hide_requested() =>
+            {
+                self.state.border = if applied {
+                    BorderStatus::Normal
+                } else {
+                    BorderStatus::ChangeFailed
+                };
+            }
             Input::Started(id, state) if self.active(id) => {
                 if let State::Recording {
                     hardware: false, ..
@@ -454,6 +485,12 @@ impl Controller {
     }
 
     fn save(&mut self) -> Result<()> {
+        // Reject a third press before locking the live buffer or copying
+        // thousands of packet handles. Only this controller enqueues jobs.
+        ensure!(
+            self.saves < MAX_PENDING_SAVES,
+            "Two clips are already saving. Please try again."
+        );
         let session = self
             .session
             .as_ref()
@@ -471,13 +508,52 @@ impl Controller {
         };
         self.writer
             .try_send(job)
-            .map_err(|_| anyhow!("Two clips are already saving. Please try again."))?;
+            .map_err(|_| anyhow!("The MP4 writer is unavailable"))?;
         self.saves += 1;
         Ok(())
     }
 
+    fn request_border_access(&mut self) -> Result<()> {
+        let tx = self.tx.clone();
+        thread::Builder::new()
+            .name("border-access".into())
+            .spawn(move || {
+                let access = CaptureBorder::request_access();
+                let _ = tx.send(Input::BorderAccess(access));
+            })?;
+        self.state.border = BorderStatus::Requesting;
+        Ok(())
+    }
+
+    fn border_result(&mut self, access: BorderAccess) {
+        self.state.border = match access {
+            BorderAccess::Allowed => BorderStatus::Normal,
+            BorderAccess::Denied => BorderStatus::Denied,
+            BorderAccess::Restricted => BorderStatus::Restricted,
+            BorderAccess::Unavailable => BorderStatus::Unavailable,
+        };
+        self.border.apply(access);
+        if self.state.settings.hide_capture_border != self.border.hide_requested() {
+            self.state.settings.hide_capture_border = self.border.hide_requested();
+            self.store_preferences();
+        }
+    }
+
+    fn store_preferences(&mut self) {
+        let pref = Preferences {
+            paused: self.paused,
+            settings: self.state.settings.clone(),
+        };
+        if let Err(error) = config::store(&self.config_path, &pref) {
+            self.settings_issue = Some(format!("Changes are temporary. {error}"));
+        }
+    }
+
     fn command(&mut self, command: Command) -> Result<()> {
-        let key_only = matches!(command, Command::SetSaveKey(_));
+        let in_place = matches!(
+            command,
+            Command::SetSaveKey(_) | Command::SetHideCaptureBorder(_)
+        );
         let old = self.state.settings.clone();
         let was_paused = self.paused;
         let settings = &mut self.state.settings;
@@ -509,6 +585,21 @@ impl Controller {
             }
             Command::SetAuto(enabled) => settings.auto = enabled,
             Command::SetSaveKey(key) => settings.save_key = key,
+            Command::SetHideCaptureBorder(hide) => {
+                if self.state.border == BorderStatus::Requesting {
+                    return Ok(());
+                }
+                if hide {
+                    return if self.border.hide_requested() {
+                        Ok(())
+                    } else {
+                        self.request_border_access()
+                    };
+                }
+                self.border.show();
+                settings.hide_capture_border = false;
+                self.state.border = BorderStatus::Normal;
+            }
             Command::SetAudio(audio) => {
                 settings.audio = audio;
                 self.retry = None;
@@ -548,25 +639,23 @@ impl Controller {
             Command::Refresh => {}
         }
         if self.state.settings != old || was_paused != self.paused {
-            let pref = Preferences {
-                paused: self.paused,
-                settings: self.state.settings.clone(),
-            };
-            if let Err(error) = config::store(&self.config_path, &pref) {
-                self.settings_issue = Some(format!("Changes are temporary. {error}"));
-            } else if was_paused && !self.paused {
+            if was_paused && !self.paused {
                 self.settings_issue = None;
             }
+            self.store_preferences();
         }
-        // A shortcut change needs only the next tray publication. Leave the
-        // capture session and any game selection completely undisturbed.
-        if !key_only {
+        // Shortcut and border preferences must not change the selected window
+        // or restart its encoder and clear the replay.
+        if !in_place {
             self.tick();
         }
         Ok(())
     }
 
     fn stop_session(&mut self) {
+        if self.state.border == BorderStatus::ChangeFailed {
+            self.state.border = BorderStatus::Normal;
+        }
         if let Some(mut session) = self.session.take() {
             session.cancel();
             self.stopping = Some(session);
@@ -659,7 +748,13 @@ impl Controller {
             return;
         }
         self.next_id += 1;
-        match Session::start(self.next_id, window, &self.state.settings, self.tx.clone()) {
+        match Session::start(
+            self.next_id,
+            window,
+            &self.state.settings,
+            self.border.clone(),
+            self.tx.clone(),
+        ) {
             Ok(session) => self.session = Some(session),
             Err(error) => {
                 self.state.state = State::Error {

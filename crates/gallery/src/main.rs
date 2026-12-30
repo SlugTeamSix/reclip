@@ -3,19 +3,21 @@
 #[cfg(windows)]
 mod clipboard;
 mod clips;
+mod delete;
 mod editor;
+mod export;
 mod panels;
 mod presets;
 mod sliders;
 mod theme;
 mod timeline;
+mod titlebar;
 mod views;
 mod workers;
 
 use std::{
     ops::Range,
     path::{Path, PathBuf},
-    sync::Arc,
     time::Duration,
 };
 
@@ -25,14 +27,15 @@ use gpui::{
     UniformListScrollHandle, Window, WindowBounds, WindowOptions, prelude::*, px, size,
 };
 use reclip_core::{
-    Command, Snapshot, State,
+    Command, Snapshot,
     library::{self, Clip},
 };
-use reclip_media::{ExportControl, ExportOptions, Quality};
+use reclip_media::{ExportOptions, Quality};
 
 use editor::Editor;
+use export::ActiveExport;
 use sliders::Drag;
-use workers::{Export, Previews, Request};
+use workers::{Previews, Request};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel {
@@ -42,12 +45,7 @@ enum Panel {
     Windows,
     Shortcuts,
     Export,
-}
-
-struct ActiveExport {
-    name: String,
-    control: Arc<ExportControl>,
-    percent: u8,
+    Delete,
 }
 
 struct Toast {
@@ -92,7 +90,8 @@ struct Gallery {
     export_options: ExportOptions,
     encoders: presets::Encoders,
     exporting: Option<ActiveExport>,
-    close_after_export: bool,
+    deletion: Option<delete::Deletion>,
+    close_when_idle: bool,
     toast: Option<Toast>,
 }
 
@@ -118,15 +117,7 @@ impl Gallery {
         .detach();
         let view = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
-            view.update(cx, |app, cx| {
-                if app.exporting.is_some() {
-                    app.close_after_export = true;
-                    app.show("Finishing the export before closing…", None, false, cx);
-                    return false;
-                }
-                true
-            })
-            .unwrap_or(true)
+            view.update(cx, Self::may_close).unwrap_or(true)
         });
         cx.observe_window_visibility(window, |app, visibility, _, cx| {
             let visible = visibility.is_visible();
@@ -134,6 +125,7 @@ impl Gallery {
                 app.pause_playback();
             }
             app.previews.set_visible(visible);
+            app.set_export_clock(visible, cx);
             if app.panel == Some(Panel::Windows) {
                 app.send(Command::WatchWindows(visible), cx);
             }
@@ -147,11 +139,11 @@ impl Gallery {
                 }
             }
             // The recorder closed its end of the pipe. Don't leave an orphan
-            // editor around, but allow an in-progress export to finish.
+            // editor around, but allow a pending file operation to finish.
             let _ = view.update(cx, |app, cx| {
                 app.connected = false;
-                if app.exporting.is_some() {
-                    app.close_after_export = true;
+                if app.exporting.is_some() || app.deleting() {
+                    app.close_when_idle = true;
                 } else {
                     cx.quit();
                 }
@@ -202,7 +194,8 @@ impl Gallery {
             export_options: Quality::Source.into(),
             encoders: presets::Encoders::Unknown,
             exporting: None,
-            close_after_export: false,
+            deletion: None,
+            close_when_idle: false,
             toast: None,
         }
     }
@@ -247,10 +240,22 @@ impl Gallery {
         }
     }
 
+    fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.deleting() {
+            self.close_when_idle = true;
+            cx.notify();
+            return false;
+        }
+        if self.exporting.is_some() {
+            self.close_when_idle = true;
+            self.show("Finishing the export before closing…", None, false, cx);
+            return false;
+        }
+        true
+    }
+
     fn can_save(&self) -> bool {
-        matches!(self.snapshot.state, State::Recording { .. })
-            && self.snapshot.buffered_ms > 0
-            && !self.snapshot.saving
+        self.connected && self.snapshot.can_save()
     }
 
     fn show(
@@ -279,7 +284,18 @@ impl Gallery {
         cx.notify();
     }
 
-    fn change_panel(&mut self, panel: Option<Panel>, window: &mut Window, cx: &mut Context<Self>) {
+    fn change_panel(
+        &mut self,
+        mut panel: Option<Panel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.deleting() {
+            return;
+        }
+        if self.panel == Some(Panel::Delete) && self.deletion.is_some() {
+            panel = self.cancel_delete();
+        }
         if panel.is_some() {
             self.pause_playback();
             window.focus(&self.panel_focus, cx);
@@ -308,6 +324,7 @@ impl Gallery {
 
     #[cfg(windows)]
     fn recording_check(&mut self, cx: &mut Context<Self>) {
+        use reclip_core::State;
         use std::process::Stdio;
         if self.checking || !matches!(self.snapshot.state, State::Idle | State::Paused) {
             return;
@@ -347,6 +364,9 @@ impl Gallery {
     }
 
     fn scan(&mut self, cx: &mut Context<Self>) {
+        if self.deleting() {
+            return; // Always rescan after the shell returns.
+        }
         if self.scanning {
             self.refresh_queued = true;
             return;
@@ -360,6 +380,10 @@ impl Gallery {
             let result = task.await;
             let _ = view.update(cx, |app, cx| {
                 app.scanning = false;
+                if app.deleting() {
+                    app.refresh_queued = false;
+                    return;
+                }
                 if std::mem::take(&mut app.refresh_queued) {
                     app.scan(cx);
                     return;
@@ -443,6 +467,9 @@ impl Gallery {
             0..0
         };
         requests.extend(visible.filter_map(|i| self.clips.get(i).cloned().map(Request::Card)));
+        if let Some(target) = self.deletion_target() {
+            requests.retain(|r| r.clip() != target);
+        }
         self.previews.request(requests, cx);
     }
 
@@ -460,130 +487,6 @@ impl Gallery {
                     app.show(format!("Can't open the folder. {err}"), None, true, cx)
                 });
             }
-        })
-        .detach();
-    }
-
-    fn export(&mut self, copy: bool, cx: &mut Context<Self>) {
-        let Some(editor) = &self.editor else { return };
-        if self.exporting.is_some()
-            || self.drag.is_some()
-            || editor.trim.length() == 0
-            || editor.error.is_some()
-        {
-            return;
-        }
-        let Some(info) = &editor.info else { return };
-        if self
-            .export_options
-            .estimate(info, editor.trim.start, editor.trim.end)
-            .is_none()
-        {
-            self.show(
-                "Shorten the selection or choose a larger file size.",
-                None,
-                true,
-                cx,
-            );
-            return;
-        }
-        #[cfg(windows)]
-        let clipboard = copy.then(clipboard::sequence);
-        #[cfg(not(windows))]
-        let _ = copy;
-        let control = Arc::new(ExportControl::default());
-        let updates = match workers::export_clip(
-            editor.clip.clone(),
-            self.snapshot.settings.folder.clone(),
-            editor.trim.start,
-            editor.trim.end,
-            self.export_options,
-            control.clone(),
-        ) {
-            Ok(updates) => updates,
-            Err(err) => {
-                self.show(format!("Can't start the export. {err}"), None, true, cx);
-                return;
-            }
-        };
-        self.exporting = Some(ActiveExport {
-            name: clips::caption(&editor.clip.name).0.to_owned(),
-            control,
-            percent: 0,
-        });
-        self.pause_playback();
-        cx.notify();
-        cx.spawn(async move |view, cx| {
-            let result = loop {
-                match updates.recv().await {
-                    Ok(Export::Progress(value)) => {
-                        let _ = view.update(cx, |app, cx| {
-                            if let Some(task) = &mut app.exporting {
-                                task.percent = value;
-                                cx.notify();
-                            }
-                        });
-                    }
-                    Ok(Export::Cancelled) => {
-                        let _ = view.update(cx, |app, cx| {
-                            app.exporting = None;
-                            if app.close_after_export {
-                                cx.quit();
-                            } else {
-                                app.show("Export cancelled", None, false, cx);
-                            }
-                        });
-                        return;
-                    }
-                    Ok(Export::Done(result)) => break result,
-                    Err(_) => break Err("The export stopped unexpectedly.".to_string()),
-                }
-            };
-            // Keep the gallery alive through an explicitly requested copy.
-            // The worker only ever sees the newly published MP4.
-            #[cfg(windows)]
-            let copied = match (clipboard, &result) {
-                (Some(sequence), Ok((path, _))) => {
-                    // Done may have replaced the final progress update in the
-                    // queue. Hide Cancel while waiting for the shell.
-                    let _ = view.update(cx, |_, cx| cx.notify());
-                    Some(clipboard::copy_path(path.clone(), Some(sequence)).await)
-                }
-                _ => None,
-            };
-            #[cfg(not(windows))]
-            let copied: Option<Result<(), String>> = None;
-            let copy_failed = matches!(copied, Some(Err(_)));
-            let _ = view.update(cx, |app, cx| {
-                app.exporting = None;
-                if app.close_after_export && ((result.is_ok() && !copy_failed) || !app.connected) {
-                    if let Err(reason) = &result {
-                        // The recorder has already quit. A toast would vanish
-                        // before the user could see why the export failed.
-                        report(&format!("Could not export the MP4.\n\n{reason}"));
-                    } else if let Some(Err(reason)) = &copied {
-                        report(&format!("MP4 exported.\n\n{reason}"));
-                    }
-                    cx.quit();
-                    return;
-                }
-                app.close_after_export = false;
-                match result {
-                    Ok((path, bytes)) => {
-                        let mut message = match copied {
-                            Some(Ok(())) => "MP4 copied. Paste with Ctrl+V.".to_owned(),
-                            Some(Err(reason)) => format!("MP4 exported. {reason}"),
-                            None => "MP4 exported".to_owned(),
-                        };
-                        if let Some(size) = bytes {
-                            message.push_str(&format!(" · {}", timeline::file_size(size)));
-                        }
-                        app.show(message, Some(path), copy_failed, cx);
-                        app.scan(cx);
-                    }
-                    Err(reason) => app.show(reason, None, true, cx),
-                }
-            });
         })
         .detach();
     }
@@ -682,6 +585,7 @@ fn start() -> Result<(), String> {
             WindowOptions {
                 titlebar: Some(TitlebarOptions {
                     title: Some("Reclip".into()),
+                    appears_transparent: titlebar::CUSTOM,
                     ..Default::default()
                 }),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

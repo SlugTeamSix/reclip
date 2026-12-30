@@ -150,7 +150,7 @@ impl Gallery {
             .gap(px(8.))
             .pl(px(24.))
             .pr(px(14.))
-            .h(px(if compact { 48. } else { 58. }))
+            .h(px(if compact { 44. } else { 58. }))
             .child(title(heading).text_size(px(20.)))
             .when(library, |r| r.child(muted(self.clips.len().to_string())))
             .child(spacer())
@@ -210,6 +210,7 @@ impl Gallery {
             Panel::Windows => self.windows(cx).into_any_element(),
             Panel::Library => self.library(cx).into_any_element(),
             Panel::Export => return self.export_menu(cx),
+            Panel::Delete => return self.delete_dialog(cx),
         };
         row()
             .absolute()
@@ -233,9 +234,8 @@ impl Gallery {
                     .aria_label(heading)
                     .occlude()
                     .w(px(if library { 654. } else { 620. }))
-                    .h(px(
-                        (height - 40.).clamp(320., if library { 704. } else { 592. })
-                    ))
+                    .h(px((height - if compact { 16. } else { 40. })
+                        .clamp(320., if library { 704. } else { 634. })))
                     .rounded(px(10.))
                     .bg(rgb(PANEL))
                     .border_1()
@@ -344,6 +344,7 @@ impl Gallery {
                             ("Export MP4", "Ctrl+E"),
                             #[cfg(windows)]
                             ("Export and copy", "Ctrl+Shift+E"),
+                            ("Delete clip", "Delete"),
                             ("Clip library", "Ctrl+L"),
                             ("Clips folder", "Ctrl+O"),
                             ("Refresh list", "F5"),
@@ -527,8 +528,8 @@ impl Gallery {
         };
         let warning = self.warning();
         let gap = match (compact, warning.is_some()) {
-            (true, true) => 5.,
-            (true, false) => 9.,
+            (true, true) => 3.,
+            (true, false) => 3.,
             (false, true) => 13.,
             (false, false) => 18.,
         };
@@ -539,7 +540,7 @@ impl Gallery {
             .overflow_y_scroll()
             .gap(px(gap))
             .px(px(24.))
-            .py(px(if compact { 9. } else { 21. }))
+            .py(px(if compact { 6. } else { 21. }))
             .child(status)
             .when_some(warning, |c, text| {
                 c.child(
@@ -568,6 +569,7 @@ impl Gallery {
                     .child(audio)
                     .child(muted(audio_hint).text_size(px(12.))),
             )
+            .when(cfg!(windows), |c| c.child(self.border_control(cx)))
             .child(rule())
             .child(
                 column()
@@ -579,6 +581,45 @@ impl Gallery {
                     muted("The gallery shows the new folder. Existing clips stay where they are.")
                         .text_size(px(12.)))
                     }),
+            )
+    }
+
+    fn border_control(&self, cx: &mut Context<Self>) -> Div {
+        use reclip_core::BorderStatus::*;
+        let hidden = self.snapshot.settings.hide_capture_border;
+        let status = self.snapshot.border;
+        let (message, color) = match status {
+            Normal if hidden => ("Windows may still show the border.", MUTED),
+            Normal => ("Requires permission from Windows.", MUTED),
+            Requesting => ("Waiting for Windows…", MUTED),
+            Denied => ("Permission denied in Windows.", ALERT),
+            Restricted => ("Blocked by Windows or your organization.", ALERT),
+            Unavailable => ("Windows couldn’t grant access.", ALERT),
+            ChangeFailed => ("Change failed for this recording.", ALERT),
+        };
+        row()
+            .flex_shrink_0()
+            .gap(px(12.))
+            .child(
+                checkbox("hide-border", "Hide capture border", hidden)
+                    .h(px(28.))
+                    .hover(|s| s.text_color(rgb(MUTED)))
+                    .tooltip(hint("Ask Windows to hide the yellow outline. Another recorder or a work policy may require it. Changing this keeps the replay buffer."))
+                    .when(status == Requesting, |b| b.opacity(0.6).tab_stop(false))
+                    .when(status != Requesting, |b| b.on_click(cx.listener(move |app, _, _, cx| {
+                        app.send(Command::SetHideCaptureBorder(!hidden), cx)
+                    }))),
+            )
+            .child(muted(message).text_size(px(12.)).text_color(rgb(color)).truncate().min_w(px(0.)))
+            .child(spacer())
+            .child(
+                control("border-settings", "Open Windows screenshot border settings")
+                    .h(px(28.)).px(px(6.)).text_size(px(12.))
+                    .hover(|s| s.bg(rgb(HOVER)))
+                    .tooltip(hint("Privacy & security → Screenshot borders"))
+                    .child("Windows settings")
+                    .child(icon(Icon::Reveal, 14.).text_color(rgb(MUTED)))
+                    .on_click(|_, _, cx| cx.open_url("ms-settings:privacy-graphicscapturewithoutborder")),
             )
     }
 

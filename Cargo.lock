@@ -4104,6 +4104,8 @@ dependencies = [
  "directories",
  "serde",
  "tempfile",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -4116,6 +4118,7 @@ dependencies = [
  "gpui_platform",
  "gpui_platform_windows",
  "image",
+ "raw-window-handle",
  "reclip-core",
  "reclip-media",
  "serde_json",

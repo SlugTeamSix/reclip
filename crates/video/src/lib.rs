@@ -2,7 +2,10 @@
 //! The replay buffer receives owned H.264 access units on the same QPC clock as
 //! WASAPI, so the encoder can run ahead without copying frame pixels to the UI.
 
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use anyhow::{Result, ensure};
 
@@ -30,8 +33,48 @@ pub struct EncoderSettings {
     pub bitrate: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BorderAccess {
+    Allowed,
+    Denied,
+    Restricted,
+    Unavailable,
+}
+
+/// A fresh recorder starts with the standard Windows capture indicator.
+/// Only an explicit Windows grant can set the shared flag. The session
+/// reads it when starting or when changing the preference during capture.
+#[derive(Default, Clone)]
+pub struct CaptureBorder(Arc<AtomicBool>);
+
+impl CaptureBorder {
+    /// May wait for Windows consent. Call on a separate, non-capture thread.
+    pub fn request_access() -> BorderAccess {
+        #[cfg(windows)]
+        let access = win::request_borderless().unwrap_or(BorderAccess::Unavailable);
+        #[cfg(not(windows))]
+        let access = BorderAccess::Unavailable;
+        access
+    }
+
+    pub fn apply(&self, access: BorderAccess) {
+        self.0
+            .store(access == BorderAccess::Allowed, Ordering::Release);
+    }
+
+    pub fn show(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+
+    pub fn hide_requested(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 #[derive(Debug)]
 pub enum Event {
+    /// This is the session's request, not proof of what Windows displayed.
+    BorderChanged { hidden: bool, applied: bool },
     /// Discard packets from any previous stream, including after encoder fallback.
     Started {
         encoder: String,
@@ -57,6 +100,7 @@ pub fn run(
     target: Target,
     settings: EncoderSettings,
     stop: Arc<AtomicBool>,
+    border: CaptureBorder,
     event: impl FnMut(Event) + Send + 'static,
 ) -> Result<()> {
     ensure!(target.hwnd != 0 && target.pid != 0, "Select a game window");
@@ -72,11 +116,37 @@ pub fn run(
 
     #[cfg(windows)]
     {
-        win::run(target, settings, stop, event)
+        win::run(target, settings, stop, border, event)
     }
     #[cfg(not(windows))]
     {
-        let _ = (stop, event);
+        let _ = (stop, border, event);
         anyhow::bail!("Window capture requires Windows")
+    }
+}
+
+#[cfg(test)]
+mod border_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_grant_can_change_a_running_capture_to_borderless() {
+        let recorder = CaptureBorder::default();
+        let session = recorder.clone();
+        assert!(!session.hide_requested());
+        for decision in [
+            BorderAccess::Denied,
+            BorderAccess::Restricted,
+            BorderAccess::Unavailable,
+        ] {
+            recorder.apply(BorderAccess::Allowed);
+            assert!(session.hide_requested());
+            recorder.apply(decision);
+            assert!(!session.hide_requested());
+        }
+        recorder.apply(BorderAccess::Allowed);
+        recorder.show();
+        assert!(!session.hide_requested());
+        assert!(!CaptureBorder::default().hide_requested());
     }
 }

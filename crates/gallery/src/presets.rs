@@ -1,5 +1,5 @@
 //! Keep encoding choices out of the timeline until the user needs them.
-use gpui::{Context, CursorStyle, Div, Role, Toggled, div, prelude::*, px, rgb};
+use gpui::{Context, CursorStyle, Div, Role, div, prelude::*, px, rgb};
 use reclip_media::{Estimate, ExportOptions, OptionalEncoders, Quality};
 
 use crate::{Gallery, Panel, theme::*, timeline::file_size};
@@ -295,33 +295,13 @@ impl Gallery {
 
     fn audio_option(&self, cx: &mut Context<Self>) -> Button {
         let remove = self.export_options.remove_audio;
-        control("remove-audio", "Remove audio from exports")
-            .aria_toggled(if remove {
-                Toggled::True
-            } else {
-                Toggled::False
-            })
+        checkbox("remove-audio", "Remove audio from exports", remove)
             .h(px(34.))
             .px(px(10.))
-            .justify_start()
             .hover(|s| s.bg(rgb(HOVER)))
             .tooltip(hint(
                 "Remove all audio tracks from exported copies. Preview volume is independent.",
             ))
-            .child(
-                row()
-                    .justify_center()
-                    .size(px(15.))
-                    .rounded(px(3.))
-                    .border_1()
-                    .border_color(rgb(GUIDES))
-                    .when(remove, |b| {
-                        b.bg(rgb(ACCENT))
-                            .border_color(rgb(ACCENT))
-                            .child(icon(Icon::Check, 13.).text_color(rgb(CANVAS)))
-                    }),
-            )
-            .child("Remove audio from exports")
             .on_click(cx.listener(|app, _, _, cx| {
                 app.export_options.remove_audio = !app.export_options.remove_audio;
                 cx.notify();

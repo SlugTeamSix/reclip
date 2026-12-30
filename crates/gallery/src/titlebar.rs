@@ -1,0 +1,317 @@
+//! A single caption and toolbar. GPUI maps separate Windows hit targets to
+//! HTCAPTION, HTMINBUTTON, HTMAXBUTTON and HTCLOSE. Let Windows own pointer
+//! gestures, Snap Layouts, system menus and the normal WM_CLOSE path.
+use gpui::{
+    AccessibleAction, Context, CursorStyle, Div, FontWeight, Role, Window, WindowControlArea, div,
+    prelude::*, px, rgb, rgba,
+};
+use reclip_core::{Command, State};
+
+use crate::{Gallery, Panel, clips::caption, theme::*};
+
+pub const HEIGHT: f32 = 42.;
+pub const CUSTOM: bool = cfg!(windows);
+
+pub fn native_handle(window: &Window) -> Option<std::num::NonZeroIsize> {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let RawWindowHandle::Win32(handle) =
+            HasWindowHandle::window_handle(window).ok()?.as_raw()
+        {
+            return Some(handle.hwnd);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = window;
+    None
+}
+
+fn toggle_maximize(window: &Window) {
+    #[cfg(windows)]
+    if window.is_maximized()
+        && let Some(handle) = native_handle(window)
+    {
+        use windows::Win32::{
+            Foundation::HWND,
+            UI::WindowsAndMessaging::{SW_RESTORE, ShowWindowAsync},
+        };
+        // GPUI 0.3's zoom_window only maximizes on Windows. The accessible
+        // Restore action must match clicking the native HTMAXBUTTON.
+        unsafe {
+            let _ = ShowWindowAsync(HWND(handle.get() as _), SW_RESTORE);
+        }
+        return;
+    }
+    window.zoom_window();
+}
+
+fn caption_button(
+    area: WindowControlArea,
+    label: &'static str,
+    glyph: Icon,
+    cx: &Context<Gallery>,
+) -> Button {
+    let view = cx.weak_entity();
+    let close = area == WindowControlArea::Close;
+    row()
+        .id(label)
+        .role(Role::Button)
+        .aria_label(label)
+        .window_control_area(area)
+        .occlude()
+        .justify_center()
+        .flex_shrink_0()
+        .w(px(38.))
+        .h_full()
+        .hover(move |s| s.bg(rgb(if close { 0xff6467 } else { 0x393939 })))
+        .active(move |s| s.bg(rgb(if close { 0xd15557 } else { 0x3f3f3f })))
+        .child(icon(glyph, 16.))
+        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| match area {
+            WindowControlArea::Min => window.minimize_window(),
+            WindowControlArea::Max => toggle_maximize(window),
+            WindowControlArea::Close if view.update(cx, Gallery::may_close).unwrap_or(false) => {
+                window.remove_window()
+            }
+            _ => {}
+        })
+}
+
+impl Gallery {
+    pub fn header(
+        &self,
+        sidebar: f32,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let maximized = window.is_maximized();
+        let (max_label, max_icon) = if maximized {
+            ("Restore", Icon::Restore)
+        } else {
+            ("Maximize", Icon::Maximize)
+        };
+        row()
+            .id("title-bar")
+            .role(Role::TitleBar)
+            .aria_label("Reclip")
+            .h(px(HEIGHT))
+            .flex_shrink_0()
+            .bg(rgb(0x202020))
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(
+                self.toolbar(sidebar, width, cx)
+                    .relative()
+                    .when(self.panel.is_some(), |r| {
+                        r.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .bg(rgba(0x00000070))
+                                .when(CUSTOM, |d| d.window_control_area(WindowControlArea::Drag)),
+                        )
+                    }),
+            )
+            .when(CUSTOM, |r| {
+                r.child(divider().mr(px(4.)))
+                    .child(caption_button(
+                        WindowControlArea::Min,
+                        "Minimize",
+                        Icon::Minimize,
+                        cx,
+                    ))
+                    .child(caption_button(
+                        WindowControlArea::Max,
+                        max_label,
+                        max_icon,
+                        cx,
+                    ))
+                    .child(caption_button(
+                        WindowControlArea::Close,
+                        "Close",
+                        Icon::Close,
+                        cx,
+                    ))
+            })
+    }
+
+    fn toolbar(&self, sidebar: f32, width: f32, cx: &mut Context<Self>) -> Div {
+        let (color, status) = self.status();
+        let wide = sidebar > 0.;
+        let clip = self.editor.as_ref().map(|e| &e.clip);
+        let video = self.editor.as_ref().and_then(|e| e.info.as_ref());
+        let ready = self.can_save();
+        let (save_label, save_hint) = if self.snapshot.save_queued {
+            (
+                "Saving 2…",
+                "Both replays are saving. Wait for one to finish.".to_owned(),
+            )
+        } else if self.snapshot.saving && ready {
+            (
+                if wide { "Save again" } else { "Queue" },
+                "Save the current replay while the previous one finishes writing.".to_owned(),
+            )
+        } else if self.snapshot.saving {
+            ("Saving…", "Writing the previous replay to disk.".to_owned())
+        } else {
+            (
+                if wide { "Save replay" } else { "Save" },
+                format!(
+                    "Save the last {} seconds or what's available. The replay keeps rolling after a save.",
+                    self.snapshot.settings.buffer_seconds
+                ),
+            )
+        };
+        row()
+            .h_full()
+            .flex_1()
+            .min_w(px(0.))
+            .pr(px(9.))
+            .child(
+                row()
+                    .gap(px(9.))
+                    .pl(px(12.))
+                    .pr(px(12.))
+                    .h_full()
+                    .when(wide, |b| {
+                        b.w(px(sidebar))
+                            .flex_shrink_0()
+                            .border_r_1()
+                            .border_color(rgb(BORDER))
+                    })
+                    .child(
+                        row()
+                            .h_full()
+                            .gap(px(8.))
+                            .when(wide, |b| b.flex_1())
+                            .when(CUSTOM, |b| b.window_control_area(WindowControlArea::Drag))
+                            .child(icon(Icon::Logo, 22.))
+                            .child(
+                                title("Reclip")
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::BOLD),
+                            ),
+                    )
+                    .when(wide, |r| {
+                        r.child(
+                            small(
+                                "browse-library",
+                                "Expand clip library (Ctrl+L)",
+                                Icon::Expand,
+                            )
+                            .on_click(cx.listener(|app, _, w, cx| {
+                                app.change_panel(Some(Panel::Library), w, cx)
+                            })),
+                        )
+                    }),
+            )
+            .when(!wide, |r| {
+                r.child(
+                    control("library", "Browse clips (Ctrl+L)")
+                        .h(px(32.))
+                        .px(px(9.))
+                        .hover(|s| s.bg(rgb(HOVER)))
+                        .child("Clips")
+                        .child(icon(Icon::Down, 14.).text_color(rgb(MUTED)))
+                        .on_click(cx.listener(|app, _, w, cx| {
+                            app.change_panel(Some(Panel::Library), w, cx)
+                        })),
+                )
+            })
+            .child(
+                row()
+                    .min_w(px(0.))
+                    .h_full()
+                    .when(CUSTOM, |b| b.window_control_area(WindowControlArea::Drag))
+                    .flex_1()
+                    .pl(px(if wide { 18. } else { 8. }))
+                    .pr(px(10.))
+                    .gap(px(12.))
+                    .when_some(clip, |r, clip| {
+                        r.child(
+                            title(caption(&clip.name).0.to_owned())
+                                .min_w(px(0.))
+                                .truncate()
+                                .id("clip-name")
+                                .tooltip(hint(clip.name.clone())),
+                        )
+                    })
+                    .when(wide && width - sidebar >= 855., |r| {
+                        r.when_some(video, |r, v| {
+                            r.child(
+                                muted(format!(
+                                    "{} × {}   ·   {:.0} fps{}",
+                                    v.width,
+                                    v.height,
+                                    v.fps,
+                                    if v.has_audio() { "" } else { "   ·   Silent" }
+                                ))
+                                .text_size(px(12.))
+                                .flex_shrink_0()
+                                .whitespace_nowrap(),
+                            )
+                        })
+                    }),
+            )
+            .child(
+                control("status", status.clone())
+                    .h(px(32.))
+                    .px(px(9.))
+                    .mr(px(6.))
+                    .max_w(px(if width - sidebar >= 858. { 200. } else { 150. }))
+                    .text_color(rgb(MUTED))
+                    .hover(|s| s.bg(rgb(HOVER)))
+                    .tooltip(hint(format!("{status} · Recording settings")))
+                    .child(dot(color))
+                    .child(div().min_w(px(0.)).truncate().child(status))
+                    .on_click(cx.listener(|app, _, w, cx| {
+                        let panel = if matches!(app.snapshot.state, State::Idle)
+                            && !app.detecting_games()
+                        {
+                            Panel::Windows
+                        } else {
+                            Panel::Recorder
+                        };
+                        app.change_panel(Some(panel), w, cx)
+                    })),
+            )
+            .child(
+                action("save", save_label, ready && self.editor.is_none())
+                    .gap(px(8.))
+                    .h(px(29.))
+                    .px(px(9.))
+                    .when(!ready, |b| {
+                        b.opacity(0.54).tab_stop(false).cursor(CursorStyle::Arrow)
+                    })
+                    .when(ready, |b| {
+                        b.on_click(cx.listener(|app, event: &gpui::ClickEvent, _, cx| {
+                            if event.click_count() == 1 && app.can_save() {
+                                app.send(Command::Save, cx);
+                            }
+                        }))
+                    })
+                    .tooltip(hint(save_hint))
+                    .child(save_label)
+                    .when_some(self.snapshot.visible_key(), |b, key| {
+                        b.child(
+                            mono(key)
+                                .text_size(px(11.))
+                                .line_height(px(17.))
+                                .px(px(4.))
+                                .rounded(px(3.))
+                                .border_1()
+                                .border_color(rgb(0x666666)),
+                        )
+                    }),
+            )
+            .child(
+                small("settings", "Recording settings (Ctrl+,)", Icon::Settings)
+                    .ml(px(9.))
+                    .on_click(
+                        cx.listener(|app, _, w, cx| app.change_panel(Some(Panel::Recorder), w, cx)),
+                    ),
+            )
+    }
+}

@@ -98,6 +98,15 @@ impl Player {
         self.changed.clone()
     }
 
+    /// Stop decoding before a file operation. Keeping this player alive
+    /// lets the caller wait for the worker's notification sender to close,
+    /// after all backend handles are released. Dropping a player normally
+    /// remains asynchronous.
+    pub fn stop(&self) -> async_channel::Receiver<()> {
+        self.request(|r| r.closed = true);
+        self.notifications()
+    }
+
     pub fn poll(&self) -> Snapshot {
         let mut state = self.state.lock().unwrap();
         Snapshot {

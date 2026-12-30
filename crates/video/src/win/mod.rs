@@ -19,7 +19,7 @@ use windows::Win32::{
 };
 
 use crate::{
-    EncoderSettings, Event, Target,
+    BorderAccess, CaptureBorder, EncoderSettings, Event, Target,
     timing::{Cadence, Format},
 };
 use capture::Capture;
@@ -40,6 +40,27 @@ impl Runtime {
         }
         Ok(Self)
     }
+}
+
+/// Consent belongs to the capture process, not the separate gallery EXE.
+/// The caller waits on a dedicated MTA so a prompt never blocks recording.
+pub(super) fn request_borderless() -> windows::core::Result<BorderAccess> {
+    use windows::{
+        Graphics::Capture::{GraphicsCaptureAccess, GraphicsCaptureAccessKind},
+        Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus as Status,
+    };
+    // SAFETY: this worker has no prior apartment. All WinRT objects are
+    // dropped before the balancing RoUninitialize on this thread.
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
+    let result = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless)
+        .and_then(|request| request.join());
+    unsafe { RoUninitialize() };
+    Ok(match result? {
+        Status::Allowed => BorderAccess::Allowed,
+        Status::DeniedByUser => BorderAccess::Denied,
+        Status::DeniedBySystem => BorderAccess::Restricted,
+        _ => BorderAccess::Unavailable,
+    })
 }
 
 #[derive(Debug)]
@@ -64,6 +85,7 @@ pub(super) fn run(
     target: Target,
     settings: EncoderSettings,
     stop: Arc<AtomicBool>,
+    border: CaptureBorder,
     mut emit: impl FnMut(Event),
 ) -> Result<()> {
     // Auto-detection can find an already minimized game at app startup.
@@ -101,9 +123,11 @@ pub(super) fn run(
         )? {
             return Ok(());
         }
+        capture.sync_border(&border, &mut emit);
         capture.start(format.fps)?;
         let mut waiting = Some(Instant::now());
         while !stop.load(Ordering::Acquire) && capture.running() {
+            capture.sync_border(&border, &mut emit);
             let frame = capture.next()?;
             if stop.load(Ordering::Acquire) {
                 break;
