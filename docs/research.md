@@ -1,6 +1,6 @@
 # Reclip performance and clip quality
 
-This is the engineering record for [preview 3](../README.md). The [Windows test plan](testing.md) includes a recording check, a local performance sampler and a way to compare exports with the installed codecs. All measurements below were made locally. **There are no measurements of game frame times or GPU utilization on physical Windows hardware yet.**
+This is the engineering record for [Reclip](../README.md). The [Windows test plan](testing.md) includes a recording check, a local performance sampler and a way to compare exports with the installed codecs. All measurements below were made locally. **There are no measurements of game frame times or GPU utilization on physical Windows hardware yet.**
 
 ## What to use
 
@@ -169,6 +169,35 @@ The [Windows renderer](../crates/media/src/windows/mod.rs) consumes native media
 If the D3D11 video processor is unavailable, [the Rust fallback](../crates/video/src/cpu.rs) now processes BGRA pixels in pairs and writes the two luma rows and shared chroma row together. It uses safe slices and the same integer BT.709 math. On [four input sizes](measurements/conversion.csv) targeting 1280 × 720 NV12, median conversion time dropped 32.6–34.0%. The 1920 × 1080 case went from 3.73 to 2.47 ms per frame. A separate differential test with 10,000 seeded, padded buffers found no pixel, margin or guard differences.
 
 This times only the conversion routine. A Linux x86-64 release harness used an aligned source pitch, reused destination storage, one pinned logical CPU, 15 alternating rounds and 25 conversions per timed round. The test excludes GPU readback, black prefill, initialization and encoding. Most drivers use the GPU video processor even when the encoder runs on the CPU.
+
+## Release checks
+
+Preview 5 reuses the recorder's window scan to decide when to check GitHub. Automatic checks wait for the recorder to be idle. A short-lived, lower-priority copy of **reclip.exe** handles a single Windows request, sends a small result back through a pipe and exits. The recording process keeps WinHTTP out of its own address space. The [settings and testing notes](testing.md#check-versions-and-reminders) cover the opt-out, the manual button and which releases qualify.
+
+The first public request for the repository's release list returned **33,601 bytes** of JSON in this trial. Sending the returned entity tag on the next request yielded **HTTP 304** with an empty body. Both requests still use headers and TLS. Package downloads require a user action on GitHub.
+
+### Tray memory before a check
+
+These medians come from [five interleaved launches per build](measurements/release-checks.csv) of the Windows x64 recorder under Wine 11. Each launch used `--tray` with reminders off, no game and the gallery closed. The Linux host sampled `/proc/<pid>/status` after 1.8 seconds. RSS includes shared pages. The Windows working set and the cost of a real game can differ.
+
+| Recorder | Median RSS | Median anonymous RSS | Threads |
+| --- | ---: | ---: | ---: |
+| Preview 4 | 25,512 KiB | 6,408 KiB | 3 |
+| WinHTTP loaded at launch | 26,012 KiB | 6,512 KiB | 3 |
+| WinHTTP loaded in the recorder at first check | 25,572 KiB | 6,484 KiB | 3 |
+| Preview 5 with a separate process for the request | 25,564 KiB | 6,504 KiB | 3 |
+
+With reminders off, Preview 5 loaded the same modules as Preview 4 in Wine. Loading WinHTTP at launch had also loaded `jsproxy.dll` and `ws2_32.dll`. The Preview 5 ZIP grew by **51,582 bytes** over Preview 4, about 0.69%.
+
+### Memory after a check
+
+A second [pair of 40-second trials](measurements/release-check-memory.csv) measured the resident recorder before and after a live GitHub request with reminders enabled. The in-process version went from 25,612 KiB at ten seconds to 35,316 KiB at 40 seconds. An extra thread and WinHTTP were still present. Preview 5 went from 25,604 KiB to 27,172 KiB and returned to three threads. This left the recorder using **about 8 MiB less RSS** at the end of these two runs.
+
+The separate process trades some transient memory and startup work during the request for a smaller footprint afterward. The samples exclude the helper's own memory. They do not measure peak memory during the request. Recheck on a Windows PC before drawing conclusions about native memory or frame times.
+
+### Saving while checking
+
+An isolated Linux test fed prerecorded H.264 frames at 30 fps into the session, starting with 28 seconds buffered. It ran beyond the automatic check deadline while recording, with no release request. The test delayed the first save by ten seconds, disabled reminders, started a manual check with a four-second response delay and queued a second save. It then re-enabled reminders and saved again. The three MP4s ran **30.87, 30.67 and 30.03 seconds**. All 2,747 decoded pictures matched the source frame hashes. The first two saves shared 26.87 seconds. This exercises the session, controller and writer with simulated video input.
 
 ## Gallery playback
 

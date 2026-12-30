@@ -4099,9 +4099,10 @@ dependencies = [
 
 [[package]]
 name = "reclip-core"
-version = "0.1.0"
+version = "0.1.0-preview.5"
 dependencies = [
  "directories",
+ "semver",
  "serde",
  "tempfile",
  "windows 0.62.2",
@@ -4110,7 +4111,7 @@ dependencies = [
 
 [[package]]
 name = "reclip-gallery"
-version = "0.1.0"
+version = "0.1.0-preview.5"
 dependencies = [
  "async-channel",
  "embed-resource",
@@ -4127,7 +4128,7 @@ dependencies = [
 
 [[package]]
 name = "reclip-media"
-version = "0.1.0"
+version = "0.1.0-preview.5"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -4140,7 +4141,7 @@ dependencies = [
 
 [[package]]
 name = "reclip-recorder"
-version = "0.1.0"
+version = "0.1.0-preview.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4161,7 +4162,7 @@ dependencies = [
 
 [[package]]
 name = "reclip-video"
-version = "0.1.0"
+version = "0.1.0-preview.5"
 dependencies = [
  "anyhow",
  "memchr",

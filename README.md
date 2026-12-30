@@ -2,7 +2,7 @@
 
 Press **F8** to keep the last few seconds of a game. Trim the clip and press **Ctrl+Shift+E** to copy a new MP4 for a friend. Reclip runs locally on Windows 11 x64. Recording and the native gallery are written in Rust.
 
-[Download the Windows preview](https://github.com/ihyajb/reclip/releases/tag/v0.1.0-preview.4) · [Build and test locally](docs/testing.md) · [Performance and quality research](docs/research.md)
+[Windows releases](https://github.com/ihyajb/reclip/releases) · [Build and test locally](docs/testing.md) · [Performance and quality research](docs/research.md)
 
 ![Reclip showing three clips, a large preview and a trim selection](docs/gallery.png)
 
@@ -19,6 +19,14 @@ Press **F8** to keep the last few seconds of a game. Trim the clip and press **C
 **Saving keeps the replay rolling.** With a full 30-second buffer, saving again four seconds later gives you about 26 seconds in common and four new seconds. **Save again** takes a second snapshot even if the previous file is still being written. One save can wait behind the active write.
 
 Drag the dark title bar to move the gallery. Double-click it to maximize or restore. Closing the gallery leaves the recorder in the system tray and releases the gallery's memory. Click the tray icon or launch Reclip again to reopen it. Right-click for **Pause**, **Open clips folder** or **Quit Reclip**. The tray's folder action selects your last saved replay from this session so you can drag it straight into chat.
+
+## Updates
+
+Open [**Settings → Updates**](docs/updates.png) to see your installed version, the last check and **Check now**. Starting with Preview 5, Reclip checks GitHub once a day while the recorder is idle. Preview builds look for newer previews and stable releases. Stable builds only recommend stable releases.
+
+A [small banner](docs/update-reminder.png) and the tray menu let you know when a newer release is available. Close the banner to skip that version. Turn off **Update reminders** to stop background checks and hide both reminders. **Check now** still works. Checks request the public release list and compare versions on your PC. Your clips, game names and settings stay local.
+
+**Updates are always manual.** Select **View on GitHub**, download the Windows ZIP, quit Reclip from the tray and replace both programs together. Preview 4 and earlier need that first manual upgrade before they can show reminders.
 
 ## Recording controls
 

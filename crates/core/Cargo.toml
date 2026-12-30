@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 directories = "6"
 serde = { version = "1", features = ["derive"] }
+semver = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = [

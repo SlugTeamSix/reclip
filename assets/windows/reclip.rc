@@ -1,9 +1,12 @@
+#include "reclip-version.h"
 1 24 "app.manifest"
 1 ICON "reclip.ico"
 2 ICON "active.ico"
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION RECLIP_NUMERIC
+PRODUCTVERSION RECLIP_NUMERIC
+FILEFLAGSMASK 0x3f
+FILEFLAGS RECLIP_FLAGS
 FILETYPE 1
 BEGIN
   BLOCK "StringFileInfo"
@@ -11,9 +14,10 @@ BEGIN
     BLOCK "040904b0"
     BEGIN
       VALUE "ProductName", "Reclip\0"
-      VALUE "FileDescription", "Reclip game clips\0"
-      VALUE "FileVersion", "0.1.0\0"
-      VALUE "ProductVersion", "0.1.0\0"
+      VALUE "FileDescription", RECLIP_DESCRIPTION
+      VALUE "OriginalFilename", RECLIP_FILENAME
+      VALUE "FileVersion", RECLIP_VERSION
+      VALUE "ProductVersion", RECLIP_VERSION
     END
   END
   BLOCK "VarFileInfo"

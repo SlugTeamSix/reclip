@@ -152,6 +152,13 @@ impl Gallery {
             .pr(px(14.))
             .h(px(if compact { 44. } else { 58. }))
             .child(title(heading).text_size(px(20.)))
+            .when(!library && panel != Panel::Updates, |r| {
+                r.child(
+                    muted(format!("v{}", reclip_core::VERSION))
+                        .text_size(px(12.))
+                        .mt(px(4.)),
+                )
+            })
             .when(library, |r| r.child(muted(self.clips.len().to_string())))
             .child(spacer())
             .when(library, |r| {
@@ -180,6 +187,7 @@ impl Gallery {
                     (Panel::Games, "Known games"),
                     (Panel::Windows, "Open windows"),
                     (Panel::Shortcuts, "Shortcuts"),
+                    (Panel::Updates, "Updates"),
                 ]
                 .into_iter()
                 .map(|(tab, label)| {
@@ -206,6 +214,7 @@ impl Gallery {
         let body = match panel {
             Panel::Recorder => self.recorder(compact, cx).into_any_element(),
             Panel::Shortcuts => self.shortcuts(compact, cx).into_any_element(),
+            Panel::Updates => self.updates_panel(compact, cx).into_any_element(),
             Panel::Games => self.games(cx).into_any_element(),
             Panel::Windows => self.windows(cx).into_any_element(),
             Panel::Library => self.library(cx).into_any_element(),

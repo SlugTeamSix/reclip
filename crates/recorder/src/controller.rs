@@ -24,6 +24,7 @@ use crate::{
     replay::Clip,
     selection::{self, Desktop},
     session::Session,
+    updates::Checker,
 };
 
 // One write in progress and one queued snapshot. Count the active job
@@ -110,6 +111,7 @@ struct Controller {
     notice_until: Instant,
     background_alert: Option<String>,
     saves: usize,
+    releases: Checker,
 }
 
 pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool) -> Result<()> {
@@ -119,7 +121,11 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
         Err(error) => (
             Preferences {
                 paused: true,
-                ..Default::default()
+                // An unreadable preference file may contain an opt-out.
+                settings: Settings {
+                    update_reminders: false,
+                    ..Default::default()
+                },
             },
             Some(format!("{error}. Paused until you choose Resume.")),
         ),
@@ -141,6 +147,7 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
                 let _ = sender.send(Input::Saved(result));
             }
         })?;
+    let releases = Checker::load(&path);
     let mut app = Controller {
         tx,
         writer,
@@ -151,8 +158,10 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
         config_path: path,
         state: Snapshot {
             settings: pref.settings,
+            updates: releases.info(),
             ..Default::default()
         },
+        releases,
         border: CaptureBorder::default(),
         paused: pref.paused,
         manual: None,
@@ -194,6 +203,7 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
         }
         if Instant::now() >= scan_at {
             app.timer();
+            app.check_if_idle();
             scan_at = Instant::now() + app.interval();
         } else {
             scan_at = scan_at.min(Instant::now() + app.interval());
@@ -240,6 +250,19 @@ impl Controller {
             Duration::from_secs(1)
         } else {
             Duration::from_millis(750)
+        }
+    }
+
+    // Evaluate after the desktop scan so a game starting on the same tick
+    // always gets priority. No extra wakeups or persistent network thread.
+    fn check_if_idle(&mut self) {
+        if self.state.settings.update_reminders
+            && self.session.is_none()
+            && self.stopping.is_none()
+            && self.saves == 0
+            && self.releases.due()
+        {
+            self.check_releases();
         }
     }
 
@@ -330,6 +353,7 @@ impl Controller {
             self.state.settings.save_key,
             self.state.buffered_ms > 0,
             self.saves,
+            self.state.update_reminder().is_some(),
         );
         let hotkey_issue = self.state.shortcut_conflict().then(|| {
             format!(
@@ -410,6 +434,10 @@ impl Controller {
                 if self.gallery.as_ref().is_some_and(|g| g.pid() == pid) =>
             {
                 self.command(cmd)?
+            }
+            Input::UpdateChecked(id, result) => {
+                self.releases.finish(id, result);
+                self.state.updates = self.releases.info();
             }
             Input::BorderAccess(access) if self.state.border == BorderStatus::Requesting => {
                 self.border_result(access);
@@ -539,6 +567,11 @@ impl Controller {
         }
     }
 
+    fn check_releases(&mut self) {
+        self.releases.start(self.tx.clone());
+        self.state.updates = self.releases.info();
+    }
+
     fn store_preferences(&mut self) {
         let pref = Preferences {
             paused: self.paused,
@@ -552,7 +585,9 @@ impl Controller {
     fn command(&mut self, command: Command) -> Result<()> {
         let in_place = matches!(
             command,
-            Command::SetSaveKey(_) | Command::SetHideCaptureBorder(_)
+            Command::SetSaveKey(_)
+                | Command::SetHideCaptureBorder(_)
+                | Command::SetUpdateReminders(_)
         );
         let old = self.state.settings.clone();
         let was_paused = self.paused;
@@ -582,6 +617,22 @@ impl Controller {
                 self.manual = Some(current.clone());
                 self.retry = None;
                 self.paused = false;
+            }
+            Command::SetUpdateReminders(enabled) => {
+                settings.update_reminders = enabled;
+                if !enabled {
+                    self.releases.disable();
+                    self.state.updates = self.releases.info();
+                }
+            }
+            Command::CheckForUpdates => {
+                self.check_releases();
+                return Ok(());
+            }
+            Command::DismissUpdate(release) => {
+                self.releases.dismiss(&release);
+                self.state.updates = self.releases.info();
+                return Ok(());
             }
             Command::SetAuto(enabled) => settings.auto = enabled,
             Command::SetSaveKey(key) => settings.save_key = key,
@@ -644,7 +695,7 @@ impl Controller {
             }
             self.store_preferences();
         }
-        // Shortcut and border preferences must not change the selected window
+        // Shortcut, border and update preferences must not change the selected window
         // or restart its encoder and clear the replay.
         if !in_place {
             self.tick();

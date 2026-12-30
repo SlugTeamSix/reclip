@@ -12,6 +12,7 @@ mod platform;
 mod replay;
 mod selection;
 mod session;
+mod updates;
 
 use anyhow::Result;
 use reclip_core::{Command, State};
@@ -28,6 +29,7 @@ enum Input {
     GalleryCommand(u32, Command),
     Started(u64, State),
     BorderAccess(reclip_video::BorderAccess),
+    UpdateChecked(u64, updates::Outcome),
     BorderChanged(u64, bool, bool),
     Audio(u64, Option<String>),
     Ended(u64, Result<()>),
@@ -36,9 +38,17 @@ enum Input {
 
 fn run() -> Result<()> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if args.iter().any(|arg| arg == "--version" || arg == "-V") {
+        println!("Reclip {}", reclip_core::VERSION);
+        return Ok(());
+    }
     let exit = args.iter().any(|a| a == "--exit");
     #[cfg(windows)]
     {
+        if args.first().is_some_and(|arg| arg == updates::query::FLAG) {
+            updates::query::serve(args.get(1).and_then(|s| s.to_str()));
+            return Ok(());
+        }
         let test = args.iter().any(|arg| arg == "--check");
         if test || !exit {
             platform::require_media()?;

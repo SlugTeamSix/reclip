@@ -47,6 +47,10 @@ pub fn load(path: &Path) -> Result<Preferences> {
 }
 
 pub fn store(path: &Path, config: &Preferences) -> Result<()> {
+    store_json(path, config)
+}
+
+pub fn store_json(path: &Path, config: &impl Serialize) -> Result<()> {
     let dir = path.parent().context("Cannot find settings folder")?;
     fs::create_dir_all(dir).context("Cannot create settings folder")?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
@@ -121,6 +125,9 @@ mod tests {
         let mut pref = load(&path).unwrap();
         assert_eq!(pref.settings.save_key, reclip_core::SaveKey::F8);
         assert!(!pref.settings.hide_capture_border);
+        // Settings saved by builds before update reminders still load.
+        assert!(pref.settings.update_reminders);
+        pref.settings.update_reminders = false;
         pref.settings.hide_capture_border = true;
         for key in reclip_core::SaveKey::ALL {
             pref.settings.save_key = key;

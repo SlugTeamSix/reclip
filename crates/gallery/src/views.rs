@@ -510,6 +510,8 @@ impl Render for Gallery {
             && (self.library_error.is_none() || self.editor.is_some())
         {
             content = content.child(self.banner(message, cx));
+        } else if let Some(release) = self.snapshot.update_reminder() {
+            content = content.child(self.update_banner(release, cx));
         }
         content = match &self.editor {
             Some(editor) => content.child(self.clips_view(editor, sidebar, compact, cx)),

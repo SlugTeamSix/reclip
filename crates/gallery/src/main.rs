@@ -12,6 +12,7 @@ mod sliders;
 mod theme;
 mod timeline;
 mod titlebar;
+mod updates;
 mod views;
 mod workers;
 
@@ -44,6 +45,7 @@ enum Panel {
     Games,
     Windows,
     Shortcuts,
+    Updates,
     Export,
     Delete,
 }
@@ -542,6 +544,13 @@ fn main() {
 }
 
 fn start() -> Result<(), String> {
+    if std::env::args_os()
+        .skip(1)
+        .any(|arg| arg == "--version" || arg == "-V")
+    {
+        println!("Reclip Gallery {}", reclip_core::VERSION);
+        return Ok(());
+    }
     // A double-click on either executable opens the same recorder. The parent
     // supplies --linked only when it has established the private control pipes.
     #[cfg(windows)]

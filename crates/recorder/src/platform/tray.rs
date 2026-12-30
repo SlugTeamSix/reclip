@@ -49,6 +49,7 @@ struct Status {
     paused: bool,
     active: bool,
     savable: bool,
+    update: bool,
     key: Option<SaveKey>,
 }
 
@@ -141,7 +142,14 @@ impl Tray {
         }))
     }
 
-    pub fn publish(&mut self, state: &State, key: SaveKey, savable: bool, saves: usize) -> bool {
+    pub fn publish(
+        &mut self,
+        state: &State,
+        key: SaveKey,
+        savable: bool,
+        saves: usize,
+        update: bool,
+    ) -> bool {
         let active = matches!(state, State::Starting { .. } | State::Recording { .. });
         // Register on the window's owning thread. A busy key is retried at
         // the next publication. Never leave the old key active after a change.
@@ -151,7 +159,7 @@ impl Tray {
             let registered = unsafe { SendMessageW(self.hwnd, ARM_HOTKEY, vk, 0) } == 1;
             self.registered = requested.filter(|_| registered);
         }
-        let tip = match state {
+        let mut tip = match state {
             State::Suspended { game } => format!("Reclip · {game} minimized"),
             State::Paused => "Reclip · Paused".into(),
             State::Idle => "Reclip · Idle".into(),
@@ -162,14 +170,17 @@ impl Tray {
             State::Recording { game, .. } => format!("Reclip · Recording {game}"),
             State::Error { message } => format!("Reclip · {message}"),
         };
+        if saves >= MAX_PENDING_SAVES {
+            tip.push_str(" · Saving two replays");
+        } else if saves > 0 {
+            tip.push_str(" · Saving");
+        }
+        if update {
+            tip.push_str(" · Update available");
+        }
         let status = Status {
-            tip: if saves >= MAX_PENDING_SAVES {
-                format!("{tip} · Saving two replays")
-            } else if saves > 0 {
-                format!("{tip} · Saving")
-            } else {
-                tip
-            },
+            tip,
+            update,
             paused: matches!(state, State::Paused),
             active,
             savable: savable && saves < MAX_PENDING_SAVES,
@@ -292,7 +303,16 @@ fn menu(hwnd: HWND, context: &Context) {
         }
         let mut point = POINT::default();
         GetCursorPos(&mut point);
-        AppendMenuW(popup, MF_STRING, 1, w!("Open Reclip"));
+        // Keep update notifications out of games. Clicking this item always
+        // opens the gallery, where the user can choose to visit GitHub.
+        let mut open = [0u16; 128];
+        let label = if status.update {
+            "Open Reclip\tUpdate available".into()
+        } else {
+            format!("Open Reclip\tv{}", reclip_core::VERSION)
+        };
+        wide_text(&mut open, &label);
+        AppendMenuW(popup, MF_STRING, 1, open.as_ptr());
         let flags = if status.savable { MF_STRING } else { MF_GRAYED };
         let mut save = [0u16; 24];
         let label = match status.key {
@@ -435,20 +455,22 @@ mod tests {
         let active = State::Starting {
             game: "Test".into(),
         };
-        assert!(!tray.publish(&State::Idle, SaveKey::F8, false, 0));
+        assert!(!tray.publish(&State::Idle, SaveKey::F8, false, 0, false));
 
         // A second owner on this thread simulates a shortcut conflict.
         unsafe {
             assert_ne!(RegisterHotKey(null_mut(), 2, MOD_NOREPEAT, VK_F8 as u32), 0);
-            let conflict = tray.publish(&active, SaveKey::F8, false, 0);
+            let conflict = tray.publish(&active, SaveKey::F8, false, 0, false);
             assert_ne!(UnregisterHotKey(null_mut(), 2), 0);
             assert!(!conflict);
         }
-        assert!(tray.publish(&active, SaveKey::F8, true, 1));
+        assert!(tray.publish(&active, SaveKey::F8, true, 1, true));
+        assert!(tray.status.lock().tip.contains("Update available"));
         assert!(tray.status.lock().savable);
-        assert!(tray.publish(&active, SaveKey::F8, true, 2));
+        assert!(tray.publish(&active, SaveKey::F8, true, 2, false));
         assert!(!tray.status.lock().savable);
-        assert!(tray.publish(&active, SaveKey::F8, true, 0));
+        assert!(!tray.status.lock().tip.contains("Update available"));
+        assert!(tray.publish(&active, SaveKey::F8, true, 0, false));
         assert!(tray.status.lock().savable);
         unsafe {
             assert_eq!(RegisterHotKey(null_mut(), 2, MOD_NOREPEAT, VK_F8 as u32), 0);
@@ -460,7 +482,7 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(1)),
             Ok(Input::Command(Command::Save))
         ));
-        assert!(tray.publish(&active, SaveKey::F9, true, 0));
+        assert!(tray.publish(&active, SaveKey::F9, true, 0, false));
         unsafe {
             assert_ne!(RegisterHotKey(null_mut(), 2, MOD_NOREPEAT, VK_F8 as u32), 0);
             assert_eq!(RegisterHotKey(null_mut(), 3, MOD_NOREPEAT, VK_F9 as u32), 0);
@@ -469,24 +491,24 @@ mod tests {
             SendMessageW(tray.hwnd, WM_HOTKEY, VK_F9 as usize, 0);
             assert!(matches!(rx.try_recv(), Ok(Input::Command(Command::Save))));
             // A requested key may be busy. Release the old key anyway.
-            assert!(!tray.publish(&active, SaveKey::F8, true, 0));
+            assert!(!tray.publish(&active, SaveKey::F8, true, 0, false));
             assert_ne!(RegisterHotKey(null_mut(), 3, MOD_NOREPEAT, VK_F9 as u32), 0);
             assert_ne!(UnregisterHotKey(null_mut(), 2), 0);
             assert_ne!(UnregisterHotKey(null_mut(), 3), 0);
-            assert!(tray.publish(&active, SaveKey::F8, true, 0));
-            assert!(!tray.publish(&active, SaveKey::Off, true, 0));
+            assert!(tray.publish(&active, SaveKey::F8, true, 0, false));
+            assert!(!tray.publish(&active, SaveKey::Off, true, 0, false));
             SendMessageW(tray.hwnd, WM_HOTKEY, VK_F8 as usize, 0);
             assert!(rx.try_recv().is_err());
             assert_ne!(RegisterHotKey(null_mut(), 2, MOD_NOREPEAT, VK_F8 as u32), 0);
             assert_ne!(UnregisterHotKey(null_mut(), 2), 0);
         }
-        assert!(tray.publish(&active, SaveKey::F8, true, 0));
-        assert!(!tray.publish(&State::Paused, SaveKey::F8, false, 0));
+        assert!(tray.publish(&active, SaveKey::F8, true, 0, false));
+        assert!(!tray.publish(&State::Paused, SaveKey::F8, false, 0, false));
         unsafe {
             assert_ne!(RegisterHotKey(null_mut(), 2, MOD_NOREPEAT, VK_F8 as u32), 0);
             assert_ne!(UnregisterHotKey(null_mut(), 2), 0);
         }
-        assert!(tray.publish(&active, SaveKey::F8, true, 0));
-        assert!(!tray.publish(&State::Idle, SaveKey::F8, false, 1));
+        assert!(tray.publish(&active, SaveKey::F8, true, 0, false));
+        assert!(!tray.publish(&State::Idle, SaveKey::F8, false, 1, false));
     }
 }

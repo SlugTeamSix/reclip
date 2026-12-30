@@ -1,11 +1,14 @@
 //! Types shared across Reclip's two processes. Only the gallery needs a renderer.
 pub mod library;
+pub mod updates;
 
 use std::path::PathBuf;
 
 use directories::UserDirs;
 use serde::{Deserialize, Serialize};
 
+/// The installed version used in Settings, the command line and update checks.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const MIN_SECONDS: u32 = 20;
 pub const MAX_SECONDS: u32 = 120;
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -22,6 +25,7 @@ pub struct Settings {
     pub audio: Audio,
     pub save_key: SaveKey,
     pub hide_capture_border: bool,
+    pub update_reminders: bool,
 }
 
 impl Settings {
@@ -59,6 +63,7 @@ impl Default for Settings {
             audio: Audio::Game,
             save_key: SaveKey::F8,
             hide_capture_border: false,
+            update_reminders: true,
         }
     }
 }
@@ -225,6 +230,8 @@ pub enum BorderStatus {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
     #[serde(default)]
+    pub updates: updates::UpdateInfo,
+    #[serde(default)]
     pub border: BorderStatus,
     pub settings: Settings,
     pub windows: Vec<GameWindow>,
@@ -272,6 +279,9 @@ pub enum Command {
     SetAudio(Audio),
     SetSaveKey(SaveKey),
     SetHideCaptureBorder(bool),
+    SetUpdateReminders(bool),
+    CheckForUpdates,
+    DismissUpdate(updates::Release),
     SetQuality(Quality),
     SetFolder(PathBuf),
     AddGame(String),

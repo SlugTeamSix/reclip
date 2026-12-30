@@ -13,6 +13,34 @@ Extract the ZIP and keep both executables together. Double-click `reclip.exe`. I
 
 The **Test recording** button in **Settings → Recorder** runs the same check when idle or paused. It captures only its own window and process sound, even with **All apps** selected. **Off** skips the tone and audio capture. The check writes a five-second MP4 into the configured clips folder. Close the test window early to cancel.
 
+## Check versions and reminders
+
+Starting with Preview 5, open **Settings → Updates**. Compare the installed version with **Properties → Details → Product version** for each executable. To read both versions in PowerShell without opening the gallery or starting the recorder, pipe the output from these Windows GUI programs.
+
+```powershell
+.\reclip.exe --version | Out-String
+.\reclip-gallery.exe --version | Out-String
+```
+
+1. Press **Check now**. A current build should show the check time and **No newer release found**. With an older build, **View on GitHub** should open the matching release page only when clicked. No ZIP should appear until you choose to download it yourself.
+2. Close the banner and reopen Reclip. The same version stays quiet, even after another check. The release is still accessible from **Settings → Updates**. A new version can show a fresh reminder.
+3. Turn off **Update reminders** and restart. Check that the box stays unchecked, the tray and gallery stay quiet and no automatic request goes to `api.github.com`. **Check now** should still work. Try it offline to verify the error message. A failed check preserves the last successful check time.
+4. While recording, switch the setting on or off and try a manual check. Confirm the active encoder and replay length stay intact. Automatic checks wait for recording, shutdown of the capture session and replay writes to finish.
+
+### Preparing a version
+
+Change `workspace.package.version` in [Cargo.toml](../Cargo.toml), run `cargo check --workspace` to refresh Cargo.lock and build both programs. The [Windows resources](../assets/windows/build.rs), command line, gallery and recorder use that same version. Use the matching tag when publishing a GitHub release, such as `v0.1.0-preview.5` for `0.1.0-preview.5`. A Git tag alone won't trigger a reminder.
+
+The [checker](../crates/recorder/src/updates.rs) compares [semantic versions](https://semver.org/) in the first 100 public [GitHub releases](https://docs.github.com/en/rest/releases/releases#list-releases). It skips drafts and invalid tags. A preview accepts stable and prerelease versions. A stable build skips both prerelease tags and releases marked as prereleases on GitHub. The highest eligible version wins regardless of publication order. The [release link](../crates/core/src/updates.rs) is built from the validated tag and a fixed repository URL.
+
+On Windows, a short-lived [copy of the recorder](../crates/recorder/src/updates/query.rs) uses [WinHTTP](../crates/recorder/src/updates/winhttp.rs). It runs at lower priority and exits after returning a small comparison result through a private pipe. The recorder stops that copy on cancellation, shutdown or a 25-second timeout. Linux development builds use `curl`. Automatic checks are on by default. The first eligible check waits at least 15 seconds after launch. Later attempts wait 24 hours, including across restarts. Reclip caches the result, dismissal and [conditional request](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api#use-conditional-requests-if-appropriate) tag separately from preferences in `%LOCALAPPDATA%\Reclip\updates.json`. An installed version change invalidates that comparison. No sign-in or GitHub token is needed.
+
+The default tests use local data. Run the optional live test separately when online. It makes two requests to the public repository and expects GitHub to confirm that the release list hasn't changed.
+
+```powershell
+cargo test --locked -p reclip-recorder github_conditional_check -- --ignored
+```
+
 ## First run on a gaming PC
 
 1. Run **Test recording**. Check that the stripe moves in the saved video. With audio enabled, listen for the short tone. Note the encoder, H.264 profile, compression mode (CAVLC or CABAC), average video bitrate, average fps, longest frame gap, save time and sound result. These measurements describe the small test window. Game recording can behave differently.
@@ -83,7 +111,7 @@ cargo build --locked --release --workspace
 .\target\release\reclip.exe
 ```
 
-Build both binaries together so the recorder can find the gallery beside it. The MSVC build uses the SDK's delay-load support for Media Foundation. For a GNU cross-build, the [target configuration](../.cargo/config.toml) needs LLVM's `llvm-dlltool` and LLD alongside the MinGW compiler. If GPUI cannot find the SDK shader compiler, set `GPUI_FXC_PATH` to the full path to `fxc.exe` and rebuild. The release profile uses thin link-time optimization, which makes the first build slower and the executables smaller.
+Build both binaries together so the recorder can find the gallery beside it. The MSVC build uses the SDK's delay-load support for Media Foundation and WinHTTP. For a GNU cross-build, the [target configuration](../.cargo/config.toml) needs LLVM's `llvm-dlltool` and LLD alongside the MinGW compiler. If GPUI cannot find the SDK shader compiler, set `GPUI_FXC_PATH` to the full path to `fxc.exe` and rebuild. The release profile uses thin link-time optimization, which makes the first build slower and the executables smaller.
 
 ```powershell
 cargo fmt --all -- --check
@@ -120,7 +148,7 @@ The first command lists optional codec support. The second reports dimensions, f
 
 ### Linux development
 
-Non-Windows builds are a development environment for the gallery, media and replay tests. The Linux gallery uses X11, FFmpeg and SDL2. It does not capture games. Run the full local Linux suite with `SDL_AUDIODRIVER=dummy cargo test --locked --workspace -- --include-ignored`.
+Non-Windows builds are a development environment for the gallery, media and replay tests. The Linux gallery uses X11, FFmpeg and SDL2. It does not capture games. Run the offline Linux suite, including FFmpeg integrations, with `SDL_AUDIODRIVER=dummy cargo test --locked --workspace -- --include-ignored --skip github_conditional_check`.
 
 ## How the recorder works
 
@@ -131,6 +159,18 @@ Non-Windows builds are a development environment for the gallery, media and repl
 - [The GPUI gallery](../crates/gallery/src) lives in its own process. It exchanges state and commands with the recorder over standard pipes. [Windows playback and editing](../crates/media/src/windows) use native media APIs. The gallery loads the selected clip and visible thumbnails on demand. The sidebar, expanded library, game list and window list render only the visible rows.
 
 ## Preview verification
+
+### Preview 5
+
+The Windows x64 ZIP was cross-compiled on Linux with the GNU toolchain and LLD. The Rust workspace passed formatting and Clippy, including a Windows MSVC Clippy pass. The offline suites passed 140 tests on Linux and 133 Windows tests under Wine 11, including the four desktop and graphics checks described for Preview 4. The optional live GitHub test also passed on both platforms. All builds and tests ran locally.
+
+- Both executables reported `0.1.0-preview.5` through the command line and Windows version APIs. The ZIP passed integrity, import table, license, startup and shutdown checks. With WinHTTP unavailable, the recorder stayed running and reported a failed release check. The missing Media Foundation test still produced the installation prompt.
+- An isolated build with its version set to `0.1.0-preview.3` detected the public `v0.1.0-preview.4` release. The [example banner](update-reminder.png) shows that test. The Preview 5 build correctly found no newer version on the same list. Repeating the check with GitHub's entity tag returned a 304 response.
+- The development gallery exercised the reminder link, dismissal across restarts and a newer release after dismissal. Simulated failures covered offline operation, request limits, duplicate clicks during a slow request and turning reminders off before it finished. The Windows recorder paired with the test-only Wine gallery also kept the off switch on restart, skipped its automatic check and completed a manual one.
+- An isolated Windows build delayed the request for 70 seconds. Disabling reminders stopped the child process and kept the previous check time. Quitting ended both processes. A third trial timed out at about 25 seconds and the recorder stayed available.
+- A [simulated recording](research.md#release-checks) exercised overlapping saves during a slow manual check. Use [the Windows checks above](#check-versions-and-reminders) to verify the unmodified gallery, real capture and browser handoff on a physical PC.
+
+### Preview 4
 
 Preview 4 was cross-compiled for Windows x64 on Linux. The Windows ZIP uses the GNU toolchain with LLD and the standard GPUI Windows backend. The MSVC target was type-checked. All builds and tests ran locally.
 
