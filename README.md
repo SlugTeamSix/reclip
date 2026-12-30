@@ -1,24 +1,32 @@
 # Reclip
 
-Press **F8** to keep the last few seconds of a game. Trim the clip and press **Ctrl+Shift+E** to copy a new MP4 for a friend. Reclip runs locally on Windows 11 x64. Recording and the native gallery are written in Rust.
+Press **F8** to keep the last 30 seconds of a game. Browse your clips, trim a highlight and press **Ctrl+Shift+E** to copy an MP4 for a friend. Reclip runs locally on Windows 11 x64. Both the recorder and gallery are native Rust programs.
+
+**The microphone is on by default in Preview 6.** Reclip uses your Windows default input while recording. Turn it off from the title bar, the tray or **Settings → Recorder**. If you already chose **Audio → Off**, your clips stay silent.
 
 [Windows releases](https://github.com/ihyajb/reclip/releases) · [Build and test locally](docs/testing.md) · [Performance and quality research](docs/research.md)
 
-![Reclip showing three clips, a large preview and a trim selection](docs/gallery.png)
+![Reclip’s scrollable Clips grid with gameplay previews, recording times and durations](docs/gallery.png)
 
-*The gallery with original test footage, rendered on a Linux development desktop with the Windows title bar and border controls enabled. The Windows build also has **Test recording** and **Copy file**. See [settings](docs/settings.png), [shortcuts](docs/shortcuts.png) and the [export menu](docs/export.png).*
+*Original test footage in the Linux development gallery with the Windows title bar and border controls enabled. See the [editor](docs/editor.png), [recorder settings](docs/settings.png), [shortcuts](docs/shortcuts.png) and [export menu](docs/export.png). Windows also has the recording check and file clipboard controls.*
 
 ## First clip
 
 1. Extract the entire ZIP. Keep the two programs together and open **reclip.exe**. The preview is portable and unsigned. To upgrade, quit Reclip in the tray before replacing both programs. Most Windows 11 PCs have the required media components. **Windows 11 N** needs Microsoft's [Media Feature Pack](https://support.microsoft.com/en-us/windows/experience/platform-variants/media-feature-pack-for-windows-n) and a restart.
-2. For a quick hardware check before opening a game, click the gear and choose **Test recording**. Keep the test window visible. Reclip records five seconds of its own animation and plays a quiet tone if sound is enabled. The result shows the encoder, H.264 profile, compression mode, video bitrate, average frame rate, longest gap between frames, sound check, file size and save time.
+2. For a quick hardware check, click the gear and choose **Test with mic**. Keep the test window visible and speak for five seconds. Play the resulting clip to check your voice and a quiet test tone. **Test recording** skips the microphone when it’s off. With **Audio → Off**, the test is silent.
 3. Launch a game. Reclip starts buffering when it sees a [known executable](crates/core/src/lib.rs). For another game, go to **Settings → Open windows**. Use **+** to remember its executable or **Record** to capture this window once.
 4. Press **F8** while playing. The default replay is **30 seconds**. Pressing early saves what's available. To change F8, press **F1** in the gallery. **Save replay** also works in the gallery and tray.
-5. Choose a clip in the sidebar and drag the two timeline handles. In a small window, use **Clips** or press **Ctrl+L**. Press **Space** to preview. Open the menu beside **Export MP4** to pick a size. Click **Export MP4** to save, or hold **Shift** while clicking to copy the finished file too. The original stays intact.
+5. Click a clip to play it. Press **Space** to pause and drag the timeline handles. Use the menu beside **Export MP4** to pick a size. Click **Export MP4** to save, or hold **Shift** while clicking to copy the finished file too. The original stays intact.
 
 **Saving keeps the replay rolling.** With a full 30-second buffer, saving again four seconds later gives you about 26 seconds in common and four new seconds. **Save again** takes a second snapshot even if the previous file is still being written. One save can wait behind the active write.
 
-Drag the dark title bar to move the gallery. Double-click it to maximize or restore. Closing the gallery leaves the recorder in the system tray and releases the gallery's memory. Click the tray icon or launch Reclip again to reopen it. Right-click for **Pause**, **Open clips folder** or **Quit Reclip**. The tray's folder action selects your last saved replay from this session so you can drag it straight into chat.
+Drag the dark title bar to move the window. Double-click it to maximize or restore. Closing the gallery releases its memory and leaves the recorder in the tray. Click the tray icon or launch Reclip again to reopen it. Right-click for microphone controls, **Pause**, **Open clips folder** or **Quit Reclip**. The folder action selects your last saved replay from this session.
+
+## Browse your clips
+
+The home screen shows the MP4s in your clips folder, newest first. Scroll through the thumbnails or switch to list view. Click **Newest first** to reverse the order. Hover over a thumbnail to copy the original, show it in Explorer or delete it. **F5** picks up files added outside Reclip.
+
+Click a thumbnail or use the arrow keys and **Enter**. The player opens with the timeline and export controls. Wide windows also show a sidebar for switching clips. Use **← Clips**, **Esc** or **Ctrl+L** to return to the collection.
 
 ## Updates
 
@@ -35,8 +43,10 @@ A [small banner](docs/update-reminder.png) and the tray menu let you know when a
 - **Known games** turns automatic detection on or off. Names match the executable in any directory, case-insensitively. Use **Add .exe** to choose a game that's closed. Avoid adding a shared launcher or browser.
 - **Window selection** follows the foreground game when several games are open. Alt-tabbing to another app keeps the same game window. A manual selection takes priority until you press **Stop**, close that window or quit Reclip. **Resume** checks that the window still belongs to the same process.
 - **Settings → Recorder → Hide capture border** asks Windows for permission to hide the yellow outline around the recorded window. The outline stays on by default. Changing this option keeps the replay. Use **Windows settings** beside the checkbox to inspect screenshot border permissions. [Another recorder](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.isborderrequired) or [workplace policy](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-privacy#letappsaccessgraphicscapturewithoutborder) may require the outline.
-- **Pause** clears the unsaved replay and persists across restarts. Minimizing the selected game suspends that capture. Restoring it starts a fresh replay. Switching games, changing quality or switching audio also starts fresh. Save first. A capture interruption longer than three seconds can also start a new buffer.
-- **Audio source** defaults to **Game only**, including child processes. **All apps** includes calls and alerts on the default output. Reclip asks Windows to follow changes to that output. If switching devices leaves the sound behind, pause and resume. **Off** saves silent video. Failure to capture game sound never switches to system audio. There is no microphone capture.
+- **Pause** clears the unsaved replay and persists across restarts. Minimizing the selected game suspends that capture. Restoring it starts a fresh replay. Switching games, changing quality or switching the audio source also starts fresh. Save first. A capture interruption longer than three seconds can also start a new buffer.
+- **Audio source** starts on **Game** and includes apps the game launches. **All apps** includes calls and notifications on the default output. A game audio failure never switches to system sound. **Off** disables all audio, including the microphone.
+- **Record microphone** uses your default Windows input while capturing a window. **Mic on** means enabled for the next recording. **Mic live** means the input is active. If a headset disconnects or access is blocked, recording continues and Reclip retries the microphone. Check your Windows input and microphone permissions if **Mic error** appears.
+- **Turning off the microphone clears its audio from the unsaved replay.** The video and game sound keep rolling. Turning it back on adds your voice from then on. Existing clips and saves already requested keep their original audio. Game sound and voice share one stereo track, so removing audio on export removes both.
 - **Clips folder** starts at `Videos\Reclip`. Changing it switches the gallery and future saves, leaving older files in place. Use the folder icon to open it. Settings live in `%LOCALAPPDATA%\Reclip\settings.json`.
 
 | Preset | Maximum height | Target frame rate | Target video bitrate |
@@ -49,11 +59,11 @@ These rates are ceilings for small windows. For instance, Balanced targets about
 
 The recorder tries GPU encoding first. If needed it tries a smaller format, then a CPU encoder capped at 720p30. Check **Settings → Recorder** while recording for the active encoder and resolution. Use **Performance** if game frame times suffer.
 
-The replay slider estimates how much memory the selected length, quality and audio will use. The rolling buffer holds compressed video and stereo PCM in memory. At the target rates, 30 seconds on Balanced uses about 51 MB of media, and two minutes on High uses about 323 MB. These estimates exclude the programs, graphics surfaces, keyframe alignment and any saves in progress. Clips normally start on a nearby keyframe and can include up to three extra seconds. If the keyframe is farther back, the writer can trim the extra footage before saving. That uncommon case takes more time and temporary disk space.
+The replay slider estimates memory for compressed video, stereo playback and mono mic audio. At target rates with both sources active, 30 seconds on Balanced uses about 54 MB and two minutes on High uses about 335 MB. The microphone adds about 2.9 MB per 30 seconds. These estimates exclude the programs, graphics surfaces, keyframe alignment and saves in progress. Clips normally start on a nearby keyframe and can include up to three extra seconds. If the keyframe is farther back, the writer can trim the extra footage before saving. That uncommon case takes more time and temporary disk space.
 
 ## Deleting a clip
 
-Click the trash icon beside the playback controls or press **Delete**. You can also open **Ctrl+L** and use the trash icon on any row. Check the [filename and size](docs/delete.png) before choosing **Move to Recycle Bin**. **Esc** cancels. This moves the **whole MP4**, including footage outside the trim. Separate exports stay where they are. Wait for any active export to finish or cancel it first.
+Use the trash icon on a thumbnail or beside the playback controls. **Delete** also works on a keyboard-selected or open clip. Check the [filename and size](docs/delete.png) before choosing **Move to Recycle Bin**. **Esc** cancels. This moves the **whole MP4**, including footage outside the trim. Separate exports stay where they are. Wait for any active export to finish or cancel it first.
 
 To undo the move, restore the file from the Windows Recycle Bin and press **F5**. Reclip requires a local drive that supports hard links, such as NTFS. If it can't confirm a safe move, it reports the problem. See [recovery details](docs/testing.md#deleting-and-restoring-files).
 
@@ -61,7 +71,7 @@ To undo the move, restore the file from the Windows Recycle Bin and press **F5**
 
 Click the time ruler or drag the orange playhead to inspect any part of a clip. Press **I** to mark the start and **O** to mark the end. You can scrub past either handle to extend a cut. Playback and export use only the selection.
 
-**Ctrl+Z** undoes a trim. **Ctrl+Y** or **Ctrl+Shift+Z** restores it. A drag counts as one change. The last 20 changes for the open clip are available until you change clips or close the gallery.
+**Ctrl+Z** undoes a trim. **Ctrl+Y** or **Ctrl+Shift+Z** restores it. A drag counts as one change. While the gallery stays open, Reclip remembers the selection, playhead, loop setting and up to 20 changes for the last 32 edited clips. Reopening an edit starts paused. Export the result before closing the gallery or changing folders to keep it.
 
 | Export | When to use it |
 | --- | --- |
@@ -75,7 +85,7 @@ The menu shows the planned height, frame rate and size. **~** marks an estimate.
 
 A full clip already under a size limit copies unchanged, including its original codec and tracks. Limits count decimal MB. If a file cannot fit, trim it shorter or pick a larger limit.
 
-**Remove audio from exports** strips audio from every new export while checked, even when the whole original would fit. The setting lasts until unchecked or the gallery closes. **M** affects preview sound only. Copying an existing file from **Clip library** always copies that file as it is.
+**Remove audio from exports** strips audio from every new export while checked, even when the whole original would fit. The setting lasts until unchecked or the gallery closes. **M** affects preview sound only. Copying an original MP4 from **Clips** always copies that file as it is.
 
 For imported clips with multiple audio tracks, a [notice above the timeline](docs/multitrack.png) tells you what will be shared. A complete file copy includes every track, even a separate mic recording you might not hear in preview. Re-encoding uses the first track. Choose **Remove all audio** there to share a silent copy.
 
@@ -87,25 +97,27 @@ The [export progress bar](docs/progress.png) replaces the export controls until 
 | --- | --- |
 | F8 by default | Save the replay during capture |
 | F1 | View shortcuts and change the save key |
-| Space | Play or pause |
+| Arrows / Enter | Select a clip in the grid or list and open it |
+| Page Up / Page Down | Move through the collection one page at a time |
+| Space | Open a selected clip, or play or pause in the editor |
 | Left / Right | Step by a frame, or hold Shift to move a second |
 | I / O | Mark the selection start or end |
-| Home / End | Jump to either edge of the selection |
+| Home / End | Jump to the first or last clip, or to an edge of the selection |
 | L / R | Toggle looping or reset the selection |
 | M | Mute preview audio |
 | Ctrl+Z / Ctrl+Y | Undo or redo a trim |
-| Ctrl+L | Open the full clip library |
-| Delete | Confirm moving the open clip to the Recycle Bin |
+| Ctrl+L | Return to the clip collection |
+| Delete | Confirm moving the selected or open clip to the Recycle Bin |
 | Ctrl+E | Export a new MP4 |
 | Ctrl+Shift+E | Export and copy the file on Windows |
 | Ctrl+O | Open the clips folder |
 | Ctrl+, | Open recording settings |
 | F5 | Refresh the gallery or open window list |
-| Esc | Dismiss the current panel |
+| Esc | Close the current panel or return from the player to Clips |
 
 ## Preview limitations
 
-Reclip targets a single capturable game window and SDR video. Protected content and some exclusive fullscreen games may show black frames or block capture. Try borderless windowed mode. Real Windows GPU performance, game audio synchronization and Windows-native editing need testing on your machine. See the [verification notes](docs/testing.md) for what's been exercised so far.
+Reclip targets a single capturable game window and SDR video. Protected content and some exclusive fullscreen games may show black frames or block capture. Try borderless windowed mode. The recorder keeps an active asynchronous encoder alive for an extra 250 ms on shutdown to reduce [a crash reported on NVIDIA hardware](https://github.com/ihyajb/reclip/pull/2). Allow for this when switching games. GPU performance, audio sync and Windows-native editing still need testing on your machine. See the [verification notes](docs/testing.md) for what's been exercised so far.
 
 ## License
 

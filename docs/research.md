@@ -109,7 +109,7 @@ The built-in **Test recording** now reports the actual H.264 profile, entropy mo
 
 ### Replay storage and saving
 
-[Medal offers memory or disk buffering](https://support.medal.tv/support/solutions/articles/48001165759-what-is-the-recording-buffer-) for clips. [Steam records to a drive with time and space limits](https://store.steampowered.com/gamerecording). Disk suits long sessions. For Reclip's short replays, keeping packets in RAM avoids about 5.4 GB of continuous video writes per hour at 12 Mbps. Holding two minutes of 20 Mbps video plus PCM requires about 323 MB before overhead. The [replay slider](../crates/core/src/lib.rs) makes that tradeoff visible before changing the length.
+[Medal offers memory or disk buffering](https://support.medal.tv/support/solutions/articles/48001165759-what-is-the-recording-buffer-) for clips. [Steam records to a drive with time and space limits](https://store.steampowered.com/gamerecording). Disk suits long sessions. For Reclip's short replays, keeping packets in RAM avoids about 5.4 GB of continuous video writes per hour at 12 Mbps. Two minutes of 20 Mbps video plus stereo playback require about 323 MB before overhead. Including mono microphone audio brings that to about 335 MB. The [replay slider](../crates/core/src/lib.rs) makes that tradeoff visible before changing the length.
 
 [OBS groups the replay around keyframes](https://github.com/obsproject/obs-studio/blob/master/plugins/obs-ffmpeg/obs-ffmpeg-mux.c) and [estimates replay memory in settings](https://github.com/obsproject/obs-studio/blob/master/frontend/settings/OBSBasicSettings.cpp#L4806-L4826). Reclip also keeps whole decodable groups, with time, count and byte limits. F8 snapshots shared references. Saves hold on to those packets until the writer finishes. The memory estimate excludes these pending saves. Expired history from a stalled capture now leaves the replay lock before its buffers are freed. Audio history stays short until the first keyframe.
 
@@ -121,7 +121,7 @@ For a [900-frame test](measurements/packet-memory.csv), x264 encoded the first m
 
 In a [simulated 120-second stream](measurements/silence.csv) with alternating silent and active 10 ms packets, retained PCM dropped from 23.04 to 11.52 MB and median CPU time in the packet test fell from 18.31 to 10.00 ms. On continuously nonzero data the difference was 18.44 to 18.84 ms, with identical storage. Putting the only set bit at the last sample cost 1.69 ms extra across two minutes. Already-flagged silence needed no retained PCM in either version. The benchmark fed 12,000 stereo 48 kHz packets in groups of four to the clock and collected the output in shared references. It rotated the prior, scalar and 64-byte comparison implementations over 24 rounds on a single Linux CPU. It excludes the device, replay lock, queue overhead and final AAC encode. A game or driver that adds dither instead of literal zeroes will see no memory saving.
 
-**Saving a replay.** The [MP4 writer](../crates/recorder/src/mux.rs) now reads borrowed PCM in 1,024-sample blocks, streams AAC into the muxer and reuses scratch memory for video and audio. The previous writer held all encoded audio until muxing. Recording itself still stores the same compressed video and stereo PCM.
+**Saving a replay.** The [MP4 writer](../crates/recorder/src/mux.rs) now reads borrowed PCM in 1,024-sample blocks, streams AAC into the muxer and reuses scratch memory for video and audio. The previous writer held all encoded audio until muxing. This comparison used compressed video and stereo PCM, with no microphone.
 
 | Buffered duration | Previous extra peak heap | Streaming extra peak heap | Previous CPU ms | Streaming CPU ms |
 | --- | ---: | ---: | ---: | ---: |
@@ -132,6 +132,14 @@ In a [simulated 120-second stream](measurements/silence.csv) with alternating si
 The [allocation measurements](measurements/save-heap.csv) exclude the replay and an already allocated output buffer. The test repeated one second of 1080p60 H.264 with 48 kHz stereo PCM to reach 7,200 pictures and 12,001 audio packets at 120 seconds. Cumulative allocations in that long save fell from 192.3 to 7.3 MB. The cumulative total counts every new allocation over the course of the save. The streaming encoder overlaps with the MP4 writer, so short saves need slightly more memory. [Process CPU measurements](measurements/save-cpu.csv) are medians of nine optimized, alternating trials after warm-up on one logical core. Streaming cost about 2% extra CPU during a save in this run. Disk time and live encoding were excluded. These comparisons isolated the streaming change before the final audio boundary fix.
 
 **Audio boundaries.** A loopback packet can straddle the replay's end. A marker placed only after the last selected sample affected seven of eight test outputs before the fix. Reclip now fills the unused part of the last AAC input block with silence. All eight paired outputs matched byte for byte with and without the out-of-range marker, and decoded tails were silent. The [regression tests](../crates/recorder/src/mux/tests.rs) cover packet overlap, priming, gaps and the last partial block.
+
+### Microphone recording
+
+The default microphone adds 96,000 bytes of PCM per second of continuous input at 48 kHz, 16 bits and one channel. That works out to 2.88 MB for 30 seconds and 11.52 MB for 120 seconds, before packet overhead and keyframe alignment. The recorder skips long packets of digital silence. Muting discards the live microphone queue. Saves already in progress keep their own references.
+
+The [save measurements](measurements/microphone-save.csv) compare stereo playback alone with the same input plus microphone. The median extra writer CPU time was **6.45 ms per 30-second save** and **24.21 ms per 120-second save**. Timing includes aligning the samples, mixing, AAC encoding and writing the MP4 to a local temporary file. It excludes capture, video encoding, full-size video I/O and the final disk sync.
+
+Each duration used one warm-up pair (trial 0) and eight alternating pairs on a shared Linux VM. The inputs were synthetic 10 ms audio packets and minimal H.264 sample headers. The figures above are medians of the paired differences in thread CPU time. Individual differences ranged from −6.50 to +15.66 ms at 30 seconds and from −103.17 to +80.34 ms at 120 seconds. Use these figures to gauge the amount of work in the writer. They cannot predict frame times in a Windows game.
 
 ### Rolling replay tests
 
