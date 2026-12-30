@@ -12,6 +12,8 @@ If your old list contains exactly the 34 original entries, the upgrade expands i
 
 The recorder compares the entire filename, ignoring ASCII capitalization and folder location. Any window using the same executable name can match. For games running through a shared runtime such as `javaw.exe`, use **Record** each time. Adding that runtime would make unrelated Java apps eligible for automatic recording. Disable automatic detection or remove an entry in **Known games** if it captures the wrong window.
 
+FiveM is the exception. Its process name includes the game build, such as `FiveM_b3258_GTAProcess.exe`, so the `FiveM_GTAProcess.exe` entry covers every build.
+
 Different editions can share one label. For instance, the Steam versions of [Path of Exile](https://steamdb.info/app/238960/config/) and [Path of Exile 2](https://steamdb.info/app/2694490/config/) both list `PathOfExileSteam.exe`. Reclip uses the series name for that file. A game can also have several entries, as with the [two graphics modes of Civilization VI](https://steamdb.info/app/289070/config/).
 
 ## Maintaining the list

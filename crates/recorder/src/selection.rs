@@ -38,12 +38,8 @@ impl Desktop {
         if !settings.auto {
             return None;
         }
-        let known = |w: &&GameWindow| {
-            settings
-                .games
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case(&w.exe))
-        };
+        let listed = reclip_core::game_lookup(&settings.games);
+        let known = |w: &&GameWindow| listed(&w.exe);
         let mut candidates = self.windows.iter().filter(known);
         let mut visible = candidates
             .clone()
@@ -74,6 +70,21 @@ mod tests {
     fn filenames_use_stable_game_names_and_never_private_window_titles() {
         assert_eq!(label(&window(1, "Cs2.Exe")), "Counter-Strike 2");
         assert_eq!(label(&window(1, "New game.EXE")), "New game");
+    }
+
+    #[test]
+    fn a_fivem_build_is_chosen_from_the_default_list() {
+        let desktop = Desktop {
+            windows: vec![
+                window(1, "FiveM.exe"),
+                window(2, "FiveM_b3258_GTAProcess.exe"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            desktop.choose(&Settings::default(), false, None, None),
+            Some(&desktop.windows[1])
+        );
     }
 
     #[test]

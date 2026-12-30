@@ -355,19 +355,42 @@ fn compare(left: &str, right: &str) -> std::cmp::Ordering {
     folded(left).cmp(folded(right))
 }
 
+const FIVEM: &str = "FiveM_GTAProcess.exe";
+
+/// FiveM names its game process after the build a server asks for, such as
+/// FiveM_b3258_GTAProcess.exe, with cl2_ in front of that for a second client.
+/// Treat them all as the one catalog entry, since new builds keep appearing.
+fn is_fivem_build(exe: &str) -> bool {
+    let name = exe.to_ascii_lowercase();
+    let Some(middle) = name
+        .strip_prefix("fivem_")
+        .and_then(|rest| rest.strip_suffix("gtaprocess.exe"))
+    else {
+        return false;
+    };
+    let build = middle.strip_prefix("cl2_").unwrap_or(middle);
+    build.is_empty()
+        || build
+            .strip_prefix('b')
+            .and_then(|rest| rest.strip_suffix('_'))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+}
+
 /// Most lists are already in catalog order. Check once per desktop scan
 /// so manually ordered preferences still match without sorting on every poll.
 pub fn game_lookup(games: &[String]) -> impl Fn(&str) -> bool + '_ {
     let sorted = games.is_sorted_by(|a, b| compare(a, b).is_le());
-    move |exe| match games {
+    let listed = move |exe: &str| match games {
         [only] => only.eq_ignore_ascii_case(exe),
         _ if sorted => games.binary_search_by(|file| compare(file, exe)).is_ok(),
         _ => games.iter().any(|game| game.eq_ignore_ascii_case(exe)),
-    }
+    };
+    move |exe| listed(exe) || (is_fivem_build(exe) && listed(FIVEM))
 }
 
 /// Show the same title in game detection, live status and clip filenames.
 pub fn game_label(exe: &str) -> &str {
+    let exe = if is_fivem_build(exe) { FIVEM } else { exe };
     if let Ok(index) = DEFAULT_GAMES.binary_search_by(|(file, _)| compare(file, exe)) {
         return DEFAULT_GAMES[index].1;
     }
@@ -420,6 +443,36 @@ mod tests {
             assert!(!game_lookup(&games)("game.exe"));
             games.reverse();
         }
+    }
+
+    #[test]
+    fn every_fivem_build_uses_the_one_catalog_entry() {
+        let mut games = crate::Settings::default().games;
+        let builds = [
+            "FiveM_GTAProcess.exe",
+            "FiveM_b3258_GTAProcess.exe",
+            "fivem_B3889_gtaprocess.EXE",
+            "FiveM_cl2_GTAProcess.exe",
+            "FiveM_cl2_b3258_GTAProcess.exe",
+        ];
+        for exe in builds {
+            assert!(game_lookup(&games)(exe), "{exe}");
+            assert_eq!(game_label(exe), "FiveM");
+        }
+        for exe in [
+            "FiveM.exe",
+            "FiveM_b_GTAProcess.exe",
+            "FiveM_b3258x_GTAProcess.exe",
+            "FiveM_b3258_DumpServer.exe",
+            "FiveM_ChromeBrowser.exe",
+        ] {
+            assert!(!game_lookup(&games)(exe), "{exe}");
+        }
+        // Removing the entry turns every build off. One exact build still works.
+        games.retain(|game| game != FIVEM);
+        assert!(!builds.iter().any(|exe| game_lookup(&games)(exe)));
+        let one = [builds[1].to_owned()];
+        assert!(game_lookup(&one)(builds[1]) && !game_lookup(&one)(builds[0]));
     }
 
     #[test]
