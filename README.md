@@ -178,7 +178,7 @@ Open [**Settings → Updates**](docs/updates.png) for the installed version, the
 
 - Reclip records one capturable window at a time, in SDR. Protected content and some exclusive fullscreen games may show black frames or block capture. Try borderless windowed mode.
 - When switching games, allow a moment for the old encoder to close. Reclip waits an extra 250 ms to reduce [a crash reported on NVIDIA hardware](https://github.com/ihyajb/reclip/pull/2).
-- Something went wrong? Look for `recorder.log` and `gallery.log` in `%TEMP%\Reclip`. They list versions, encoder details, errors and crashes, and can include game names and file paths. They stay on your PC, never grow beyond about 1 MB each and may be cleaned up by Windows.
+- Something went wrong? Look for `recorder.log` and `gallery.log` in `%TEMP%\Reclip`. They list versions, encoder details, errors and crashes, and can include game names and file paths. They stay on your PC, never grow beyond about 1 MB each and may be cleaned up by Windows. Then [open an issue](https://github.com/ihyajb/reclip/issues/new/choose).
 - If a crash interrupts a save, Reclip removes the unfinished file from your clips folder on a later start, once it is at least an hour old.
 
 The [verification notes](docs/testing.md) list what has been tested so far. See also the [performance and quality research](docs/research.md) and [all releases](https://github.com/ihyajb/reclip/releases).

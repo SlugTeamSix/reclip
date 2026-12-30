@@ -1,0 +1,75 @@
+name: Bug report
+description: Something crashed, broke or didn't work as expected.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping out. Please report one problem per issue. If a game isn't detected or records a black screen, use **Game problem** instead.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened?
+      description: What did you see, and what did you expect? Include the exact error message if there was one.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we make it happen again?
+      placeholder: |
+        1. Open a game and wait 30 seconds
+        2. Press F8
+        3. ...
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Where is the problem?
+      options:
+        - Recording or saving a replay
+        - Microphone or game sound
+        - Gallery, search or favorites
+        - Editor, playback or export
+        - Storage cleanup or deleting clips
+        - Tray, shortcuts or start with Windows
+        - Game performance
+        - Something else
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Reclip version
+      description: Shown beside Reclip in the title bar.
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      description: Press Win+R and run winver.
+      placeholder: Windows 11 24H2
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Graphics card and driver
+      description: Helpful for recording, export and performance problems.
+      placeholder: RTX 4070, driver 566.36
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log
+      description: |
+        Type `%TEMP%\Reclip` in the File Explorer address bar. Paste the last lines of `recorder.log`, or `gallery.log` for a gallery problem.
+        **This issue is public.** Logs can include game names and file paths with your Windows username. Remove anything you don't want to share.
+      render: text
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else?
+      description: Screenshots, a short clip, or the encoder shown in Settings → Recorder.
