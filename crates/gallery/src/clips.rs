@@ -175,7 +175,7 @@ impl Gallery {
             .w_full()
             .border_l_2()
             .border_color(if selected {
-                rgb(TEXT)
+                rgb(primary())
             } else {
                 rgba(0x00000000)
             })

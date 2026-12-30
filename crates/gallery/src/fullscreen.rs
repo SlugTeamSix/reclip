@@ -294,7 +294,13 @@ fn seekbar(bar: Button, trim: Timeline) -> Button {
                 .w_full()
                 .bg(rgb(0x393939))
                 .rounded_full()
-                .child(div().h_full().w(relative(pos)).bg(rgb(TEXT)).rounded_full())
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(pos))
+                        .bg(rgb(primary()))
+                        .rounded_full(),
+                )
                 .child(
                     div()
                         .absolute()

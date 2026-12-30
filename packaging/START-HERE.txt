@@ -105,6 +105,10 @@ Manage storage
   do not count toward the limit. Empty the bin yourself to free disk space.
   Use a local NTFS folder without links. Choose Turn off to stop cleanup.
 
+Change the color
+  Settings > Appearance sets the color of the main buttons, checkboxes and
+  sliders. Pick one or type a code such as #5B9DFF. White is the default.
+
 Share
   Recordings use one mix by default. To remove your voice later, turn on
   Keep separate audio tracks under Settings > Audio before saving. With

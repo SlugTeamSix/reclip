@@ -2,7 +2,7 @@
 
 Everything Reclip can do, in more detail than the [README](../README.md). New here? Start with [First clip](#first-clip).
 
-[First clip](#first-clip) · [Recording](#recording) · [Microphone and game sound](#microphone-and-game-sound) · [Browse your clips](#browse-your-clips) · [Trim and share](#trim-and-share) · [Delete a clip](#delete-a-clip) · [Manage storage](#manage-storage) · [Shortcuts](#shortcuts) · [Updates](#updates) · [Limitations and troubleshooting](#limitations-and-troubleshooting)
+[First clip](#first-clip) · [Recording](#recording) · [Microphone and game sound](#microphone-and-game-sound) · [Browse your clips](#browse-your-clips) · [Trim and share](#trim-and-share) · [Delete a clip](#delete-a-clip) · [Manage storage](#manage-storage) · [Change the color](#change-the-color) · [Shortcuts](#shortcuts) · [Updates](#updates) · [Limitations and troubleshooting](#limitations-and-troubleshooting)
 
 ## First clip
 
@@ -144,6 +144,12 @@ Only unstarred, unrenamed replays saved by Reclip count. The recorder moves the 
 **The folder can exceed the limit.** Favorites, renamed files, imports, exports, recording checks and clips from early builds stay outside the budget. Files in the Recycle Bin still take up disk space until you empty it. Reclip never empties the bin.
 
 Use a local NTFS folder without links or junctions. Reclip keeps favorites, game labels and storage settings per folder under `%LOCALAPPDATA%\Reclip\libraries`. Renaming or moving files outside Reclip can break those associations. If the folder is deleted and made again, a limit set for the old one stays paused until you turn it off and choose it again.
+
+## Change the color
+
+**Settings → Appearance** sets the primary color for the main buttons, checkboxes, sliders and whatever is selected. Pick a ready-made color, drag **Hue**, **Saturation** and **Brightness**, or type a code such as `#5B9DFF`. **White** is the default.
+
+The change applies right away and keeps the replay. Text on the buttons switches between dark and light to stay readable. If a color is too dark to see on the dark background, Reclip shows a lighter version of it.
 
 ## Shortcuts
 

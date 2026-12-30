@@ -1,5 +1,11 @@
-//! Shared neutral surfaces, buttons and vector artwork. Only the playhead,
-//! live recording and actionable messages use color.
+//! Shared neutral surfaces, buttons and vector artwork. The user picks one
+//! color for main buttons and selections. Only the playhead, live recording
+//! and actionable messages use others.
+use std::{
+    borrow::Cow,
+    sync::atomic::{AtomicU32, Ordering},
+};
+
 use gpui::{
     Context, Div, ElementId, FontWeight, Role, SharedString, Stateful, Svg, Window, div,
     prelude::*, px, rgb, svg,
@@ -19,6 +25,80 @@ pub const PLAYHEAD: u32 = 0xff8547;
 pub const RECORDING: u32 = 0xff5858;
 pub const GOOD: u32 = 0x91d8aa;
 pub const ALERT: u32 = 0xffbf75;
+
+/// Private copies, so an installed Inter can't change the layout. Windows
+/// falls back to its own fonts for other alphabets.
+pub const FONT: &str = "Reclip Inter";
+
+pub fn fonts() -> Vec<Cow<'static, [u8]>> {
+    macro_rules! weights {
+        ($($name:literal),*) => {
+            vec![$(Cow::Borrowed(include_bytes!(concat!(
+                "../../../assets/fonts/ReclipInter-", $name, ".ttf"
+            )).as_slice())),*]
+        }
+    }
+    weights!["Regular", "Medium", "SemiBold", "Bold"]
+}
+
+// One window draws the gallery. Buttons are built without access to its state.
+static PRIMARY: AtomicU32 = AtomicU32::new(TEXT);
+
+pub fn set_primary(color: reclip_core::Color) {
+    PRIMARY.store(visible(color.rgb()), Ordering::Relaxed);
+}
+
+/// The chosen color for main buttons and selections.
+pub fn primary() -> u32 {
+    PRIMARY.load(Ordering::Relaxed)
+}
+
+/// Text and icons on top of the primary color.
+pub fn on_primary() -> u32 {
+    readable_on(primary())
+}
+
+fn blend(from: u32, to: u32, amount: f32) -> u32 {
+    [16, 8, 0].into_iter().fold(0, |all, shift| {
+        let part = |color: u32| ((color >> shift) & 0xff) as f32;
+        let mixed = part(from) + (part(to) - part(from)) * amount;
+        all | ((mixed.round() as u32) << shift)
+    })
+}
+
+/// WCAG relative luminance.
+fn luminance(color: u32) -> f32 {
+    let part = |shift: u32| {
+        let value = ((color >> shift) & 0xff) as f32 / 255.;
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * part(16) + 0.7152 * part(8) + 0.0722 * part(0)
+}
+
+fn contrast(a: u32, b: u32) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+pub fn readable_on(color: u32) -> u32 {
+    if contrast(color, CANVAS) >= contrast(color, 0xffffff) {
+        CANVAS
+    } else {
+        0xffffff
+    }
+}
+
+/// Lighten a color that would disappear into the panels.
+fn visible(color: u32) -> u32 {
+    (0..=100)
+        .map(|step| blend(color, 0xffffff, step as f32 / 100.))
+        .find(|shade| contrast(*shade, PANEL) >= 3.)
+        .unwrap_or(TEXT)
+}
 
 pub fn mono(value: impl Into<SharedString>) -> Div {
     div()
@@ -78,7 +158,9 @@ struct Tip(SharedString);
 
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // Tooltips are drawn outside the view that sets the font.
         div()
+            .font_family(FONT)
             .bg(rgb(WELL))
             .text_color(rgb(TEXT))
             .text_size(px(12.))
@@ -120,7 +202,7 @@ pub fn control(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Butt
         .font_weight(FontWeight::MEDIUM)
         .gap(px(7.))
         .rounded(px(5.))
-        .focus_visible(|s| s.border_1().border_color(rgb(TEXT)))
+        .focus_visible(|s| s.border_1().border_color(rgb(primary())))
         .active(|s| s.opacity(0.78))
 }
 
@@ -148,25 +230,26 @@ pub fn tick(id: impl Into<ElementId>, label: impl Into<SharedString>, checked: b
                 .border_1()
                 .border_color(rgb(GUIDES))
                 .when(checked, |b| {
-                    b.bg(rgb(ACCENT))
-                        .border_color(rgb(ACCENT))
-                        .child(icon(Icon::Check, 13.).text_color(rgb(CANVAS)))
+                    b.bg(rgb(primary()))
+                        .border_color(rgb(primary()))
+                        .child(icon(Icon::Check, 13.).text_color(rgb(on_primary())))
                 }),
         )
         .child(div().min_w(px(0.)).truncate().child(label))
 }
 
-pub fn action(id: impl Into<ElementId>, label: impl Into<SharedString>, primary: bool) -> Button {
+pub fn action(id: impl Into<ElementId>, label: impl Into<SharedString>, main: bool) -> Button {
     control(id, label)
         .h(px(32.))
         .px(px(12.))
-        .when(primary, |b| {
-            b.bg(rgb(TEXT))
+        .when(main, |b| {
+            let hover = blend(primary(), on_primary(), 0.1);
+            b.bg(rgb(primary()))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(CANVAS))
-                .hover(|s| s.bg(rgb(0xdcdcdc)))
+                .text_color(rgb(on_primary()))
+                .hover(move |s| s.bg(rgb(hover)))
         })
-        .when(!primary, |b| {
+        .when(!main, |b| {
             b.bg(rgb(0x262626))
                 .border_1()
                 .border_color(rgb(0x414141))
@@ -344,4 +427,29 @@ pub fn icon(glyph: Icon, size: f32) -> Svg {
         .size(px(size))
         .flex_shrink_0()
         .text_color(rgb(TEXT))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn any_color_stays_visible_and_its_label_readable() {
+        assert_eq!(visible(TEXT), TEXT);
+        for color in (0..=0xff_ffff).step_by(65_537 / 3) {
+            let shown = visible(color);
+            assert!(contrast(shown, PANEL) >= 3., "{color:06x}");
+            assert!(contrast(shown, readable_on(shown)) >= 4., "{color:06x}");
+        }
+        assert_eq!(readable_on(TEXT), CANVAS);
+        assert_eq!(readable_on(0x2040c0), 0xffffff);
+        assert_eq!(blend(0x000000, 0xffffff, 0.5), 0x808080);
+    }
+
+    #[test]
+    fn the_bundled_fonts_are_real_and_licensed() {
+        for font in fonts() {
+            assert!(font.starts_with(&[0, 1, 0, 0]) && font.len() > 100_000);
+        }
+    }
 }

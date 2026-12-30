@@ -698,7 +698,7 @@ impl Gallery {
                 action("export", "Export MP4", true)
                     .h(px(34.))
                     .px(px(if compact { 10. } else { 14. }))
-                    .child(icon(Icon::Download, 16.).text_color(rgb(CANVAS)))
+                    .child(icon(Icon::Download, 16.).text_color(rgb(on_primary())))
                     .child(export_text)
                     .tooltip(hint(if cfg!(windows) {
                         "Export selection (Ctrl+E). Shift+click or Ctrl+Shift+E also copies the finished file."
@@ -763,9 +763,16 @@ impl Gallery {
                 .w(px(14.))
                 .rounded(px(3.))
                 .justify_center()
-                .bg(rgb(ACCENT))
+                .bg(rgb(primary()))
                 .cursor(gpui::CursorStyle::ResizeLeftRight)
-                .child(div().rounded_full().h(px(17.)).w(px(2.)).bg(rgb(0x444444)))
+                .child(
+                    div()
+                        .rounded_full()
+                        .h(px(17.))
+                        .w(px(2.))
+                        .bg(rgb(on_primary()))
+                        .opacity(0.75),
+                )
         };
         self.track(Track::Trim, cx)
             .flex_col()
@@ -802,7 +809,7 @@ impl Gallery {
                             .bottom(px(-2.))
                             .border_t_2()
                             .border_b_2()
-                            .border_color(rgb(ACCENT)),
+                            .border_color(rgb(primary())),
                     )
                     .child(handle(start))
                     .child(handle(end))

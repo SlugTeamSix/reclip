@@ -187,7 +187,7 @@ impl Gallery {
             .rounded(px(3.))
             .overflow_hidden()
             .bg(rgb(if total == 0 { BORDER } else { GUIDES }))
-            .child(div().bg(rgb(TEXT)).h_full().w(relative(share)));
+            .child(div().bg(rgb(primary())).h_full().w(relative(share)));
         let heading = row()
             .gap(px(11.))
             .child(title(format!("{} on disk", file_size(usage.total))))
@@ -205,7 +205,7 @@ impl Gallery {
             .child(legend(
                 format!("Unstarred replays ({})", usage.replays),
                 usage.replay_bytes,
-                TEXT,
+                primary(),
             ))
             .child(legend(
                 format!("Excluded from cleanup ({kept})"),

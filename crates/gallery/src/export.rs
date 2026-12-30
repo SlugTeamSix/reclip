@@ -133,7 +133,7 @@ impl Gallery {
                                 div()
                                     .h_full()
                                     .rounded_full()
-                                    .bg(rgb(ACCENT))
+                                    .bg(rgb(primary()))
                                     .w(relative(f32::from(p) / 100.)),
                             ),
                     )

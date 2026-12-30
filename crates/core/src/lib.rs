@@ -1,5 +1,6 @@
 //! Types shared across Reclip's two processes. Only the gallery needs a renderer.
 mod audio;
+mod color;
 pub mod icons;
 pub mod library;
 pub mod log;
@@ -9,6 +10,7 @@ pub use audio::{
     AppList, AppSound, AppStatus, AudioLevels, InputList, MAX_APPS, MicrophoneDevice, RecordingMix,
     SaveFeedback,
 };
+pub use color::Color;
 pub use shortcuts::{
     Key, MAX_SHORTCUTS, Modifiers, MouseButton, SAVE_LENGTHS, Shortcut, Trigger, valid_shortcuts,
 };
@@ -49,6 +51,8 @@ pub struct Settings {
     pub shortcuts: Vec<Shortcut>,
     pub hide_capture_border: bool,
     pub update_reminders: bool,
+    /// Main buttons and selections in the gallery.
+    pub accent: Color,
 }
 
 impl Settings {
@@ -117,6 +121,7 @@ impl Default for Settings {
             shortcuts: vec![Shortcut::default()],
             hide_capture_border: false,
             update_reminders: true,
+            accent: Color::default(),
         }
     }
 }
@@ -343,6 +348,7 @@ pub enum Command {
     EditShortcuts(bool),
     SetHideCaptureBorder(bool),
     SetUpdateReminders(bool),
+    SetAccent(Color),
     CheckForUpdates,
     DismissUpdate(updates::Release),
     SetQuality(Quality),

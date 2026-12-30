@@ -372,7 +372,7 @@ impl Gallery {
             .gap(px(0.))
             .justify_start()
             .rounded(px(7.))
-            .child(thumb.when(selected, |t| t.border_2().border_color(rgb(TEXT))))
+            .child(thumb.when(selected, |t| t.border_2().border_color(rgb(primary()))))
             .child(
                 row()
                     .mt(px(10.))

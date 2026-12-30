@@ -646,11 +646,7 @@ impl Render for Gallery {
             .track_focus(&self.focus)
             .size_full()
             .overflow_hidden()
-            .font_family(if cfg!(windows) {
-                "Segoe UI"
-            } else {
-                "Liberation Sans"
-            })
+            .font_family(FONT)
             .text_size(px(13.))
             .line_height(px(19.))
             .text_color(rgb(TEXT))

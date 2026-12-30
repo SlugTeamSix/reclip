@@ -969,6 +969,7 @@ impl Controller {
                 | Command::SetSaveFeedback(_)
                 | Command::SetHideCaptureBorder(_)
                 | Command::SetUpdateReminders(_)
+                | Command::SetAccent(_)
         );
         let old = self.state.settings.clone();
         let was_paused = self.paused;
@@ -1054,6 +1055,7 @@ impl Controller {
                 return result;
             }
             Command::SetSaveFeedback(option) => settings.save_feedback = option,
+            Command::SetAccent(color) => settings.accent = color,
             Command::SetMix(mix) => settings.mix = mix.clamped(),
             Command::SelectMicrophone(device) => {
                 if let Some(input) = &device {

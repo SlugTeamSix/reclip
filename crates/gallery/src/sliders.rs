@@ -23,6 +23,7 @@ pub enum Track {
     Buffer,
     Bitrate,
     Audio(crate::audio::Knob),
+    Color(crate::appearance::Channel),
 }
 
 pub enum Drag {
@@ -180,6 +181,7 @@ impl Gallery {
             Track::Buffer => ("buffer", "Replay length in seconds"),
             Track::Bitrate => ("bitrate", "Video bitrate in megabits per second"),
             Track::Audio(knob) => knob.label(),
+            Track::Color(channel) => channel.label(),
         };
         div()
             .id(id)
@@ -190,7 +192,7 @@ impl Gallery {
             .tab_index(0)
             .role(Role::Slider)
             .aria_label(label)
-            .focus_visible(|s| s.rounded(px(3.)).border_1().border_color(rgb(ACCENT)))
+            .focus_visible(|s| s.rounded(px(3.)).border_1().border_color(rgb(primary())))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |app, event: &MouseDownEvent, _, cx| {
@@ -300,7 +302,7 @@ impl Gallery {
                             .rounded_full()
                             .h_full()
                             .w(relative(value))
-                            .bg(rgb(ACCENT)),
+                            .bg(rgb(primary())),
                     )
                     .child(
                         div()
@@ -343,6 +345,7 @@ impl Gallery {
                     }
                     Track::Volume => self.set_volume(fraction),
                     Track::Audio(knob) => self.drag_audio(*knob, fraction),
+                    Track::Color(channel) => self.drag_color(*channel, fraction),
                     Track::Buffer => self.buffer_preview = Some(buffer_seconds(fraction)),
                     Track::Bitrate => self.bitrate_preview = Some(bitrate(fraction)),
                 }
@@ -353,13 +356,20 @@ impl Gallery {
     }
 
     pub fn release(&mut self, cx: &mut Context<Self>) {
-        if let Some(Drag::Slider {
-            before: Some(before),
-            ..
-        }) = self.drag.take()
-            && let Some(editor) = &mut self.editor
-        {
-            editor.history.record(before, editor.trim);
+        match self.drag.take() {
+            Some(Drag::Slider {
+                before: Some(before),
+                ..
+            }) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.history.record(before, editor.trim);
+                }
+            }
+            Some(Drag::Slider {
+                track: Track::Color(_),
+                ..
+            }) => self.commit_color(cx),
+            _ => {}
         }
         self.commit_audio(cx);
         if let Some(value) = self.buffer_preview.take()

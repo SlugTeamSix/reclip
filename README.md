@@ -23,6 +23,7 @@ No account, no uploads, no ads.
 - **Your own shortcuts.** Set up to six keys, mouse buttons or controller combos, each with its own clip length.
 - **Quick editing.** Trim frame by frame on a timeline with pictures and a waveform, then export at full quality or under 10 or 20 MB.
 - **Tidy library.** Browse by day, game or favorites, search, rename, and set an optional storage limit.
+- **Your color.** Pick any color for the buttons, sliders and highlights.
 - **Light and private.** Native Rust, GPU encoding, and a recorder that keeps working in the tray after you close the window. Clips stay on your PC.
 
 ![The Reclip editor with a trimmed clip, timeline pictures and an audio waveform](docs/editor.png)
@@ -108,4 +109,4 @@ See [building and testing](docs/testing.md#build-from-source-on-windows) for the
 
 ## License
 
-[MIT](LICENSE). Third-party components have their own licenses, listed in [THIRD-PARTY-NOTICES.txt](packaging/THIRD-PARTY-NOTICES.txt). The save overlay uses a [subset of Inter](assets/fonts/README.md) under the [SIL Open Font License](assets/fonts/OFL.txt).
+[MIT](LICENSE). Third-party components have their own licenses, listed in [THIRD-PARTY-NOTICES.txt](packaging/THIRD-PARTY-NOTICES.txt). The interface and save overlay use [subsets of Inter](assets/fonts/README.md) under the [SIL Open Font License](assets/fonts/OFL.txt).

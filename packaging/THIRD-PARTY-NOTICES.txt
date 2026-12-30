@@ -42358,8 +42358,9 @@ Therefore, the whole of this crate is Apache 2 with LLVM Exception licensed.
 ==============================================================================
 This project is under the Apache License v2.0 with LLVM Exceptions:
 ==============================================================================
-Inter | Save overlay font in reclip.exe
+Inter | Interface font in reclip-gallery.exe, save overlay font in reclip.exe
 
+The ReclipInter TTFs are modified subsets of Inter, named Reclip Inter.
 ReclipOverlay.ttf is a modified subset of Inter, named Reclip Overlay.
 https://github.com/rsms/inter
 

@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod appearance;
 mod audio;
 #[cfg(windows)]
 mod clipboard;
@@ -56,6 +57,7 @@ enum Panel {
     Games,
     Windows,
     Shortcuts,
+    Appearance,
     Updates,
     Export,
     Balance,
@@ -103,6 +105,7 @@ struct Gallery {
     saving_library: bool,
     favorites: organize::Favorites,
     storage: storage::Storage,
+    appearance: appearance::Appearance,
     hover: hover::Hover,
     game_filters: UniformListScrollHandle,
     date_filters: UniformListScrollHandle,
@@ -272,6 +275,7 @@ impl Gallery {
             saving_library: false,
             favorites: Default::default(),
             storage: Self::storage_field(window, cx),
+            appearance: Self::color_field(window, cx),
             hover: Default::default(),
             game_filters: UniformListScrollHandle::new(),
             date_filters: UniformListScrollHandle::new(),
@@ -344,6 +348,7 @@ impl Gallery {
         }
         self.connected = true;
         self.snapshot = state;
+        self.confirm_color(self.snapshot.settings.accent);
         if games_changed {
             self.confirm_typed_game(cx);
         }
@@ -479,6 +484,9 @@ impl Gallery {
         self.storage.clear_review();
         if panel == Some(Panel::Storage) {
             self.reset_storage(cx);
+        }
+        if panel == Some(Panel::Appearance) {
+            self.reset_color(cx);
         }
         if panel == Some(Panel::Filters) {
             self.locate_filters();
@@ -821,6 +829,10 @@ fn start() -> Result<(), String> {
     let application = gpui::Application::with_platform(platform.clone());
 
     application.run(move |cx: &mut App| {
+        // Without them, Windows picks its own interface font.
+        if let Err(error) = cx.text_system().add_fonts(theme::fonts()) {
+            reclip_core::log::write(format_args!("Can't load the interface font. {error:#}"));
+        }
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();

@@ -218,7 +218,7 @@ impl Gallery {
         };
         let key = action(("shortcut", index), format!("Change {name}"), false)
             .w(px(176.))
-            .when(listening, |b| b.border_color(rgb(TEXT)))
+            .when(listening, |b| b.border_color(rgb(primary())))
             .when(busy, |b| b.text_color(rgb(ALERT)))
             .child(div().truncate().child(label))
             .tooltip(hint(if busy {

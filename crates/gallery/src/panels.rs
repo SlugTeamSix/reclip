@@ -173,7 +173,7 @@ impl Gallery {
             .id("tabs")
             .role(Role::TabList)
             .px(px(24.))
-            .gap(px(24.))
+            .gap(px(16.))
             .flex_shrink_0()
             .children(
                 [
@@ -183,6 +183,7 @@ impl Gallery {
                     (Panel::Games, "Known games"),
                     (Panel::Windows, "Open windows"),
                     (Panel::Shortcuts, "Shortcuts"),
+                    (Panel::Appearance, "Appearance"),
                     (Panel::Updates, "Updates"),
                 ]
                 .into_iter()
@@ -194,7 +195,8 @@ impl Gallery {
                         .rounded(px(0.))
                         .border_b_2()
                         .when(panel == tab, |b| {
-                            b.border_color(rgb(TEXT)).font_weight(FontWeight::SEMIBOLD)
+                            b.border_color(rgb(primary()))
+                                .font_weight(FontWeight::SEMIBOLD)
                         })
                         .when(panel != tab, |b| {
                             b.text_color(rgb(MUTED))
@@ -215,6 +217,7 @@ impl Gallery {
             Panel::Rename => return self.rename_dialog(cx),
             Panel::Balance => return self.balance_dialog(cx),
             Panel::Shortcuts => self.shortcuts(compact, cx).into_any_element(),
+            Panel::Appearance => self.appearance_panel(compact, cx).into_any_element(),
             Panel::Updates => self.updates_panel(compact, cx).into_any_element(),
             Panel::Games => self.games(cx).into_any_element(),
             Panel::Windows => self.windows(cx).into_any_element(),
@@ -297,11 +300,11 @@ impl Gallery {
                             row()
                                 .size(px(14.))
                                 .border_1()
-                                .border_color(rgb(if selected { TEXT } else { GUIDES }))
+                                .border_color(rgb(if selected { primary() } else { GUIDES }))
                                 .rounded_full()
                                 .justify_center()
                                 .when(selected, |r| {
-                                    r.child(div().size(px(8.)).rounded_full().bg(rgb(TEXT)))
+                                    r.child(div().size(px(8.)).rounded_full().bg(rgb(primary())))
                                 }),
                         )
                         .child(label)
@@ -826,7 +829,7 @@ impl Gallery {
                         control("auto", "Automatic game detection")
                             .role(Role::Switch)
                             .aria_toggled(if auto { Toggled::True } else { Toggled::False })
-                            .bg(rgb(if auto { TEXT } else { BORDER }))
+                            .bg(rgb(if auto { primary() } else { BORDER }))
                             .w(px(40.))
                             .h(px(22.))
                             .px(px(3.))
@@ -836,7 +839,7 @@ impl Gallery {
                             .child(
                                 div()
                                     .size(px(16.))
-                                    .bg(rgb(if auto { CANVAS } else { TEXT }))
+                                    .bg(rgb(if auto { on_primary() } else { TEXT }))
                                     .rounded_full(),
                             )
                             .on_click(cx.listener(move |app, _, _, cx| {
@@ -891,7 +894,7 @@ impl Gallery {
                     )
                     .child(
                         action("add-game-name", "Add this game", true)
-                            .child(icon(Icon::Add, 15.).text_color(rgb(CANVAS)))
+                            .child(icon(Icon::Add, 15.).text_color(rgb(on_primary())))
                             .child("Add")
                             .on_click(cx.listener(|app, _, _, cx| app.add_typed_game(cx))),
                     ),
@@ -996,7 +999,7 @@ impl Gallery {
                     .child(muted(format!("{}   ·   PID {}", target.exe, target.pid)).truncate()),
             )
             .when(known, |r| {
-                r.child(icon(Icon::Check, 18.).mx(px(8.)).text_color(rgb(ACCENT)))
+                r.child(icon(Icon::Check, 18.).mx(px(8.)).text_color(rgb(primary())))
             })
             .when(!known, |r| {
                 r.child(
