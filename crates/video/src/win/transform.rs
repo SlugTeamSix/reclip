@@ -302,10 +302,11 @@ impl Drop for Transform {
             }
             let _ = self.activation.ShutdownObject();
         }
-        // NVIDIA's worker can still be waiting on the encoder's event lock here,
-        // and it holds no reference of its own. Let it leave before the fields
-        // below release the encoder, or it wakes up inside freed memory.
-        if self.events.is_some() {
+        // An NVIDIA worker can still be returning from QueueEvent after
+        // ShutdownObject. Hold the COM references a little longer for
+        // asynchronous streams. Format negotiation can reject several
+        // candidates before BEGIN_STREAMING and needs no per-candidate wait.
+        if self.streaming && self.events.is_some() {
             thread::sleep(Duration::from_millis(250));
         }
     }
