@@ -116,6 +116,7 @@ struct Controller {
     tray: Tray,
     gallery: Option<Gallery>,
     audio: AudioPanel,
+    storage: crate::storage::Maintenance,
     watch_windows: bool,
     sent: Option<Snapshot>,
     config_path: PathBuf,
@@ -169,10 +170,36 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
             platform::writer_priority();
             for job in requests {
                 let result = std::panic::catch_unwind(|| {
-                    mux::save_with_mix(job.clip, &job.folder, &job.game, job.when, job.mix)
+                    mux::save_recording(job.clip, &job.folder, &job.game, job.when, job.mix)
                 })
                 .unwrap_or_else(|_| Err(anyhow!("The MP4 writer stopped unexpectedly")));
-                let _ = sender.send(Input::Saved(result));
+                // A catalog write failure must never hide a published MP4
+                // or register an imported file as a recorder-owned replay.
+                let saved = match result {
+                    Ok(saved) => saved,
+                    Err(error) => {
+                        let _ = sender.send(Input::Saved(Err(error)));
+                        continue;
+                    }
+                };
+                let indexed = saved.recording.and_then(|recording| {
+                    std::panic::catch_unwind(|| {
+                        library::catalog::Store::for_folder(&job.folder)?.recorded(
+                            &saved.path,
+                            &job.game,
+                            recording,
+                        )
+                    })
+                    .unwrap_or_else(|_| {
+                        Err(std::io::Error::other(
+                            "Library indexing stopped unexpectedly",
+                        ))
+                    })
+                });
+                let _ = sender.send(Input::Saved(Ok(saved.path)));
+                if !matches!(indexed, Ok(false)) {
+                    let _ = sender.send(Input::Indexed(job.folder, indexed));
+                }
             }
         })?;
     let releases = Checker::load(&path);
@@ -182,6 +209,7 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
         tray,
         gallery: None,
         audio: AudioPanel::default(),
+        storage: Default::default(),
         watch_windows: false,
         sent: None,
         config_path: path,
@@ -233,7 +261,12 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
                 if let Err(error) = app.handle(input) {
                     app.notice(format!("{error:#}"), true);
                 }
-                if !cfg!(windows) && app.gallery.is_none() {
+                if app.gallery.is_none()
+                    && let Err(error) = app.storage.start_next(&app.tx)
+                {
+                    app.notice(format!("Couldn't start storage cleanup. {error}"), true);
+                }
+                if !cfg!(windows) && app.gallery.is_none() && !app.storage.busy() {
                     break;
                 }
             }
@@ -260,6 +293,8 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
         app.publish();
     }
 
+    // Stop before the next recycle. The active one must finish its recovery checks.
+    app.storage.pause();
     app.audio.stop_test(&mut app.state);
     if let Some(gallery) = app.gallery.take() {
         gallery.close();
@@ -270,6 +305,8 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
     if let Some(session) = app.stopping.take() {
         session.join();
     }
+    // Let any shell operation finish its recovery checks before exit.
+    app.storage.finish();
     // Close the queue, letting a just-saved clip finish even if Quit followed F8.
     drop(app.writer);
     let _ = worker.join();
@@ -366,6 +403,11 @@ impl Controller {
         }
         self.audio
             .watch(false, &mut self.state, self.session.as_mut(), &self.tx)?;
+        // An active shell operation cannot be interrupted safely. Keep the
+        // tray responsive and open on Cleaned so the first scan is current.
+        if self.storage.pause() {
+            return Ok(());
+        }
         self.gallery = Some(Gallery::open(self.tx.clone())?);
         self.state.start_on_login = platform::start_on_login();
         self.watch_windows = false;
@@ -459,6 +501,9 @@ impl Controller {
                 if let Some(gallery) = self.gallery.take() {
                     gallery.close();
                 }
+                // Recheck the persisted limit even after an interrupted quit
+                // or if the editor closed before its final message arrived.
+                self.storage.request(&self.state.settings.folder);
                 self.sent = None;
                 self.audio
                     .watch(false, &mut self.state, self.session.as_mut(), &self.tx)?;
@@ -576,6 +621,18 @@ impl Controller {
                     // retry rather than covering a successful input test.
                     self.state.inputs.test_error = result.err().map(|error| error.to_string());
                 }
+            }
+            Input::Indexed(folder, result) => {
+                if result.context("Replay saved, but it couldn't be indexed for cleanup")? {
+                    self.storage.request(&folder);
+                }
+            }
+            Input::Cleaned(result) => {
+                if self.storage.finish() {
+                    self.open()?;
+                    self.tick();
+                }
+                result.context("Automatic cleanup stopped")?;
             }
             Input::Saved(result) => {
                 self.saves = self.saves.saturating_sub(1);
@@ -803,6 +860,21 @@ impl Controller {
                 if let Some(s) = &self.session {
                     s.replay.lock().resize(settings.buffer_seconds);
                 }
+            }
+            Command::StorageChanged => {
+                self.storage.request(&settings.folder);
+                return Ok(());
+            }
+            Command::ClipRenamed { old, new } => {
+                if self.state.saved.as_ref() == Some(&old)
+                    && new.parent() == Some(settings.folder.as_path())
+                    && new
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+                {
+                    self.state.saved = Some(new);
+                }
+                return Ok(());
             }
             Command::SetFolder(folder) => {
                 config::check_folder(&folder)?;

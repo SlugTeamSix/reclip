@@ -647,6 +647,115 @@ fn wait_for(player: &Player, accept: impl Fn(&Snapshot) -> bool) -> Result<Snaps
 }
 
 #[test]
+#[ignore = "needs FFmpeg and the platform's video playback APIs"]
+fn hover_starts_at_zero_ignores_transport_and_releases_at_clip_end() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = fixture(dir.path(), Audio::Marker)?;
+    let hover = Player::open_hover(path.clone(), 160);
+    let changes = hover.notifications();
+    hover.set_playing(false);
+    hover.set_range(1_200, 1_600, true);
+    hover.set_muted(false);
+    hover.set_volume(1.);
+    hover.seek(1_500);
+    hover.set_preview_width(1920);
+    let mut colors = Vec::new();
+    let start = Instant::now();
+    while !changes.is_closed() || !changes.is_empty() {
+        ensure!(
+            start.elapsed() < Duration::from_secs(10),
+            "Hover did not finish"
+        );
+        if changes.try_recv().is_err() {
+            thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        let state = hover.poll();
+        ensure!(state.error.is_none(), "Hover error: {:?}", state.error);
+        if let Some(frame) = state.frame {
+            assert_eq!((frame.width, frame.height), (160, 90));
+            colors.push(red(&frame));
+        }
+    }
+    assert!(
+        (2..=20).contains(&colors.len()),
+        "Received {} frames",
+        colors.len()
+    );
+    assert_eq!(colors.first(), Some(&true));
+    assert_eq!(colors.last(), Some(&false));
+    let done = hover.poll();
+    assert!(!done.playing && done.frame.is_none());
+    assert!(done.position_ms.abs_diff(2_000) <= 33);
+    fs::remove_file(path)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs FFmpeg and the platform's video playback APIs"]
+fn hover_caps_size_duration_and_pending_frames_and_can_be_cancelled() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("long.mp4");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=768x432:r=60:d=6",
+            "-threads",
+            "1",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "300",
+        ])
+        .arg(&path)
+        .status()?;
+    ensure!(status.success(), "Could not make hover fixture");
+    let hover = Player::open_hover(path.clone(), u32::MAX);
+    let first = wait_for(&hover, |s| s.playing && s.frame.is_some())?;
+    let frame = first.frame.unwrap();
+    assert_eq!((frame.width, frame.height), (384, 216));
+    let changes = hover.notifications();
+    let start = Instant::now();
+    // Deliberately stop polling. A blocked UI must not accumulate images or
+    // keep a decoder alive beyond the end of a one-shot preview.
+    while !changes.is_closed() {
+        ensure!(
+            start.elapsed() < Duration::from_secs(9),
+            "Hover did not finish"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(changes.len(), 1);
+    let done = hover.poll();
+    assert!(done.error.is_none() && !done.playing);
+    assert_eq!(done.position_ms, 5_000);
+    assert_eq!(done.frame.unwrap().bgra.len(), 384 * 216 * 4);
+    assert!(hover.poll().frame.is_none());
+
+    let other = Player::open_hover(path.clone(), 96);
+    wait_for(&other, |s| s.frame.as_ref().is_some_and(|f| f.width == 96))?;
+    let stopped = other.stop();
+    drop(other);
+    let start = Instant::now();
+    while !stopped.is_closed() {
+        ensure!(
+            start.elapsed() < Duration::from_secs(3),
+            "Hover cancellation timed out"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    fs::remove_file(path)?;
+    Ok(())
+}
+
+#[test]
 #[ignore = "needs FFmpeg for the fixture and the platform's video playback APIs"]
 fn preview_seeks_steps_loops_and_pauses_at_selection_end() -> Result<()> {
     let dir = tempfile::tempdir()?;

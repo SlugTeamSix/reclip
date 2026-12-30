@@ -174,12 +174,13 @@ impl Gallery {
             .id("tabs")
             .role(Role::TabList)
             .px(px(24.))
-            .gap(px(20.))
+            .gap(px(18.))
             .flex_shrink_0()
             .children(
                 [
                     (Panel::Recorder, "Recorder"),
                     (Panel::Audio, "Audio"),
+                    (Panel::Storage, "Storage"),
                     (Panel::Games, "Known games"),
                     (Panel::Windows, "Open windows"),
                     (Panel::Shortcuts, "Shortcuts"),
@@ -210,6 +211,9 @@ impl Gallery {
         let body = match panel {
             Panel::Recorder => self.recorder(compact, cx).into_any_element(),
             Panel::Audio => self.audio_settings(compact, cx).into_any_element(),
+            Panel::Storage => self.storage_panel(compact, cx).into_any_element(),
+            Panel::Filters => return self.filters_dialog(height, cx),
+            Panel::Rename => return self.rename_dialog(cx),
             Panel::Balance => return self.balance_dialog(cx),
             Panel::Shortcuts => self.shortcuts(compact, cx).into_any_element(),
             Panel::Updates => self.updates_panel(compact, cx).into_any_element(),
@@ -352,6 +356,9 @@ impl Gallery {
                             ("Export MP4", "Ctrl+E"),
                             #[cfg(windows)]
                             ("Export and copy", "Ctrl+Shift+E"),
+                            ("Find clips", "Ctrl+F"),
+                            ("Favorite", "Ctrl+D"),
+                            ("Rename clip", "F2"),
                             ("Delete clip", "Delete"),
                             ("Back to clips", "Ctrl+L"),
                             ("Clips folder", "Ctrl+O"),
@@ -756,7 +763,7 @@ impl Gallery {
             )
     }
 
-    fn storage(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn storage(&self, cx: &mut Context<Self>) -> Div {
         let folder = self.snapshot.settings.folder.display().to_string();
         row()
             .flex_shrink_0()
@@ -996,6 +1003,15 @@ impl Gallery {
     }
 
     pub(super) fn pick_path(&mut self, game: bool, cx: &mut Context<Self>) {
+        if !game && self.saving_library {
+            self.show(
+                "Saving your library. Try changing folders again in a moment.",
+                None,
+                false,
+                cx,
+            );
+            return;
+        }
         let result = cx.prompt_for_paths(PathPromptOptions {
             files: game,
             directories: !game,

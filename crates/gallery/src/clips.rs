@@ -1,6 +1,7 @@
 //! Compact sidebar and optional list view for the same local MP4s.
 use crate::{
     Gallery,
+    collection::caption,
     sliders::Scrollbar,
     theme::*,
     timeline::{clock, file_size},
@@ -73,6 +74,9 @@ impl Gallery {
                 // GPUI measures a single item before laying out the real viewport.
                 if (range.len() > 1 || app.clips.len() == 1) && range != *visible {
                     *visible = range.clone();
+                    if expanded {
+                        app.stop_hover(cx);
+                    }
                     app.request_previews(cx);
                 }
                 range
@@ -96,7 +100,7 @@ impl Gallery {
         let selected = self.editor.as_ref().is_some_and(|e| &e.clip == clip)
             || (expanded && self.browse.cursor.and_then(|i| self.clips.get(i)) == Some(clip));
         let image = self.previews.card(clip);
-        let (name, stamp) = caption(&clip.name);
+        let (name, stamp) = caption(&self.clips.catalog, clip);
         let details = if expanded {
             stamp.map_or_else(
                 || file_size(clip.bytes),
@@ -119,7 +123,7 @@ impl Gallery {
             })
             .when_some(image, |r, (frame, duration)| {
                 r.child(
-                    img(frame)
+                    img(self.hover.frame(clip).unwrap_or(frame))
                         .size_full()
                         .object_fit(ObjectFit::Cover)
                         .rounded(px(3.)),
@@ -145,18 +149,32 @@ impl Gallery {
             .px(px(13.))
             .gap(px(12.))
             .rounded(px(0.))
-            .tooltip(hint(format!(
-                "{}.mp4   ·   {}",
-                clip.name,
-                file_size(clip.bytes)
-            )))
+            .when(!expanded, |b| {
+                b.tooltip(hint(format!(
+                    "{}.mp4   ·   {}",
+                    clip.name,
+                    file_size(clip.bytes)
+                )))
+            })
             .child(thumb)
             .child(
                 column()
                     .flex_1()
                     .min_w(px(0.))
                     .gap(px(3.))
-                    .child(title(name.to_owned()).text_size(px(13.)).truncate())
+                    .child(
+                        row()
+                            .gap(px(5.))
+                            .when(!expanded && self.starred(clip), |r| {
+                                r.child(icon(Icon::StarFilled, 12.).text_color(rgb(ALERT)))
+                            })
+                            .child(
+                                title(name.to_owned())
+                                    .min_w(px(0.))
+                                    .text_size(px(13.))
+                                    .truncate(),
+                            ),
+                    )
                     .child(
                         muted(details)
                             .text_size(px(12.))
@@ -185,6 +203,9 @@ impl Gallery {
             .when(!selected, |r| r.hover(|s| s.bg(rgb(HOVER))))
             .child(entry);
         if expanded {
+            let r = Self::track_hover(r, clip, cx)
+                .child(self.favorite_button(clip, true, cx))
+                .child(self.rename_button(clip, true, cx));
             #[cfg(windows)]
             let r = {
                 let file = path.clone();
@@ -210,69 +231,6 @@ impl Gallery {
             .child(self.delete_button(clip, true, cx).mr(px(10.)))
         } else {
             r
-        }
-    }
-}
-
-/// Reclip filenames begin with local recording time. Preserve arbitrary MP4
-/// names exactly, including names whose first characters are multibyte UTF-8.
-pub(super) fn caption(name: &str) -> (&str, Option<String>) {
-    let Some((prefix, game)) = name.split_at_checked(20) else {
-        return (name, None);
-    };
-    let valid = prefix.bytes().enumerate().all(|(i, byte)| match i {
-        4 | 7 | 13 | 16 => byte == b'-',
-        10 | 19 => byte == b' ',
-        _ => byte.is_ascii_digit(),
-    });
-    if !valid
-        || game.is_empty()
-        || !("01"..="31").contains(&&prefix[8..10])
-        || &prefix[11..13] > "23"
-        || &prefix[14..16] > "59"
-        || &prefix[17..19] > "59"
-    {
-        return (name, None);
-    }
-    let month = match &prefix[5..7] {
-        "01" => "Jan",
-        "02" => "Feb",
-        "03" => "Mar",
-        "04" => "Apr",
-        "05" => "May",
-        "06" => "Jun",
-        "07" => "Jul",
-        "08" => "Aug",
-        "09" => "Sep",
-        "10" => "Oct",
-        "11" => "Nov",
-        "12" => "Dec",
-        _ => return (name, None),
-    };
-    let day = prefix[8..10].trim_start_matches('0');
-    let time = prefix[11..19].replace('-', ":");
-    (game, Some(format!("{month} {day}  ·  {time}")))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::caption;
-
-    #[test]
-    fn captions_recognize_recordings_and_keep_imported_names() {
-        assert_eq!(
-            caption("2026-12-29 19-08-33 Rocket League (1)"),
-            ("Rocket League (1)", Some("Dec 29  ·  19:08:33".into()))
-        );
-        for name in [
-            "🎮🎲漢字☀️遊戲.mp4",
-            "Any old game name with spaces",
-            "2026-13-07 12-34-56 invalid date",
-            "2026-06-00 12-00-00 imported name",
-            "2026-06-14 25-34-56 imported name",
-            "test",
-        ] {
-            assert_eq!(caption(name), (name, None));
         }
     }
 }

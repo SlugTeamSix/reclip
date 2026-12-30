@@ -58,7 +58,7 @@ fn open(path: &Path) -> io::Result<fs::File> {
         .open(path)
 }
 
-fn file_id(file: &fs::File) -> io::Result<FILE_ID_INFO> {
+pub(super) fn file_id(file: &fs::File) -> io::Result<FILE_ID_INFO> {
     let meta = file.metadata()?;
     if !meta.is_file() || is_reparse_point(&meta) {
         return Err(io::Error::other(

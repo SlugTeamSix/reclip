@@ -228,6 +228,11 @@ pub enum Icon {
     Newest,
     Oldest,
     Info,
+    Search,
+    Filter,
+    Star,
+    StarFilled,
+    Pencil,
 }
 
 pub fn icon(glyph: Icon, size: f32) -> Svg {
@@ -307,6 +312,15 @@ pub fn icon(glyph: Icon, size: f32) -> Svg {
         List => stroke!(r#"<path d="M4 5h2m4 0h10M4 12h2m4 0h10M4 19h2m4 0h10"/>"#),
         Newest => stroke!(r#"<path d="M5 4v16m-3-3 3 3 3-3M11 5h10m-10 6h7m-7 6h4"/>"#),
         Oldest => stroke!(r#"<path d="M5 20V4M2 7l3-3 3 3M11 5h4m-4 6h7m-7 6h10"/>"#),
+        Search => stroke!(r#"<circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5"/>"#),
+        Filter => stroke!(r#"<path d="M3 5h18M6 12h12M10 19h4"/>"#),
+        Star => stroke!(
+            r#"<path d="m12 2.5 3 6.3 6.9 1-5 4.8 1.2 6.8-6.1-3.2-6.1 3.2 1.2-6.8-5-4.8 6.9-1Z"/>"#
+        ),
+        StarFilled => stroke!(
+            r#"<path fill="black" d="m12 2.5 3 6.3 6.9 1-5 4.8 1.2 6.8-6.1-3.2-6.1 3.2 1.2-6.8-5-4.8 6.9-1Z"/>"#
+        ),
+        Pencil => stroke!(r#"<path d="M3 21l1-5L17 3a2.8 2.8 0 0 1 4 4L8 20l-5 1ZM14 6l4 4"/>"#),
         Info => stroke!(r#"<circle cx="12" cy="12" r="9.5"/><path d="M12 11v6m0-10v.4"/>"#),
     };
     // GPUI's SVG renderer requires an explicit tint on the glyph itself.

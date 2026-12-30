@@ -30,7 +30,7 @@ Starting with Preview 5, open **Settings → Updates**. Compare the installed ve
 
 ### Preparing a version
 
-Change `workspace.package.version` in [Cargo.toml](../Cargo.toml), run `cargo check --workspace` to refresh Cargo.lock and build both programs. The [Windows resources](../assets/windows/build.rs), command line, gallery and recorder use that same version. Use the matching tag when publishing a GitHub release, such as `v0.1.0-preview.7` for `0.1.0-preview.7`. A Git tag alone won't trigger a reminder.
+Change `workspace.package.version` in [Cargo.toml](../Cargo.toml), run `cargo check --workspace` to refresh Cargo.lock and build both programs. The [Windows resources](../assets/windows/build.rs), command line, gallery and recorder use that same version. Use the matching tag when publishing a GitHub release, such as `v0.1.0-preview.8` for `0.1.0-preview.8`. A Git tag alone won't trigger a reminder.
 
 The [checker](../crates/recorder/src/updates.rs) compares [semantic versions](https://semver.org/) in the first 100 public [GitHub releases](https://docs.github.com/en/rest/releases/releases#list-releases). It skips drafts and invalid tags. A preview accepts stable and prerelease versions. A stable build skips both prerelease tags and releases marked as prereleases on GitHub. The highest eligible version wins regardless of publication order. The [release link](../crates/core/src/updates.rs) is built from the validated tag and a fixed repository URL.
 
@@ -84,6 +84,22 @@ If the game fails to record, check whether the built-in test works, whether Wind
 4. Disable automatic detection and select a window manually. Pause and resume with that window open. Pause again and close the window. Resuming should leave Reclip idle. Restore automatic detection if desired.
 5. Drag the title bar and double-click its empty space. Try minimize, maximize, restore and close with the editor and with settings visible. On Windows 11 try snapping, then restoring across displays at different scales. Pressing the title bar buttons should leave the trim unchanged. Closing the gallery leaves the recorder in the tray.
 
+### Find, favorite and rename
+
+1. Try [**Filters**](filters.png) on both grid and list. Pick a game and a recording day, then press **Ctrl+F** and enter words from both a game and a filename. Try reversing the order, removing just the date and clearing all filters. A zero count should keep the search box and clear action reachable.
+2. Leave the pointer over a thumbnail. Expect a short muted preview that stops after five seconds. Move quickly across a row, leave the window, open Settings or minimize. Playback should stop each time. Check that only the selected clip plays sound when opened.
+3. Star two clips in quick succession using **Ctrl+D**, close the gallery immediately, then reopen it. Verify both in **Favorites**. Open one, remove the star and make sure the editor stays open. Returning to Clips should leave just the other favorite.
+4. Make a trim, then press **F2**. Try an existing filename, a reserved Windows name such as `CON` and a valid Unicode name. Confirm the successful rename changes only the filename, keeps the current trim and leaves the clip under the original game and date. Search for the new name and verify the existing star after restart. Test a file open in a second player and try again after releasing its lock.
+
+### Replay storage limit
+
+Use a separate local NTFS folder with disposable clips. Keep the Recycle Bin enabled on that drive.
+
+1. Save enough new replays to exceed 1 GB. Add a copy through Explorer, create an export, rename one original and star another. Check [**Settings → Storage**](storage.png) with a filter applied. The total should include the whole folder. **Off** should leave every file in place.
+2. Enter **1 GB** and [review the plan](storage-review.png). It should list only older unstarred, unrenamed original replays. Select **Back** and confirm the limit is still off. Then enable it. The files should remain while the gallery is open. Try starring a planned clip to protect it and review again.
+3. Close just the gallery. Check for the planned files in the Recycle Bin. Reopen the gallery and verify that protected files and the newest original are still playable. Restore a file from the bin, press **F5** and turn the limit off. Reclip never empties the bin.
+4. Try two different clips folders. Their stars and limits should stay independent. Try opening the same folder through a junction. Automatic cleanup should be unavailable on that route. If a drive goes offline, reconnect it and refresh before testing a new limit.
+
 ### Deleting and restoring files
 
 Use a disposable copy of the sample in a local NTFS clips folder. In the editor, press **Delete**, check the filename and size, then press **Esc**. The file and trim should remain intact. Repeat using the trash icon and select **Move to Recycle Bin**. Reclip should return to Clips or the empty state. Restore the MP4 from the Recycle Bin and press **F5**. Repeat using the trash icon on a thumbnail and then in list view. Confirm that using a thumbnail’s quick actions leaves the player closed.
@@ -108,15 +124,16 @@ Use the sample MP4 from the release to check playback and timeline controls with
 The optional [PowerShell script](../tools/Measure-Reclip.ps1) samples one running process roughly once per second. Start Reclip first and close any recording check. Run from the repository root. Keep the scene, display settings, frame cap and game version fixed. Use new CSV filenames on each run.
 
 ```powershell
-.\tools\Measure-Reclip.ps1 -Seconds 30 -Gpu -Csv .\paused.csv
-.\tools\Measure-Reclip.ps1 -Seconds 30 -Gpu -Csv .\balanced.csv
-.\tools\Measure-Reclip.ps1 -Gallery -Seconds 15 -Gpu -Csv .\playback.csv
+.\tools\Measure-Reclip.ps1 -Seconds 30 -Gpu -PrivateWorkingSet -Csv .\paused.csv
+.\tools\Measure-Reclip.ps1 -Seconds 30 -Gpu -PrivateWorkingSet -Csv .\balanced.csv
+.\tools\Measure-Reclip.ps1 -Gallery -Seconds 15 -Gpu -PrivateWorkingSet -Csv .\playback.csv
 ```
 
 Pause recording for the first sample. For the second, resume on Balanced, close the gallery and wait for the replay to fill. For the third, reopen the gallery and play a clip. Repeat each condition and compare the same scene with Reclip fully quit using your game's frame-time graph. This script records **Reclip's process cost**, so the game itself, drivers, other processes and frame-time impact need separate measurement.
 
-- CPU is the percentage of all logical processors available to PowerShell. Working set is resident process memory. Private MiB measures committed private memory. Neither is a measure of VRAM.
-- **-Gpu** queries Windows [GPU engine counters](https://devblogs.microsoft.com/directx/gpus-in-the-task-manager/) for the selected PID. Columns report the highest utilization in each category. Engines overlap, so do not sum their percentages. Blank means unavailable or absent. Omit **-Gpu** if the provider is slow.
+- `CpuOneCorePct` measures CPU time as a percentage of one logical processor. It can exceed 100% when threads run concurrently. `CpuMachinePct` divides that figure by the number of logical processors available to PowerShell.
+- **-PrivateWorkingSet** adds `PrivateWorkingSetMiB`, the RAM currently resident for this process alone. `WorkingSetMiB` includes shared pages. `PrivateMiB` measures committed private memory, which can include pages outside RAM. See [Windows memory counters](https://learn.microsoft.com/en-us/windows/win32/memory/memory-performance-information). Memory readings use MiB (1,048,576 bytes). Blank readings mean unavailable.
+- **-Gpu** queries Windows [GPU engine counters](https://devblogs.microsoft.com/directx/gpus-in-the-task-manager/) for the selected PID. Columns report the highest utilization in each category. Engines overlap, so do not sum their percentages. Blank means unavailable or absent. Omit optional counters if the providers are slow. This script measures engine activity only. For VRAM comparisons, see Microsoft's [notes on inaccurate per-process GPU memory readings](https://learn.microsoft.com/en-us/troubleshoot/windows-client/performance/gpu-process-memory-counters-report-wrong-value).
 - The script writes no process names, game titles or recording paths into the CSV. It never uploads results. Choose an unused destination to avoid overwriting an earlier run.
 
 ## Build from source on Windows
@@ -177,6 +194,16 @@ Non-Windows builds are a development environment for the gallery, media and repl
 - [The GPUI gallery](../crates/gallery/src) lives in its own process. It exchanges state and commands with the recorder over standard pipes. [Windows playback and editing](../crates/media/src/windows) use native media APIs. The grid and lists only render visible rows. Opening a clip starts its player and timeline. Going back drops those resources and keeps the last screen of thumbnails and recent edits in memory.
 
 ## Preview verification
+
+### Preview 8
+
+The Windows x64 build used the GNU toolchain and LLD. Formatting and Clippy passed locally on Linux, along with Clippy for Windows MSVC. The offline suites passed 217 Linux tests and 208 Windows tests under Wine 11, including the four separate graphics and desktop checks. The live GitHub conditional request test also passed on both. The packaged programs reported `0.1.0-preview.8` in their version resources and command output. We checked imports, missing media components, tray startup and shutdown, ZIP contents and sample playback with FFmpeg. The gallery version check used a separate Wine setup with replacement ICU support.
+
+- Two Windows recorder tests used prerecorded H.264 at 320 × 180 and 30 fps in place of screen capture, plus virtual WASAPI playback and mic inputs. All eight MP4s decoded. The first two saves in each run were four seconds apart, each 30.267 seconds long with 788 identical video samples in common. An independent Win32 check matched all file IDs, sizes and timestamps to the saved catalog. The Linux media backend exported game-only, mic-only, silent and custom mixes from these recordings.
+- The Windows gallery used test-only GPUI compatibility changes under Wine. Checks included a 10,012-file folder, search, combined filters, Unicode input, pending stars during a lock, retry after a sharing violation and refusing a replacement with the same size and timestamp. Six spellings of a Windows folder shared one catalog. The distributed programs use the standard dependencies.
+- In the Linux development gallery, 240 searches and 20 hover previews ended at the initial 31 threads and 23 open file descriptors. A trim from a renamed three-track MP4 kept the game and date, exported one mixed track and left the original bytes unchanged. See [gallery measurements](research.md#searching-and-previewing-clips) for separate indexing and playback tests. The [measurement script](../tools/Measure-Reclip.ps1) was exercised against real Linux processes with simulated Windows counters, including missing and zero readings.
+- In an isolated Linux folder with eight test clips, the 1 GB review listed three of the five eligible replays. After closing the gallery, only those three appeared in the test trash. The remaining two eligible replays used 768 MB. The whole folder still held 1.528 GB with protected files included.
+- On Windows the recorder requires [confirmation from the Shell](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperationprogresssink-postdeleteitem). [Wine 11’s implementation](https://github.com/wine-mirror/wine/blob/wine-11.0/dlls/shell32/shlfileop.c#L2092-L2098) returned `E_NOTIMPL` for the recycle operation. The files stayed intact. Verify successful recycling and restoration on a local NTFS volume in Windows 11. Physical capture, driver performance, real headset sync, sign-in, native playback and encoding also need a Windows PC.
 
 ### Preview 7
 

@@ -280,6 +280,11 @@ pub enum Command {
     DismissUpdate(updates::Release),
     SetQuality(Quality),
     SetFolder(PathBuf),
+    ClipRenamed {
+        old: PathBuf,
+        new: PathBuf,
+    },
+    StorageChanged,
     AddGame(String),
     RemoveGame(String),
     /// Send a live list of open windows only while the picker is visible.

@@ -62,7 +62,7 @@ impl Gallery {
     }
 
     pub fn ask_delete(&mut self, clip: Clip, window: &mut Window, cx: &mut Context<Self>) {
-        if self.drag.is_some() || self.deletion.is_some() {
+        if self.drag.is_some() || self.deletion.is_some() || self.saving_library {
             return;
         }
         if self.exporting.is_some() {
@@ -260,12 +260,13 @@ impl Gallery {
             .map(|e| e.stop_preview());
         self.request_previews(cx);
         let thumbnail = self.previews.wait_for_clip(&clip);
+        let hover = self.hover.closing();
         let (send, receive) = async_channel::bounded(1);
         let worker = thread::Builder::new()
             .name("recycle-clip".into())
             .spawn(move || {
-                let result =
-                    wait_for_release([player, thumbnail]).and_then(|()| target.recycle(owner));
+                let result = wait_for_release([player, thumbnail, hover])
+                    .and_then(|()| target.recycle(owner));
                 let _ = send.try_send(result);
             });
         if let Err(err) = worker {
@@ -304,8 +305,9 @@ impl Gallery {
         let current = self.editor.as_ref().is_some_and(|e| e.clip == request.clip);
         match result {
             Ok(()) => {
-                if let Some(row) = self.clips.iter().position(|c| *c == request.clip) {
-                    self.clips.remove(row);
+                if self.clips.contains(&request.clip) {
+                    self.clips
+                        .replace(&request.clip, None, &self.filter, self.browse.oldest_first);
                     self.browse.cursor = None;
                     self.drafts.retain(|(clip, _)| *clip != request.clip);
                     if current {
@@ -339,7 +341,9 @@ impl Gallery {
     }
 }
 
-fn wait_for_release(readers: [Option<async_channel::Receiver<()>>; 2]) -> io::Result<()> {
+pub(super) fn wait_for_release(
+    readers: [Option<async_channel::Receiver<()>>; 3],
+) -> io::Result<()> {
     let started = Instant::now();
     while readers.iter().flatten().any(|r| !r.is_closed()) {
         if started.elapsed() >= Duration::from_secs(5) {

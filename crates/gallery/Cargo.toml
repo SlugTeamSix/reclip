@@ -8,6 +8,8 @@ build = "../../assets/windows/build.rs"
 
 [dependencies]
 async-channel = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+unicode-segmentation = "1"
 gpui = { version = "=0.3.0", default-features = false }
 image = { version = "0.25", default-features = false }
 reclip-core = { path = "../core" }

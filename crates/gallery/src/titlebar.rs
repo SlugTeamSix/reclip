@@ -7,7 +7,7 @@ use gpui::{
 };
 use reclip_core::{Audio, Command, MicStatus, State};
 
-use crate::{Gallery, Panel, clips::caption, theme::*};
+use crate::{Gallery, Panel, collection::caption, theme::*};
 
 pub const HEIGHT: f32 = 42.;
 pub const CUSTOM: bool = cfg!(windows);
@@ -260,14 +260,14 @@ impl Gallery {
                     .gap(px(12.))
                     .when_some(clip, |r, clip| {
                         r.child(
-                            title(caption(&clip.name).0.to_owned())
+                            title(caption(&self.clips.catalog, clip).0.to_owned())
                                 .min_w(px(0.))
                                 .truncate()
                                 .id("clip-name")
                                 .tooltip(hint(clip.name.clone())),
                         )
                     })
-                    .when(wide && width - sidebar >= 855., |r| {
+                    .when(wide && width - sidebar >= 856., |r| {
                         r.when_some(video, |r, v| {
                             r.child(
                                 muted(format!(
@@ -284,12 +284,16 @@ impl Gallery {
                         })
                     }),
             )
+            .when_some(clip, |r, c| {
+                r.child(self.favorite_button(c, false, cx))
+                    .child(self.rename_button(c, false, cx))
+            })
             .child(
                 control("status", status.clone())
                     .h(px(32.))
                     .px(px(9.))
                     .mr(px(2.))
-                    .max_w(px(if width - sidebar >= 858. { 200. } else { 150. }))
+                    .max_w(px(if width - sidebar >= 920. { 200. } else { 154. }))
                     .text_color(rgb(MUTED))
                     .hover(|s| s.bg(rgb(HOVER)))
                     .tooltip(hint(format!("{status} · Recording settings")))

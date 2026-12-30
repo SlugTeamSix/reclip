@@ -4,13 +4,19 @@ mod audio;
 #[cfg(windows)]
 mod clipboard;
 mod clips;
+mod collection;
 mod delete;
 mod editor;
 mod export;
+mod filters;
 mod grid;
+mod hover;
+mod organize;
 mod panels;
 mod presets;
 mod sliders;
+mod storage;
+mod text_input;
 mod theme;
 mod timeline;
 mod titlebar;
@@ -31,9 +37,11 @@ use reclip_core::{
 };
 use reclip_media::{ExportOptions, Quality};
 
+use collection::{Collection, Filter};
 use editor::Editor;
 use export::ActiveExport;
 use sliders::Drag;
+use text_input::TextInput;
 use workers::{Previews, Request};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,6 +55,9 @@ enum Panel {
     Export,
     Balance,
     Delete,
+    Filters,
+    Rename,
+    Storage,
 }
 
 struct Toast {
@@ -69,7 +80,18 @@ struct Gallery {
     snapshot: Snapshot,
     connected: bool,
     commands: Sender<Command>,
-    clips: Vec<Clip>,
+    clips: Collection,
+    filter: Filter,
+    search: gpui::Entity<TextInput>,
+    typing: Option<Task<()>>,
+    rename_input: gpui::Entity<TextInput>,
+    rename: Option<organize::Rename>,
+    saving_library: bool,
+    favorites: organize::Favorites,
+    storage: storage::Storage,
+    hover: hover::Hover,
+    game_filters: UniformListScrollHandle,
+    date_filters: UniformListScrollHandle,
     library: ClipList,
     browse: grid::Browse,
     drafts: Vec<(Clip, editor::Draft)>,
@@ -100,6 +122,18 @@ struct Gallery {
     toast: Option<Toast>,
 }
 
+fn folder_error(err: std::io::Error) -> String {
+    match err.kind() {
+        std::io::ErrorKind::PermissionDenied => {
+            "Access denied. Choose a clips folder you can read and write to.".into()
+        }
+        std::io::ErrorKind::NotFound => {
+            "Clips folder missing. Reconnect the drive or choose another folder.".into()
+        }
+        _ => format!("Can't read the clips folder. {err}"),
+    }
+}
+
 impl Gallery {
     fn new(
         updates: Receiver<workers::Update>,
@@ -124,9 +158,16 @@ impl Gallery {
         window.on_window_should_close(cx, move |_, cx| {
             view.update(cx, Self::may_close).unwrap_or(true)
         });
+        cx.observe_window_activation(window, |app, window, cx| {
+            if !window.is_window_active() {
+                app.stop_hover(cx);
+            }
+        })
+        .detach();
         cx.observe_window_visibility(window, |app, visibility, _, cx| {
             let visible = visibility.is_visible();
             if !visible {
+                app.stop_hover(cx);
                 app.pause_playback();
             }
             app.previews.set_visible(visible);
@@ -162,7 +203,7 @@ impl Gallery {
             // editor around, but allow a pending file operation to finish.
             let _ = view.update(cx, |app, cx| {
                 app.connected = false;
-                if app.exporting.is_some() || app.deleting() {
+                if app.exporting.is_some() || app.deleting() || app.saving_library {
                     app.close_when_idle = true;
                 } else {
                     cx.quit();
@@ -192,7 +233,18 @@ impl Gallery {
             snapshot: Snapshot::default(),
             connected: false,
             commands,
-            clips: vec![],
+            clips: Collection::default(),
+            filter: Filter::default(),
+            search: Self::search_field(window, cx),
+            typing: None,
+            rename_input: Self::rename_field(window, cx),
+            rename: None,
+            saving_library: false,
+            favorites: Default::default(),
+            storage: Self::storage_field(window, cx),
+            hover: Default::default(),
+            game_filters: UniformListScrollHandle::new(),
+            date_filters: UniformListScrollHandle::new(),
             library: ClipList::default(),
             browse: grid::Browse::default(),
             drafts: vec![],
@@ -258,7 +310,11 @@ impl Gallery {
             self.library_error = None;
             self.sidebar = ClipList::default();
             self.library = ClipList::default();
-            self.clips.clear();
+            self.clips = Collection::default();
+            self.filter = Filter::default();
+            self.search
+                .update(cx, |input, cx| input.set_text(String::new(), cx));
+            self.reset_storage(cx);
             self.browse.cursor = None;
             self.browse.return_to = None;
             self.select(None, cx);
@@ -284,7 +340,7 @@ impl Gallery {
     }
 
     fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.deleting() {
+        if self.deleting() || self.saving_library {
             self.close_when_idle = true;
             cx.notify();
             return false;
@@ -328,8 +384,14 @@ impl Gallery {
     }
 
     fn change_panel(&mut self, panel: Option<Panel>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.deleting() {
+        if self.deleting()
+            || (self.saving_library && matches!(self.panel, Some(Panel::Rename | Panel::Storage)))
+        {
             return;
+        }
+        self.stop_hover(cx);
+        if self.panel == Some(Panel::Rename) {
+            self.rename = None;
         }
         if self.panel == Some(Panel::Delete) && self.deletion.is_some() {
             self.deletion = None;
@@ -357,6 +419,13 @@ impl Gallery {
             self.send(Command::WatchWindows(picker), cx);
         }
         self.panel = panel;
+        self.storage.clear_review();
+        if panel == Some(Panel::Storage) {
+            self.reset_storage(cx);
+        }
+        if panel == Some(Panel::Filters) {
+            self.locate_filters();
+        }
         self.request_previews(cx);
         if panel == Some(Panel::Export) {
             self.check_encoders(cx);
@@ -413,24 +482,27 @@ impl Gallery {
     }
 
     fn scan(&mut self, cx: &mut Context<Self>) {
-        if self.deleting() {
-            return; // Always rescan after the shell returns.
-        }
-        if self.scanning {
+        if self.deleting() || self.scanning || self.saving_library {
             self.refresh_queued = true;
             return;
         }
+        self.refresh_queued = false;
         self.scanning = true;
         let folder = self.snapshot.settings.folder.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { library::scan(&folder) });
+        let task = cx.background_executor().spawn(async move {
+            Collection::load(&folder).map_err(|error| {
+                // Even an unplugged drive can have an active limit saved
+                // locally. The user must still be able to turn it off.
+                let metadata = library::catalog::Store::for_folder(&folder).and_then(|s| s.load());
+                (error, metadata)
+            })
+        });
         cx.spawn(async move |view, cx| {
             let result = task.await;
             let _ = view.update(cx, |app, cx| {
                 app.scanning = false;
-                if app.deleting() {
-                    app.refresh_queued = false;
+                if app.deleting() || app.saving_library {
+                    app.refresh_queued = true;
                     return;
                 }
                 if std::mem::take(&mut app.refresh_queued) {
@@ -438,29 +510,18 @@ impl Gallery {
                     return;
                 }
                 match result {
-                    Ok(mut clips) => {
-                        app.library_error = None;
-                        if app.browse.oldest_first {
-                            clips.reverse();
+                    Ok(clips) => app.apply_scan(clips, cx),
+                    Err((err, metadata)) => {
+                        app.stop_hover(cx);
+                        match metadata {
+                            Ok(catalog) => app.clips.set_catalog(catalog),
+                            Err(e) => {
+                                app.clips.warning =
+                                    Some(format!("Can't read the library settings. {e}"))
+                            }
                         }
-                        // New saves may move every tile by one. Keep an open
-                        // editor or keyboard cursor attached to the same file.
-                        let locate = |clip: &Clip| clips.iter().position(|c| c == clip);
-                        let index = app.editor.as_ref().and_then(|e| locate(&e.clip));
-                        app.browse.cursor = app.browse.cursor
-                            .and_then(|i| app.clips.get(i)).and_then(locate);
-                        app.drafts.retain(|(clip, _)| clips.contains(clip));
-                        app.clips = clips;
-                        app.select(index, cx);
-                    }
-                    Err(err) => {
-                        app.library_error = Some(match err.kind() {
-                            std::io::ErrorKind::PermissionDenied =>
-                                "Access denied. Choose a clips folder you can read and write to.".into(),
-                            std::io::ErrorKind::NotFound =>
-                                "Clips folder missing. Reconnect the drive or choose another folder.".into(),
-                            _ => format!("Can't read the clips folder. {err}"),
-                        });
+                        app.reset_storage(cx);
+                        app.library_error = Some(folder_error(err));
                     }
                 }
                 cx.notify();
@@ -469,7 +530,42 @@ impl Gallery {
         .detach();
     }
 
+    fn apply_scan(&mut self, mut clips: Collection, cx: &mut Context<Self>) {
+        self.library_error = None;
+        self.stop_hover(cx);
+        clips.filter(&self.filter, self.browse.oldest_first);
+        // New saves may move every tile by one. Keep an open editor or
+        // keyboard cursor attached to the same file, even if filtered out.
+        let locate = |clip: &Clip| clips.iter().position(|c| c == clip);
+        let index = self.editor.as_ref().and_then(|e| locate(&e.clip));
+        self.browse.cursor = self
+            .browse
+            .cursor
+            .and_then(|i| self.clips.get(i))
+            .and_then(locate);
+        self.drafts.retain(|(clip, _)| clips.contains(clip));
+        let hidden = index.is_none()
+            && self
+                .editor
+                .as_ref()
+                .is_some_and(|e| clips.contains(&e.clip));
+        let changed =
+            self.clips.catalog.configured_limit_gb() != clips.catalog.configured_limit_gb();
+        self.clips = clips;
+        if changed {
+            self.reset_storage(cx);
+        } else {
+            self.plan_storage(cx);
+        }
+        if hidden {
+            self.request_previews(cx);
+        } else {
+            self.select(index, cx);
+        }
+    }
+
     fn select(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        self.stop_hover(cx);
         let next = index.and_then(|i| self.clips.get(i));
         if next != self.editor.as_ref().map(|e| &e.clip)
             || self.editor.as_ref().is_some_and(|e| e.error.is_some())
@@ -512,7 +608,8 @@ impl Gallery {
 
     // A hotkey save can reorder the gallery between paint and click.
     fn open_clip(&mut self, target: &Clip, cx: &mut Context<Self>) {
-        if let Some(index) = self.clips.iter().position(|clip| clip == target) {
+        let index = self.clips.iter().position(|clip| clip == target);
+        if let Some(index) = index {
             self.sidebar
                 .scroll
                 .scroll_to_item(index, ScrollStrategy::Nearest);
@@ -563,7 +660,7 @@ impl Gallery {
                 }
             }
         }
-        if let Some(target) = self.deletion_target() {
+        if let Some(target) = self.deletion_target().or_else(|| self.renaming_target()) {
             requests.retain(|r| r.clip() != target);
         }
         self.previews.request(requests, cx);

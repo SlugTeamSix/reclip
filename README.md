@@ -24,9 +24,24 @@ Drag the dark title bar to move the window. Double-click it to maximize or resto
 
 ## Browse your clips
 
-The home screen shows the MP4s in your clips folder, newest first. Scroll through the thumbnails or switch to list view. Click **Newest first** to reverse the order. Hover over a thumbnail to copy the original, show it in Explorer or delete it. **F5** picks up files added outside Reclip.
+The gallery shows local MP4s, newest first. Hover over a clip for up to five seconds of silent playback. Move away to stop it. The same controls work in the grid and list. **F5** picks up files added outside Reclip.
+
+- Press **Ctrl+F** to search filenames and games. Words can match in any order. **Enter** opens the first match. **Esc** in the search box clears the query.
+- Open [**Filters**](docs/filters.png) to combine one game with a specific date or choose **Today**, **Yesterday**, **Last 7 days** or **Last 30 days**. Reclip uses the original recording date where available and the file’s modified date for other MP4s. Click **Newest first** to reverse the order.
+- Click a star or press **Ctrl+D** on the selected clip. Choose **Favorites** to show only starred clips. The filters still apply.
+- Click the pencil or press **F2** to [rename the MP4](docs/rename.png). The game, recording date and favorite stay with the clip. You can rename in the editor without losing the current trim. Reclip won’t overwrite another file.
 
 Click a thumbnail or use the arrow keys and **Enter**. The player opens with the timeline and export controls. Wide windows also show a sidebar for switching clips. Use **← Clips**, **Esc** or **Ctrl+L** to return to the collection.
+
+## Manage storage
+
+[**Settings → Storage**](docs/storage.png) shows the entire clips folder, even when filters are active. **Automatic cleanup starts off.** To set a limit for this folder, enter a whole number of GB, select **Review limit** and check the [list of files](docs/storage-review.png) before choosing **Enable limit**. Use **Turn off** to stop cleanup.
+
+Only unstarred, unrenamed replays saved by Reclip from Preview 8 onward count. The recorder moves the oldest of these to the Recycle Bin as needed while the gallery is closed. It keeps the newest replay even if that one file exceeds the limit. Star clips you want to keep before closing the gallery.
+
+**The folder can exceed the limit.** Favorites, renamed files, imports, exports, recording checks and clips saved before Preview 8 stay outside the budget. Files in the Recycle Bin still take up disk space until you empty it. Reclip never empties the bin.
+
+Use a local NTFS folder without links or junctions. Reclip keeps favorites, game labels and storage settings per folder under `%LOCALAPPDATA%\Reclip\libraries`. Renaming or moving files outside Reclip can break those associations.
 
 ## Updates
 
@@ -110,6 +125,9 @@ The [export progress bar](docs/progress.png) replaces the export controls until 
 | --- | --- |
 | F8 by default | Save the replay during capture |
 | F1 | View shortcuts and change the save key |
+| Ctrl+F | Search by game or filename in Clips |
+| Ctrl+D | Toggle favorite on the selected or open clip |
+| F2 | Rename the selected or open MP4 |
 | Arrows / Enter | Select a clip in the grid or list and open it |
 | Page Up / Page Down | Move through the collection one page at a time |
 | Space | Open a selected clip, or play or pause in the editor |

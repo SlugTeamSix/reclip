@@ -14,6 +14,7 @@ mod platform;
 mod replay;
 mod selection;
 mod session;
+mod storage;
 mod updates;
 
 use anyhow::Result;
@@ -41,6 +42,8 @@ enum Input {
     ),
     Ended(u64, Result<()>),
     Saved(Result<PathBuf>),
+    Indexed(PathBuf, std::io::Result<bool>),
+    Cleaned(std::io::Result<usize>),
     Inputs(Result<Vec<reclip_core::MicrophoneDevice>>),
     TestEnded(u64, Result<()>),
 }

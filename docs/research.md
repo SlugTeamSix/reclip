@@ -238,3 +238,20 @@ An isolated Linux test fed prerecorded H.264 frames at 30 fps into the session, 
 [All 24 local trials](measurements/playback.csv) compare optimized preview 2 and preview 3 playback code on the same 720p30 Sunset Run clip. Each cell reports the median of six runs, with version order reversed on alternate rounds. The player was allowed 0.7 seconds to settle. Each measurement then covered about 5.1 seconds and 32 resident memory samples. CPU cores are gallery plus FFmpeg video decoder process CPU seconds divided by elapsed time. RSS counts only the gallery. Traffic is the change in decoder bytes written per second, mainly BGRA pixels. Dividing by surface bytes gives approximately 30 delivered frames per second in all four conditions. This does not measure physical display presentation.
 
 The smaller window moved **84% fewer pixel bytes**, used **26% less measured CPU** and reduced gallery RSS by about 12 MiB. The larger window moved 51% fewer bytes and used about 7% less CPU. One-second idle measurements were near the sampling resolution. No idle improvement is claimed. These are Linux Xvfb and Mesa software rendering measurements. On Windows the API and GPU paths differ. Use the [Windows sampling procedure](testing.md#measure-a-game-locally) before drawing conclusions about game frame times.
+
+## Searching and previewing clips
+
+Preview 8 builds [the search index](../crates/gallery/src/collection.rs) during the background folder scan. The results are a list of indices into the same collection. Filtering reuses visible thumbnails and waits for a 110 ms pause in typing before asking for new decodes. The recorder holds no search index when the gallery is closed.
+
+A Linux release harness created 16,384 tiny placeholder MP4s with eight game labels and 140 recording days. A directory scan took 62 ms. Building the searchable collection, including the scan, took 87 ms and about 2.2 MiB more resident memory than the raw file list. A mixed Unicode query averaged 0.44 ms. A pasted search containing 2,048 repetitions of one word averaged 0.42 ms after duplicate terms were removed. The 32,768-file case with a full metadata file took about 287 ms to scan and index. The mixed Unicode query averaged 0.85 ms. These measurements exclude video decoding, rendering and input latency.
+
+[Hover playback](../crates/gallery/src/hover.rs) waits 375 ms, keeps at most one active hover player and runs for at most five seconds. It starts muted. Grid frames fit within 384 × 216. List rows request 92 logical pixels of width scaled to the display. Changing clips waits for the prior hover player to release its file.
+
+| Five seconds at 384 × 216 | Frames delivered | Pixel bytes | Process CPU time | Peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Muted editor playback | 150 | 49.77 MB | 2.05 s | 73.9 MiB |
+| Hover playback | 50 | 16.59 MB | 1.27 s | 65.7 MiB |
+
+The table shows medians from three runs of each player using one 1080p60 clip on Linux with FFmpeg. A separate 72-cycle cancellation test ended each cycle at the initial file descriptor count. The decoder can still process source-resolution frames. The 10 fps cap reduces transfers to the UI. Windows MediaPlayer and the GPU driver determine costs on a gaming PC.
+
+The [replay catalog](../crates/core/src/library/catalog.rs) stores metadata in a local per-folder file. The writer captures file identity from the staged MP4, then verifies the published file before marking it eligible for cleanup. It checks at most four older metadata entries per save for stale paths. With the limit off, indexing a save does no directory scan. The tray starts a temporary worker for cleanup and pauses it when opening the gallery. It waits for any ongoing shell move to finish before showing the folder.

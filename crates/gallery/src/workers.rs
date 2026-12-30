@@ -128,6 +128,7 @@ pub struct Previews {
     active: Option<Clip>,
     on_finish: Option<Sender<()>>,
     visible: bool,
+    searching: bool,
     requests: Sender<Request>,
     pub results: Receiver<Response>,
 }
@@ -151,6 +152,7 @@ impl Previews {
             active: None,
             on_finish: None,
             visible: true,
+            searching: false,
             requests,
             results,
         })
@@ -187,8 +189,16 @@ impl Previews {
         self.schedule();
     }
 
+    // Keep matching cards warm as the query changes. Wait for a short
+    // pause in typing before sending new work to the decoder.
+    pub fn set_searching(&mut self, searching: bool) {
+        self.searching = searching;
+        self.schedule();
+    }
+
     fn schedule(&mut self) {
         if self.visible
+            && !self.searching
             && self.active.is_none()
             && let Some(request) = self
                 .wanted
@@ -243,10 +253,16 @@ impl Previews {
     }
 }
 
+pub struct Output {
+    pub path: PathBuf,
+    pub bytes: Option<u64>,
+    pub label_failed: bool,
+}
+
 pub enum Export {
     Progress(ExportProgress),
     Cancelled,
-    Done(Result<(PathBuf, Option<u64>), String>),
+    Done(Result<Output, String>),
 }
 
 pub fn export_clip(
@@ -256,6 +272,7 @@ pub fn export_clip(
     end: u64,
     options: ExportOptions,
     control: Arc<ExportControl>,
+    inherit_label: bool,
 ) -> io::Result<Receiver<Export>> {
     let (post, receive) = bounded(1);
     thread::Builder::new()
@@ -282,7 +299,15 @@ pub fn export_clip(
             // A failed size lookup should not turn a finished export into an error.
             let done = result.map(|path| {
                 let bytes = path.metadata().ok().map(|m| m.len());
-                (path, bytes)
+                let label_failed = inherit_label
+                    && reclip_core::library::catalog::Store::for_folder(&folder)
+                        .and_then(|store| store.label_export(&source, &path))
+                        .is_err();
+                Output {
+                    path,
+                    bytes,
+                    label_failed,
+                }
             });
             let _ = post.force_send(Export::Done(done.map_err(|err| format!("{err:#}"))));
         })?;
@@ -323,6 +348,7 @@ mod tests {
             active: Some(request("failed").clip().clone()),
             on_finish: None,
             visible: true,
+            searching: false,
             requests,
             results: bounded(1).1,
         };
@@ -355,6 +381,7 @@ mod tests {
             active: None,
             on_finish: None,
             visible: true,
+            searching: false,
             requests,
             results: bounded(1).1,
         };
@@ -370,10 +397,14 @@ mod tests {
         previews.accept(done("active"));
         assert!(released.is_closed());
         assert!(queue.is_empty());
+        previews.set_searching(true);
         previews.set_visible(true);
-        assert_eq!(queue.try_recv().unwrap(), request("new"));
+        assert!(queue.is_empty());
+        previews.wanted = vec![request("active"), request("final query")];
+        previews.set_searching(false);
+        assert_eq!(queue.try_recv().unwrap(), request("final query"));
         previews.wanted.clear();
-        previews.accept(done("new"));
+        previews.accept(done("final query"));
         assert!(queue.is_empty());
         assert_eq!(previews.cache.len(), 1);
         assert!(previews.active.is_none());

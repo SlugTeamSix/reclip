@@ -78,8 +78,10 @@ pub(super) fn open(
         .args([
             "-v",
             "error",
-            "-show_streams",
-            "-show_format",
+            // Skip potentially large tags and codec side data. Only request
+            // metadata needed by the gallery, player and export checks.
+            "-show_entries",
+            "format=duration,format_name:stream=codec_type,codec_name,duration,width,height,avg_frame_rate,channels,sample_rate",
             "-of",
             "json",
         ])
@@ -151,6 +153,10 @@ pub(super) fn open(
 }
 
 fn ffmpeg() -> Command {
+    ffmpeg_with_decoder_threads("2")
+}
+
+fn ffmpeg_with_decoder_threads(threads: &str) -> Command {
     let mut cmd = Command::new("ffmpeg");
     cmd.args([
         "-nostdin",
@@ -158,7 +164,7 @@ fn ffmpeg() -> Command {
         "-loglevel",
         "error",
         "-threads",
-        "2",
+        threads,
         "-filter_threads",
         "1",
     ]);
@@ -375,15 +381,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::player::{Playback, Worker};
+use super::player::{HOVER_FPS, HOVER_MS, HOVER_PERIOD, Playback, Worker};
 
 /// Stop and reap development processes on pause, seek, clip switch, cancel or
 /// error. Keep stderr separate from the gallery's command protocol.
-struct Process(Child);
+pub(super) struct Process(Child);
+
+impl Process {
+    pub(super) fn interrupt(&mut self) {
+        let _ = self.0.kill();
+    }
+}
 
 impl Drop for Process {
     fn drop(&mut self) {
-        let _ = self.0.kill();
+        self.interrupt();
         let _ = self.0.wait();
     }
 }
@@ -460,17 +472,89 @@ fn audio(
 }
 
 fn read_frame(child: &mut Process, (width, height): (u32, u32)) -> Result<Option<Frame>> {
-    let mut bgra = vec![0; (width * height * 4) as usize];
     let pipe = child.0.stdout.as_mut().expect("video piped");
+    let frame = read_image(pipe, (width, height))?;
+    if frame.is_none() {
+        ensure!(child.0.wait()?.success(), "Can't decode the preview");
+    }
+    Ok(frame)
+}
+
+fn read_image(pipe: &mut impl Read, (width, height): (u32, u32)) -> Result<Option<Frame>> {
+    let mut bgra = vec![0; (width * height * 4) as usize];
     match pipe.read_exact(&mut bgra) {
         Ok(()) => Ok(Some(Frame {
             width,
             height,
             bgra,
         })),
-        Err(err) if err.kind() == ErrorKind::UnexpectedEof && child.0.wait()?.success() => Ok(None),
+        Err(err) if err.kind() == ErrorKind::UnexpectedEof => Ok(None),
         Err(err) => Err(err).context("Can't decode the preview"),
     }
+}
+
+fn hover(path: &Path, info: &Info, size: (u32, u32), worker: &Worker) -> Result<()> {
+    let (width, height) = size;
+    let ms = info.duration_ms.min(HOVER_MS);
+    let fps = info.fps.min(HOVER_FPS as f64);
+    let period = HOVER_PERIOD.max(Duration::from_secs_f64(1.0 / fps));
+    let frames = (ms as f64 * fps / 1000.).ceil() as u64;
+    let filter = format!(
+        "fps={fps:.6}:start_time=0:round=up:eof_action=pass,scale={width}:{height}:flags=fast_bilinear"
+    );
+    // Disable audio on both sides and discard frames before scaling. Bound
+    // input duration and output count even if the gallery stops polling.
+    let mut video = Process(
+        ffmpeg_with_decoder_threads("1")
+            .args(["-an", "-sn", "-dn", "-t", &seconds(ms), "-i"])
+            .arg(path)
+            .args([
+                "-map",
+                "0:v:0",
+                "-an",
+                "-vf",
+                &filter,
+                "-frames:v",
+                &frames.to_string(),
+                "-threads",
+                "1",
+                "-pix_fmt",
+                "bgra",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ])
+            .stdout(Stdio::piped())
+            .spawn()?,
+    );
+    let mut pipe = video.0.stdout.take().expect("video piped");
+    let _decoder = worker.watch_hover_decoder(video);
+    if worker.closed() {
+        return Ok(());
+    }
+    let Some(mut frame) = read_image(&mut pipe, size)? else {
+        ensure!(worker.closed(), "No hover frame");
+        return Ok(());
+    };
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(ms);
+    while !worker.closed() {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let position = now.duration_since(start).as_millis() as u64;
+        worker.publish_at(position, true, Some(frame));
+        worker.wait(Some(period.min(deadline - now)));
+        if worker.closed() || Instant::now() >= deadline {
+            break;
+        }
+        let Some(image) = read_image(&mut pipe, size)? else {
+            break;
+        };
+        frame = image;
+    }
+    Ok(())
 }
 
 pub(super) fn play(
@@ -480,6 +564,9 @@ pub(super) fn play(
     mix: Option<TrackMix>,
     worker: &Worker,
 ) -> Result<()> {
+    if worker.hover {
+        return hover(&path, info, size, worker);
+    }
     let mut cursor = Playback::new(info.duration_ms);
     let mut running: Option<Running> = None;
     let mut size = size;

@@ -164,6 +164,7 @@ impl Gallery {
         let Some(editor) = &self.editor else { return };
         if self.exporting.is_some()
             || self.deletion.is_some()
+            || self.rename.is_some()
             || self.drag.is_some()
             || editor.trim.length() == 0
             || editor.error.is_some()
@@ -196,6 +197,7 @@ impl Gallery {
             editor.trim.end,
             self.export_options,
             control.clone(),
+            self.clips.catalog.recording_time(&editor.clip).is_some(),
         ) {
             Ok(updates) => updates,
             Err(err) => {
@@ -233,7 +235,7 @@ impl Gallery {
                     Ok(Export::Cancelled) => {
                         let _ = view.update(cx, |app, cx| {
                             app.exporting = None;
-                            if app.close_when_idle {
+                            if app.close_when_idle && !app.saving_library {
                                 cx.quit();
                             } else {
                                 app.show("Export cancelled", None, false, cx);
@@ -249,7 +251,7 @@ impl Gallery {
             // The worker only ever sees the newly published MP4.
             #[cfg(windows)]
             let copied = match (clipboard, &result) {
-                (Some(sequence), Ok((path, _))) => {
+                (Some(sequence), Ok(workers::Output { path, .. })) => {
                     // Done may have replaced the final progress update in the
                     // queue. Hide Cancel while waiting for the shell.
                     let _ = view.update(cx, |app, cx| {
@@ -267,7 +269,10 @@ impl Gallery {
             let copy_failed = matches!(copied, Some(Err(_)));
             let _ = view.update(cx, |app, cx| {
                 app.exporting = None;
-                if app.close_when_idle && ((result.is_ok() && !copy_failed) || !app.connected) {
+                if app.close_when_idle
+                    && !app.saving_library
+                    && ((result.is_ok() && !copy_failed) || !app.connected)
+                {
                     if let Err(reason) = &result {
                         // The recorder has already quit. A toast would vanish
                         // before the user could see why the export failed.
@@ -278,9 +283,15 @@ impl Gallery {
                     cx.quit();
                     return;
                 }
-                app.close_when_idle = false;
+                if (result.is_err() || copy_failed) && app.connected {
+                    app.close_when_idle = false;
+                }
                 match result {
-                    Ok((path, bytes)) => {
+                    Ok(workers::Output {
+                        path,
+                        bytes,
+                        label_failed,
+                    }) => {
                         let mut message = match copied {
                             Some(Ok(())) => "MP4 copied. Paste with Ctrl+V.".to_owned(),
                             Some(Err(reason)) => format!("MP4 exported. {reason}"),
@@ -289,7 +300,10 @@ impl Gallery {
                         if let Some(size) = bytes {
                             message.push_str(&format!(" · {}", timeline::file_size(size)));
                         }
-                        app.show(message, Some(path), copy_failed, cx);
+                        if label_failed {
+                            message.push_str(" · Couldn’t save the game label or date.");
+                        }
+                        app.show(message, Some(path), copy_failed || label_failed, cx);
                         app.scan(cx);
                     }
                     Err(reason) => app.show(reason, None, true, cx),

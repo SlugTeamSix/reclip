@@ -88,6 +88,7 @@ impl UniformListDecoration for Scrollbar {
             let _ = self.view.update(cx, |app, cx| {
                 let visible = range.start * columns..(range.end * columns).min(app.clips.len());
                 if visible != app.library.rows {
+                    app.stop_hover(cx);
                     app.library.rows = visible;
                     app.request_previews(cx);
                 }

@@ -53,7 +53,10 @@ impl Gallery {
         if let State::Error { message } = &self.snapshot.state {
             Some(message)
         } else {
-            self.snapshot.warning.as_deref()
+            self.snapshot
+                .warning
+                .as_deref()
+                .or(self.clips.warning.as_deref())
         }
     }
 
@@ -419,6 +422,27 @@ impl Gallery {
         if mods.alt || mods.platform {
             return;
         }
+        if mods.control
+            && key == "f"
+            && self.panel.is_none()
+            && self.editor.is_none()
+            && !self.clips.files.is_empty()
+        {
+            self.search
+                .update(cx, |input, cx| input.focus(true, window, cx));
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        // Printable keys, caret movement, text deletion and the field's
+        // Enter / Escape actions must reach its input handler first.
+        if key != "tab"
+            && [&self.search, &self.rename_input, &self.storage.input]
+                .iter()
+                .any(|field| field.read(cx).focused(window))
+        {
+            return;
+        }
         let arrows = self.panel == Some(Panel::Export) && matches!(key, "up" | "down");
         if key == "tab" || arrows {
             self.browse.cursor = None;
@@ -461,6 +485,11 @@ impl Gallery {
             match key {
                 "," => self.change_panel(Some(Panel::Recorder), window, cx),
                 "l" => self.show_library(cx),
+                "d" => {
+                    if let Some(clip) = self.selected_clip() {
+                        self.toggle_favorite(clip, cx)
+                    }
+                }
                 "o" => self.open_folder(None, cx),
                 "e" => self.export(mods.shift, cx),
                 "z" if mods.shift => self.edit(Edit::Redo, cx),
@@ -487,6 +516,11 @@ impl Gallery {
                         self.ask_delete(editor.clip.clone(), window, cx);
                     }
                 }
+                "f2" => {
+                    if let Some(clip) = self.selected_clip() {
+                        self.ask_rename(clip, window, cx)
+                    }
+                }
                 "f1" => self.change_panel(Some(Panel::Shortcuts), window, cx),
                 "f5" => self.refresh_clips(cx),
                 "space" if self.editor.is_some() => self.edit(Edit::Play, cx),
@@ -507,6 +541,7 @@ impl Gallery {
 
 impl Render for Gallery {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.clear_outside_hover(window, cx);
         let viewport = window.viewport_size();
         let width = f32::from(viewport.width);
         let sidebar = if self.editor.is_some() && width >= 948. {
@@ -521,7 +556,7 @@ impl Render for Gallery {
         }
         let mut content = column().relative().flex_1().min_h(px(0.));
         if let Some(message) = self.warning()
-            && (self.library_error.is_none() || !self.clips.is_empty())
+            && (self.library_error.is_none() || !self.clips.files.is_empty())
         {
             content = content.child(self.banner(message, cx));
         } else if let Some(release) = self.snapshot.update_reminder() {
@@ -529,7 +564,7 @@ impl Render for Gallery {
         }
         content = match &self.editor {
             Some(editor) => content.child(self.clips_view(editor, sidebar, compact, cx)),
-            None if self.clips.is_empty() => content.child(self.empty(compact, cx)),
+            None if self.clips.files.is_empty() => content.child(self.empty(compact, cx)),
             None => content.child(self.collection(width, cx)),
         };
         // Keep the active job reachable even if a rescan, a folder change
@@ -568,7 +603,9 @@ impl Render for Gallery {
                 r.child(self.panel_view(panel, f32::from(viewport.height) - titlebar::HEIGHT, cx))
             }))
             .when_some(
-                self.toast.as_ref().filter(|_| self.deletion.is_none()),
+                self.toast
+                    .as_ref()
+                    .filter(|_| self.deletion.is_none() && self.rename.is_none()),
                 |r, toast| r.child(self.notice(toast, sidebar, cx)),
             )
             .when_some(self.drag.as_ref(), |r, drag| {

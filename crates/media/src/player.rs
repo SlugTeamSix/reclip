@@ -7,6 +7,10 @@ use std::{
 
 use super::{Frame, Info, TrackMix, backend, open};
 
+pub(super) const HOVER_MS: u64 = 5_000;
+pub(super) const HOVER_FPS: u64 = 10;
+pub(super) const HOVER_PERIOD: Duration = Duration::from_millis(1_000 / HOVER_FPS);
+
 #[derive(Debug, Default)]
 pub struct Snapshot {
     pub info: Option<Info>,
@@ -20,6 +24,8 @@ pub struct Snapshot {
 
 #[derive(Default)]
 pub(super) struct Requests {
+    #[cfg(not(windows))]
+    hover_decoder: Option<Box<backend::Process>>,
     seek_ms: Option<u64>,
     pub preview_width: Option<u32>,
     playing: Option<bool>,
@@ -32,6 +38,7 @@ pub(super) struct Requests {
 /// Latest-state mailbox: repeated seeks replace each other while a decode is in
 /// flight. Both the frame queue and the wake-up queues are bounded to one.
 pub struct Player {
+    hover: bool,
     pending: Arc<Mutex<Requests>>,
     wake: mpsc::SyncSender<()>,
     state: Arc<Mutex<Snapshot>>,
@@ -39,18 +46,20 @@ pub struct Player {
 }
 
 impl Player {
-    fn mailbox() -> (Self, Worker) {
+    fn mailbox(hover: bool) -> (Self, Worker) {
         let (wake, work) = mpsc::sync_channel(1);
         let (notify, changed) = async_channel::bounded(1);
         let pending = Arc::default();
         let state = Arc::default();
         let player = Self {
+            hover,
             pending: Arc::clone(&pending),
             wake: wake.clone(),
             state: Arc::clone(&state),
             changed,
         };
         let worker = Worker {
+            hover,
             pending,
             #[cfg(windows)]
             wake,
@@ -68,19 +77,48 @@ impl Player {
 
     /// Open a paused preview with the same track balance as the export.
     pub fn open_with_mix(path: PathBuf, max_width: u32, mix: Option<TrackMix>) -> Self {
-        let (player, worker) = Self::mailbox();
+        Self::start(path, max_width, mix, false)
+    }
+
+    /// Play up to five seconds from the start, silently, at most 384×216
+    /// and 10 fps. Transport, sound and resize controls have no effect.
+    /// The notification stream closes after the decoder exits. Poll once
+    /// more for the final state and any unconsumed frame.
+    pub fn open_hover(path: PathBuf, max_width: u32) -> Self {
+        Self::start(path, max_width, None, true)
+    }
+
+    fn start(path: PathBuf, max_width: u32, mix: Option<TrackMix>, hover: bool) -> Self {
+        let (player, worker) = Self::mailbox(hover);
         let notify = worker.notify.clone();
         let result = thread::Builder::new()
-            .name("clip-preview".into())
+            .name(if hover { "clip-hover" } else { "clip-preview" }.into())
             .spawn(move || {
+                if worker.closed() {
+                    return;
+                }
                 let result = open(&path).and_then(|(info, source)| {
                     if worker.closed() {
                         return Ok(());
                     }
                     let mix = info.checked_mix(mix)?;
+                    let size = if hover {
+                        info.fit(max_width.clamp(2, 384), 216)
+                    } else {
+                        info.preview_size(max_width)
+                    };
                     worker.state.lock().unwrap().info = Some(info.clone());
                     let _ = worker.notify.try_send(());
-                    backend::play(source, &info, info.preview_size(max_width), mix, &worker)
+                    backend::play(source, &info, size, mix, &worker)?;
+                    if hover {
+                        let end = if worker.closed() {
+                            worker.state.lock().unwrap().position_ms
+                        } else {
+                            info.duration_ms.min(HOVER_MS)
+                        };
+                        worker.publish_at(end, false, None);
+                    }
+                    Ok(())
                 });
                 if let Err(err) = result {
                     let mut state = worker.state.lock().unwrap();
@@ -109,7 +147,7 @@ impl Player {
     /// after all backend handles are released. Dropping a player normally
     /// remains asynchronous.
     pub fn stop(&self) -> async_channel::Receiver<()> {
-        self.request(|r| r.closed = true);
+        self.close();
         self.notifications()
     }
 
@@ -125,7 +163,23 @@ impl Player {
     }
 
     fn request(&self, update: impl FnOnce(&mut Requests)) {
+        if self.hover {
+            return;
+        }
         update(&mut self.pending.lock().unwrap());
+        let _ = self.wake.try_send(());
+    }
+
+    fn close(&self) {
+        let mut pending = self.pending.lock().unwrap();
+        pending.closed = true;
+        #[cfg(not(windows))]
+        if let Some(decoder) = &mut pending.hover_decoder {
+            // Wake a worker blocked reading the first frame. Only the
+            // background thread waits for the decoder to exit.
+            decoder.interrupt();
+        }
+        drop(pending);
         let _ = self.wake.try_send(());
     }
 
@@ -160,12 +214,17 @@ impl Player {
 
 impl Drop for Player {
     fn drop(&mut self) {
-        self.request(|r| r.closed = true);
-        self.changed.close();
+        self.close();
+        // Hover callers sequence replacement decoders on sender closure,
+        // including when they only keep the receiver returned by stop().
+        if !self.hover {
+            self.changed.close();
+        }
     }
 }
 
 pub(super) struct Worker {
+    pub hover: bool,
     pending: Arc<Mutex<Requests>>,
     #[cfg(windows)]
     pub wake: mpsc::SyncSender<()>,
@@ -175,6 +234,20 @@ pub(super) struct Worker {
 }
 
 impl Worker {
+    #[cfg(not(windows))]
+    pub fn watch_hover_decoder(&self, decoder: backend::Process) -> impl Drop + '_ {
+        struct Guard<'a>(&'a Worker);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                let decoder = self.0.pending.lock().unwrap().hover_decoder.take();
+                // Reap outside the mailbox lock, before closing notifications.
+                drop(decoder);
+            }
+        }
+        self.pending.lock().unwrap().hover_decoder = Some(Box::new(decoder));
+        Guard(self)
+    }
+
     pub fn closed(&self) -> bool {
         self.pending.lock().unwrap().closed
     }
@@ -200,15 +273,16 @@ impl Worker {
     }
 
     pub fn publish(&self, playback: &Playback, frame: Option<Frame>) {
+        self.publish_at(playback.position, playback.playing, frame);
+    }
+
+    pub fn publish_at(&self, position: u64, playing: bool, frame: Option<Frame>) {
         let mut state = self.state.lock().unwrap();
-        if state.position_ms == playback.position
-            && state.playing == playback.playing
-            && frame.is_none()
-        {
+        if state.position_ms == position && state.playing == playing && frame.is_none() {
             return;
         }
-        state.position_ms = playback.position;
-        state.playing = playback.playing;
+        state.position_ms = position;
+        state.playing = playing;
         // Free superseded pixel buffers and wake the UI outside the lock.
         let discarded = frame.and_then(|new| state.frame.replace(new));
         drop(state);
@@ -286,8 +360,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hover_ignores_editor_controls_and_closes_only_when_the_worker_exits() {
+        let (player, worker) = Player::mailbox(true);
+        player.set_muted(false);
+        player.set_volume(1.0);
+        player.set_range(500, 800, true);
+        player.set_playing(false);
+        player.seek(10_000);
+        player.set_preview_width(1920);
+        assert!(worker.work.try_recv().is_err());
+        assert!(!worker.closed());
+        let stopped = player.stop();
+        drop(player);
+        assert!(worker.closed());
+        assert!(worker.work.try_recv().is_ok());
+        assert!(!stopped.is_closed());
+        drop(worker);
+        assert!(stopped.is_closed());
+    }
+
+    #[test]
     fn a_resize_keeps_only_the_last_size_and_does_not_seek() {
-        let (player, worker) = Player::mailbox();
+        let (player, worker) = Player::mailbox(false);
         let mut cursor = Playback::new(10_000);
         cursor.playing = true;
         cursor.position = 5143;
@@ -314,7 +408,7 @@ mod tests {
 
     #[test]
     fn bursty_seeks_and_slow_ui_only_retain_the_latest_update() {
-        let (player, worker) = Player::mailbox();
+        let (player, worker) = Player::mailbox(false);
         let changes = player.notifications();
         for ms in 1..=1000 {
             player.seek(ms);

@@ -6,6 +6,9 @@ use std::{
     time::SystemTime,
 };
 
+pub mod catalog;
+mod rename;
+pub use rename::{RenameTarget, rename_path};
 #[cfg(windows)]
 mod recycle;
 
@@ -19,7 +22,7 @@ pub struct Clip {
     pub identity: Option<ClipIdentity>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ClipIdentity {
     #[cfg(windows)]
     created: u64,
@@ -45,6 +48,20 @@ fn identity(meta: &fs::Metadata) -> ClipIdentity {
 }
 
 impl Clip {
+    fn from_entry(path: PathBuf, meta: &fs::Metadata) -> Self {
+        Self {
+            name: path
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            path,
+            modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            bytes: meta.len(),
+            identity: Some(identity(meta)),
+        }
+    }
+
     /// Check that the file still matches the gallery entry. Keep this handle
     /// alive during export so Windows also blocks writes and replacement
     /// between a metadata read, the render, and any size-limit retry.
@@ -97,17 +114,7 @@ pub fn scan(folder: &Path) -> io::Result<Vec<Clip>> {
         if !meta.is_file() || meta.len() == 0 {
             continue;
         }
-        clips.push(Clip {
-            name: path
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
-            path,
-            modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-            bytes: meta.len(),
-            identity: Some(identity(&meta)),
-        });
+        clips.push(Clip::from_entry(path, &meta));
     }
     clips.sort_unstable_by(|a, b| b.modified.cmp(&a.modified).then(b.name.cmp(&a.name)));
     Ok(clips)

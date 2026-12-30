@@ -11,7 +11,7 @@ use crate::mic_filter::MicFilter;
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Local};
 use mp4::{AacConfig, AvcConfig, Mp4Config, Mp4Sample, Mp4Writer, TrackConfig};
-use reclip_core::RecordingMix;
+use reclip_core::{RecordingMix, library::catalog::Recording};
 use reclip_video::nal_units;
 
 mod split;
@@ -25,6 +25,8 @@ const AUDIO_BITRATE: u32 = 160_000;
 const VOICE_BITRATE: u32 = 80_000;
 const BLOCK: usize = 1024;
 
+// Recording checks are always excluded from automatic cleanup.
+#[cfg(any(test, windows))]
 pub fn save_with_mix(
     clip: Clip,
     folder: &Path,
@@ -32,6 +34,21 @@ pub fn save_with_mix(
     when: DateTime<Local>,
     mix: RecordingMix,
 ) -> Result<PathBuf> {
+    save_recording(clip, folder, game, when, mix).map(|saved| saved.path)
+}
+
+pub struct Saved {
+    pub path: PathBuf,
+    pub recording: std::io::Result<Recording>,
+}
+
+pub fn save_recording(
+    clip: Clip,
+    folder: &Path,
+    game: &str,
+    when: DateTime<Local>,
+    mix: RecordingMix,
+) -> Result<Saved> {
     let mix = mix.clamped();
     fs::create_dir_all(folder).context("Cannot create the clips folder")?;
     // A long GOP needs a decoder input with extra footage. Keep it in
@@ -91,22 +108,22 @@ pub fn save_with_mix(
     let trim_lead_ms = clip.trim_lead_ms;
     let last_duration = clip.pictures.last().context("Empty replay")?.duration;
     drop(clip);
-    let mut output = if let Some(scratch) = &scratch {
+    // Bind ownership to the staged handle. If the filesystem cannot provide
+    // file IDs, still publish the clip and leave it out of automatic cleanup.
+    let (file, mut output) = if let Some(scratch) = &scratch {
         // Close the muxer file handle before asking Windows to open it.
         let original = output.into_temp_path();
         let period = last_duration.clamp(1, SECOND);
         let fps = ((SECOND + period / 2) / period).clamp(1, 120) as u32;
         let trimmed = reclip_media::trim_replay(&original, scratch.path(), trim_lead_ms, fps)
             .context("Could not trim the replay from its preceding keyframe")?;
-        finish_file(
-            &fs::File::options().read(true).write(true).open(&trimmed)?,
-            audio,
-        )?;
-        trimmed
+        let file = fs::File::options().read(true).write(true).open(&trimmed)?;
+        (file, trimmed)
     } else {
-        finish_file(output.as_file(), audio)?;
-        output.into_temp_path()
+        output.into_parts()
     };
+    finish_file(&file, audio)?;
+    let recording = Recording::staged(file, &output);
 
     // Prefixing with a date also avoids reserved DOS names (CON, AUX, etc).
     let title: String = game
@@ -126,7 +143,7 @@ pub fn save_with_mix(
             format!("{} ({index}).mp4", base.trim_end())
         });
         match output.persist_noclobber(&path) {
-            Ok(()) => return Ok(path),
+            Ok(()) => return Ok(Saved { path, recording }),
             Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => output = e.path,
             Err(e) => return Err(e.error).context("Cannot publish the clip"),
         }

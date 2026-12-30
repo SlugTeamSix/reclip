@@ -32,7 +32,7 @@ use windows::{
 use super::{Source, millis, timespan};
 use crate::{
     Frame, Info, TrackMix,
-    player::{Playback, Worker},
+    player::{HOVER_MS, HOVER_PERIOD, Playback, Worker},
 };
 
 const FRAME_PERIOD: Duration = Duration::from_nanos(1_000_000_000 / 30);
@@ -54,11 +54,15 @@ impl Events {
         flag: u8,
         worker: &Worker,
     ) -> TypedEventHandler<T, IInspectable> {
-        let wake = worker.wake.clone();
+        // Hover samples the latest available surface ten times a second.
+        // High-refresh source frames only need to mark that surface dirty.
+        let wake = (!worker.hover || flag != FRAME).then(|| worker.wake.clone());
         let events = self.clone();
         TypedEventHandler::new(move |_, _| {
             events.flags.fetch_or(flag, Ordering::Release);
-            let _ = wake.try_send(());
+            if let Some(wake) = &wake {
+                let _ = wake.try_send(());
+            }
             Ok(())
         })
     }
@@ -211,6 +215,53 @@ fn poster(
     super::thumbnail(&composition, position, size, false)
 }
 
+fn hover(
+    player: &MediaPlayer,
+    events: &Events,
+    mut flags: u8,
+    info: &Info,
+    size: (u32, u32),
+    worker: &Worker,
+) -> Result<()> {
+    if worker.closed() {
+        return Ok(());
+    }
+    ensure!(
+        player.IsMuted()? && player.Volume()? == 0.0,
+        "Windows could not silence the hover preview"
+    );
+    player.Play()?;
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(info.duration_ms.min(HOVER_MS));
+    let mut next = start + HOVER_PERIOD;
+    let mut surfaces: Option<Surfaces> = None;
+    while !worker.closed() {
+        let now = Instant::now();
+        let ended = flags & ENDED != 0 || now >= deadline;
+        if now >= next || (ended && surfaces.is_none()) {
+            if flags & FRAME != 0 && !worker.frame_pending() {
+                let surface = match &surfaces {
+                    Some(existing) => existing,
+                    None => surfaces.insert(Surfaces::new(size)?),
+                };
+                let frame = surface.capture(player)?;
+                let position = now.duration_since(start).as_millis() as u64;
+                worker.publish_at(position, true, Some(frame));
+            }
+            flags &= !FRAME;
+            next = now + HOVER_PERIOD;
+        }
+        if ended {
+            break;
+        }
+        worker.wait(Some(
+            next.min(deadline).saturating_duration_since(Instant::now()),
+        ));
+        flags |= events.take()?;
+    }
+    Ok(())
+}
+
 pub(crate) fn play(
     source: Source,
     info: &Info,
@@ -232,8 +283,16 @@ pub(crate) fn play(
         .transpose()
         .context("Can't prepare audio preview")?;
     drop(source.clip);
+    let player = MediaPlayer::new()?;
+    player.SetAutoPlay(false)?;
+    if worker.hover {
+        // Suppress sound before even creating the playback source. The
+        // hover path never processes volume, mute or transport requests.
+        player.SetVolume(0.0)?;
+        player.SetIsMuted(true)?;
+    }
     let preview = Preview {
-        player: MediaPlayer::new()?,
+        player,
         source: match &composition {
             Some(composition) => {
                 // Bound compositor output too, before D3D readback. A custom
@@ -246,7 +305,6 @@ pub(crate) fn play(
         },
     };
     let player = &preview.player;
-    player.SetAutoPlay(false)?;
     player.SetIsVideoFrameServerEnabled(true)?;
     // The preview should never take over global media keys.
     if let Ok(manager) = player.CommandManager() {
@@ -258,10 +316,12 @@ pub(crate) fn play(
     player.MediaOpened(&events.handler(OPENED, worker))?;
     player.VideoFrameAvailable(&events.handler(FRAME, worker))?;
     player.MediaEnded(&events.handler(ENDED, worker))?;
-    session.SeekCompleted(&events.handler(SOUGHT, worker))?;
+    if !worker.hover {
+        session.SeekCompleted(&events.handler(SOUGHT, worker))?;
+    }
     player.SetSource(&preview.source)?;
 
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(if worker.hover { 5 } else { 15 });
     let mut flags = events.take()?;
     while flags & OPENED == 0 {
         if worker.closed() {
@@ -271,6 +331,9 @@ pub(crate) fn play(
         ensure!(!wait.is_zero(), "Windows timed out opening the video");
         worker.wait(Some(wait));
         flags |= events.take()?;
+    }
+    if worker.hover {
+        return hover(player, &events, flags, info, size, worker);
     }
 
     // A paused poster may be the only frame this clip ever needs. Allocate

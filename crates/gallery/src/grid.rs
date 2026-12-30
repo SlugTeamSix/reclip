@@ -2,7 +2,7 @@
 //! thousands of files cost the same to lay out as one screen of thumbnails.
 use crate::{
     ClipList, Gallery,
-    clips::caption,
+    collection::caption,
     sliders::Scrollbar,
     theme::*,
     timeline::{clock, file_size},
@@ -20,7 +20,7 @@ pub(super) struct Browse {
     pub cursor: Option<usize>,
     pub return_to: Option<Clip>,
     row_height: f32,
-    list: bool,
+    pub(super) list: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -58,11 +58,13 @@ impl Gallery {
         if self.browse.list == list {
             return;
         }
+        self.stop_hover(cx);
         self.browse.list = list;
         cx.notify();
     }
 
     fn reverse_order(&mut self, cx: &mut Context<Self>) {
+        self.stop_hover(cx);
         self.browse.oldest_first = !self.browse.oldest_first;
         self.browse.cursor = None;
         self.clips.reverse();
@@ -136,6 +138,7 @@ impl Gallery {
                     .text_size(px(15.))
                     .mt(px(4.)),
             )
+            .child(self.filter_bar(width, cx))
             .child(spacer())
             .child(
                 small("clips-folder", "Open clips folder (Ctrl+O)", Icon::Folder)
@@ -161,7 +164,7 @@ impl Gallery {
                         icon(if oldest { Icon::Oldest } else { Icon::Newest }, 16.)
                             .text_color(rgb(MUTED)),
                     )
-                    .child(sort)
+                    .when(width >= 960., |b| b.child(sort))
                     .on_click(cx.listener(|app, _, _, cx| app.reverse_order(cx))),
             )
             .child(
@@ -173,7 +176,17 @@ impl Gallery {
                     .child(switch("show-grid", "Grid view", Icon::Grid, false, cx))
                     .child(switch("show-list", "List view", Icon::List, true, cx)),
             );
-        let body = column().flex_1().min_h(px(0.)).child(header);
+        let body = column()
+            .flex_1()
+            .min_h(px(0.))
+            .child(header)
+            .on_scroll(cx.listener(|app, _, _, cx| app.stop_hover(cx)))
+            .when(self.filter.count() != 0, |b| {
+                b.child(self.active_filters(grid.inset, cx))
+            });
+        if self.clips.is_empty() {
+            return body.child(self.no_matches(cx));
+        }
         if list {
             return body.child(rule()).child(self.clip_list(true, cx));
         }
@@ -205,7 +218,7 @@ impl Gallery {
     }
 
     fn tile(&self, clip: &Clip, grid: Grid, selected: bool, cx: &mut Context<Self>) -> Div {
-        let (name, stamp) = caption(&clip.name);
+        let (name, stamp) = caption(&self.clips.catalog, clip);
         let size = file_size(clip.bytes);
         let details = stamp.map_or_else(|| size.clone(), |stamp| format!("{stamp}  ·  {size}"));
         let thumb = row()
@@ -217,10 +230,12 @@ impl Gallery {
             .rounded(px(7.))
             .overflow_hidden()
             .bg(rgb(PANEL));
+        let frame = self.hover.frame(clip);
+        let moving = frame.is_some();
         let thumb = if let Some((picture, duration)) = self.previews.card(clip) {
             thumb
                 .child(
-                    img(picture)
+                    img(frame.unwrap_or(picture))
                         .size_full()
                         .object_fit(ObjectFit::Cover)
                         .rounded(px(7.)),
@@ -237,22 +252,24 @@ impl Gallery {
                         .text_size(px(12.))
                         .text_color(rgb(TEXT)),
                 )
-                .child(
-                    row()
-                        .absolute()
-                        .inset_0()
-                        .justify_center()
-                        .invisible()
-                        .group_hover("tile", |s| s.visible())
-                        .child(
-                            row()
-                                .size(px(42.))
-                                .rounded(px(21.))
-                                .justify_center()
-                                .bg(rgba(0x000000a6))
-                                .child(icon(Icon::Play, 22.).text_color(rgb(TEXT))),
-                        ),
-                )
+                .when(!moving, |t| {
+                    t.child(
+                        row()
+                            .absolute()
+                            .inset_0()
+                            .justify_center()
+                            .invisible()
+                            .group_hover("tile", |s| s.visible())
+                            .child(
+                                row()
+                                    .size(px(42.))
+                                    .rounded(px(21.))
+                                    .justify_center()
+                                    .bg(rgba(0x000000a6))
+                                    .child(icon(Icon::Play, 22.).text_color(rgb(TEXT))),
+                            ),
+                    )
+                })
         } else if self.previews.card_failed(clip) {
             thumb
                 .gap(px(8.))
@@ -271,12 +288,20 @@ impl Gallery {
             .rounded(px(7.))
             .child(thumb.when(selected, |t| t.border_2().border_color(rgb(TEXT))))
             .child(
-                title(name.to_owned())
+                row()
                     .mt(px(10.))
                     .w_full()
-                    .text_size(px(15.))
-                    .line_height(px(20.))
-                    .truncate(),
+                    .gap(px(7.))
+                    .when(self.starred(clip), |r| {
+                        r.child(icon(Icon::StarFilled, 14.).text_color(rgb(ALERT)))
+                    })
+                    .child(
+                        title(name.to_owned())
+                            .min_w(px(0.))
+                            .text_size(px(15.))
+                            .line_height(px(20.))
+                            .truncate(),
+                    ),
             )
             .child(
                 muted(details)
@@ -298,7 +323,9 @@ impl Gallery {
             .bg(rgba(0x101010e8))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .invisible()
-            .group_hover("tile", |s| s.visible());
+            .group_hover("tile", |s| s.visible())
+            .child(self.favorite_button(clip, true, cx))
+            .child(self.rename_button(clip, true, cx));
         #[cfg(windows)]
         let tools = {
             let file = clip.path.clone();
@@ -330,8 +357,15 @@ impl Gallery {
             .w(px(grid.width))
             .flex_shrink_0()
             .min_w(px(0.))
-            .child(open)
-            .child(tools)
+            .child(
+                Self::track_hover(
+                    column().id(clip_id("tile", &clip.path)).relative().w_full(),
+                    clip,
+                    cx,
+                )
+                .child(open)
+                .child(tools),
+            )
     }
 
     pub(super) fn browse_key(
