@@ -4,13 +4,15 @@ Press **F8** to keep the last 30 seconds of a game. Browse your clips, trim a hi
 
 **The microphone is on by default.** Choose your input in [Settings → Audio](docs/audio.png) or turn the mic off from the title bar, the tray or settings. If you already chose **Audio → Off**, your clips stay silent.
 
-*This guide covers the current source. The new save overlay, timeline fixes and permanent manual deletion are unreleased.*
+[**Download Preview 9 for Windows x64**](https://github.com/ihyajb/reclip/releases/download/v0.1.0-preview.9/reclip-windows-x64.zip) · [What changed](https://github.com/ihyajb/reclip/releases/tag/v0.1.0-preview.9)
+
+**Manual deletion is now permanent.** The confirmation deletes the entire source MP4 and skips the Recycle Bin. Optional storage cleanup still uses the bin.
 
 [Windows releases](https://github.com/ihyajb/reclip/releases) · [Build and test locally](docs/testing.md) · [Performance and quality research](docs/research.md)
 
 ![Reclip’s scrollable Clips grid with gameplay previews, recording times and durations](docs/gallery.png)
 
-*Original test footage in the Linux development gallery with the Windows title bar and settings controls enabled. See the [editor](docs/editor.png), [recorder settings](docs/settings.png), [shortcuts](docs/shortcuts.png) and [export menu](docs/export.png). Windows also has the recording check and file clipboard controls.*
+*Original test footage in the Linux development gallery with the Windows title bar and settings controls enabled. See the [editor](docs/editor.png), [fullscreen player](docs/fullscreen.png), [recorder settings](docs/settings.png), [shortcuts](docs/shortcuts.png) and [export menu](docs/export.png). Windows also has the recording check and file clipboard controls.*
 
 ## First clip
 
@@ -26,7 +28,7 @@ Drag the dark title bar to move the window. Double-click it to maximize or resto
 
 ## Browse your clips
 
-The gallery shows local MP4s, newest first. Hover over a clip for up to five seconds of silent playback. Move away to stop it. The same controls work in the grid and list. **F5** picks up files added outside Reclip.
+The gallery shows local MP4s, newest first. Hover over a clip for up to five seconds of silent playback. Move away to stop it. The same controls work in the grid and list. **F5** picks up files added outside Reclip and retries missing previews. Reclip keeps recently viewed thumbnails in memory so you can switch Favorites, search or change views without repeatedly decoding the same clips. Closing the gallery clears the cache.
 
 - Press **Ctrl+F** to search filenames and games. Words can match in any order. **Enter** opens the first match. **Esc** in the search box clears the query.
 - Open [**Filters**](docs/filters.png) to combine one game with a specific date or choose **Today**, **Yesterday**, **Last 7 days** or **Last 30 days**. Reclip uses the original recording date where available and the file’s modified date for other MP4s. Click **Newest first** to reverse the order.
@@ -34,6 +36,12 @@ The gallery shows local MP4s, newest first. Hover over a clip for up to five sec
 - Click the pencil or press **F2** to [rename the MP4](docs/rename.png). The game, recording date and favorite stay with the clip. You can rename in the editor without losing the current trim. Reclip won’t overwrite another file.
 
 Click a thumbnail or use the arrow keys and **Enter**. The player opens with the timeline and export controls. Wide windows also show a sidebar for switching clips. Use **← Clips**, **Esc** or **Ctrl+L** to return to the collection.
+
+## Watch fullscreen
+
+Double-click the video, press **F** or **F11**, or click the [fullscreen button](docs/editor.png) at the right of the playback controls. Your trim, current position and play state carry over. Move the pointer to show the [playback controls](docs/fullscreen.png). They hide after about two seconds of playback with the pointer away from the bar.
+
+Press **Esc** to return to the editor or **Ctrl+L** to go straight to Clips. If F11 is your replay hotkey, use **F** during capture.
 
 ## Manage storage
 
@@ -94,15 +102,19 @@ In the editor, click [**Adjust audio → Game only → Apply and play**](docs/cl
 
 ## Deleting a clip
 
-**Deleting a clip is permanent in the current source build.** Click the trash icon on a thumbnail or beside the playback controls, or press **Delete** on a selected or open clip. Check the [filename and size](docs/delete.png). **Esc** cancels. **Delete permanently** skips the Recycle Bin and deletes the entire MP4, including footage outside the trim. Separate exports stay in place.
+**Deleting a clip is permanent.** Click the trash icon on a thumbnail or beside the playback controls, or press **Delete** on a selected or open clip. Check the [filename and size](docs/delete.png). **Esc** cancels. **Delete permanently** skips the Recycle Bin and deletes the entire MP4, including footage outside the trim. Separate exports stay in place.
 
 Wait for an export to finish or cancel it first. Reclip checks the identity of the file again before deleting it. If another app has replaced or locked the file, refresh the gallery with **F5** or close the other player and try again.
 
-[Automatic storage cleanup](#manage-storage) still uses the Recycle Bin. The [published Preview 8 ZIP](https://github.com/ihyajb/reclip/releases/tag/v0.1.0-preview.8) also uses it for manual deletes.
+[Automatic storage cleanup](#manage-storage) still uses the Recycle Bin.
 
 ## Trimming and sharing
 
 The timeline fills in one thumbnail at a time. Each shows the middle of its interval. Click the time ruler or drag the orange playhead to inspect any part of a clip. Press **I** to mark the start and **O** to mark the end. You can scrub past either handle to extend a cut. Playback and export use only the selection.
+
+For clips with audio, the [waveform below the pictures](docs/editor.png) helps you find a sound or a quiet gap. Click or drag anywhere on the waveform to scrub. **Adjust audio** updates it to match the applied mix. Muting the player or removing audio from exports leaves the waveform visible. Imported clips without an editable mix use the first audio track.
+
+Peaks load in the background. If you see **Waveform unavailable**, you can keep editing or press **F5** to retry. Reclip skips analysis for clips over an hour and stops slow reads after a time limit.
 
 **Ctrl+Z** undoes a trim. **Ctrl+Y** or **Ctrl+Shift+Z** restores it. A drag counts as one change. While the gallery stays open, Reclip remembers the selection, playhead, loop setting and up to 20 changes for the last 32 edited clips. Reopening an edit starts paused. Export the result before closing the gallery or changing folders to keep it.
 
@@ -136,6 +148,7 @@ The [export progress bar](docs/progress.png) replaces the export controls until 
 | Arrows / Enter | Select a clip in the grid or list and open it |
 | Page Up / Page Down | Move through the collection one page at a time |
 | Space | Open a selected clip, or play or pause in the editor |
+| F / F11 | Toggle fullscreen playback |
 | Left / Right | Step by a frame, or hold Shift to move a second |
 | I / O | Mark the selection start or end |
 | Home / End | Jump to the first or last clip, or to an edge of the selection |
@@ -149,7 +162,7 @@ The [export progress bar](docs/progress.png) replaces the export controls until 
 | Ctrl+O | Open the clips folder |
 | Ctrl+, | Open recording settings |
 | F5 | Refresh the gallery or open window list |
-| Esc | Close the current panel or return from the player to Clips |
+| Esc | Exit fullscreen, close the current panel or return from the editor to Clips |
 
 ## Preview limitations
 

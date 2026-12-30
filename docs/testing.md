@@ -30,7 +30,7 @@ Open **Settings → Updates**. Compare the installed version with the one beside
 
 ### Preparing a version
 
-Change `workspace.package.version` in [Cargo.toml](../Cargo.toml), run `cargo check --workspace` to refresh Cargo.lock and build both programs. The [Windows resources](../assets/windows/build.rs), command line, gallery and recorder use that same version. Use the matching tag when publishing a GitHub release, such as `v0.1.0-preview.8` for `0.1.0-preview.8`. A Git tag alone won't trigger a reminder.
+Change `workspace.package.version` in [Cargo.toml](../Cargo.toml), run `cargo check --workspace` to refresh Cargo.lock and build both programs. The [Windows resources](../assets/windows/build.rs), command line, gallery and recorder use that same version. Use the matching tag when publishing a GitHub release, such as `v0.1.0-preview.9` for `0.1.0-preview.9`. A Git tag alone won't trigger a reminder.
 
 The [checker](../crates/recorder/src/updates.rs) compares [semantic versions](https://semver.org/) in the first 100 public [GitHub releases](https://docs.github.com/en/rest/releases/releases#list-releases). It skips drafts and invalid tags. A preview accepts stable and prerelease versions. A stable build skips both prerelease tags and releases marked as prereleases on GitHub. The highest eligible version wins regardless of publication order. The [release link](../crates/core/src/updates.rs) is built from the validated tag and a fixed repository URL.
 
@@ -86,12 +86,20 @@ If the game fails to record, check whether the built-in test works, whether Wind
 5. Drag the title bar and double-click its empty space. Try minimize, maximize, restore and close with the editor and with settings visible. On Windows 11 try snapping, then restoring across displays at different scales. Pressing the title bar buttons should leave the trim unchanged. Closing the gallery leaves the recorder in the tray.
 6. Use a clip with motion across the whole recording. Compare the middle of each of the 12 timeline cells with the picture at the playhead. Switch clips, minimize the window and try a rename while thumbnails are still loading. Frames from a previous clip must never fill the new strip. A scene that actually stays still can have matching thumbnails. The optional `all_twelve_timeline_cells_seek_independently_between_keyframes` test exercises 12 different pictures in one long group of frames. Windows uses individual frame requests to avoid [a reported problem with repeated batch thumbnails](https://github.com/microsoft/WindowsAppSDK/issues/5049).
 
+### Fullscreen playback and waveforms
+
+1. Pause inside a non-default trim. Enter [fullscreen](fullscreen.png) with the button, **F**, **F11** and a double-click. Check that the playhead stays still. Use **Esc** to return to the same edit. Try restored and maximized windows, mixed display scales, then **Ctrl+L** to go directly to Clips. Use **F** if the recorder has registered F11.
+2. Play a loop. The controls and pointer should hide after about two seconds. Move the pointer, hover over the controls, mute and adjust volume. Scrub inside the selection while playing, then again while paused. Check that playback resumes only for the first drag. Pressing **Delete** in fullscreen should leave the clip alone.
+3. Record distinct game and microphone sounds in an editable clip. Compare the [waveform](editor.png) for **Recorded mix**, **Game only**, **Mic only** and a custom balance after applying each. Seek to a peak and listen. Change preview volume or mute and confirm the peaks stay put. Trim around one sound, export and listen to the output.
+4. Try a video without audio, a silent audio track, a very short sound, an imported track with a delayed start and an unsupported audio stream. Expect no lane for a video without audio, a flat line for silence and usable trim controls if analysis fails. Reclip skips waveforms over an hour. Switch clips, minimize, rename a disposable clip and quit while analysis is busy. Check for stuck threads, locked files and peaks from a previous mix.
+
 ### Find, favorite and rename
 
 1. Try [**Filters**](filters.png) on both grid and list. Pick a game and a recording day, then press **Ctrl+F** and enter words from both a game and a filename. Try reversing the order, removing just the date and clearing all filters. A zero count should keep the search box and clear action reachable.
 2. Leave the pointer over a thumbnail. Expect a short muted preview that stops after five seconds. Move quickly across a row, leave the window, open Settings or minimize. Playback should stop each time. Check that only the selected clip plays sound when opened.
 3. Star two clips in quick succession using **Ctrl+D**, close the gallery immediately, then reopen it. Verify both in **Favorites**. Open one, remove the star and make sure the editor stays open. Returning to Clips should leave just the other favorite.
 4. Make a trim, then press **F2**. Try an existing filename, a reserved Windows name such as `CON` and a valid Unicode name. Confirm the successful rename changes only the filename, keeps the current trim and leaves the clip under the original game and date. Search for the new name and verify the existing star after restart. Test a file open in a second player and try again after releasing its lock.
+5. Open a folder with eight clips and star one. Let all eight thumbnails load. Toggle Favorites on and off, search, switch views and refresh. The same eight pictures should reappear immediately. Replace one hidden video with a different-size MP4 at the same path, refresh with **F5** and check only its thumbnail changes. Scroll through a much larger folder and expect older thumbnails to load again as the cache fills.
 
 ### Replay storage limit
 
@@ -104,7 +112,7 @@ Use a separate local NTFS folder with disposable clips. Keep the Recycle Bin ena
 
 ### Manual deletion
 
-**Use disposable copies only.** On the current source build, manual deletion is permanent. The Preview 8 release ZIP still moves the clip to the Recycle Bin.
+**Use disposable copies only.** Starting with Preview 9, manual deletion is permanent. Preview 8 moved the clip to the Recycle Bin.
 
 1. Put two sample MP4s and a separate export in a local NTFS clips folder. Star one sample and trim it in the editor. Press **Delete** and check the [filename, size and warning](delete.png). Cancel with **Esc**. Both the MP4 and the trim should be intact.
 2. Reopen the dialog. Choose **Delete permanently**. The complete selected MP4 and its star should disappear, even after a refresh or restart. Check that the file never reached the Recycle Bin. The other sample and export should remain unchanged. Repeat from the grid and list with fresh copies.
@@ -129,15 +137,18 @@ Use the sample MP4 from the release to check playback and timeline controls with
 
 ## Measure a game locally
 
-The optional [PowerShell script](../tools/Measure-Reclip.ps1) samples one running process roughly once per second. Start Reclip first and close any recording check. Run from the repository root. Keep the scene, display settings, frame cap and game version fixed. Use new CSV filenames on each run.
+The optional [PowerShell script](../tools/Measure-Reclip.ps1) samples one running process once per second by default. Start Reclip first and close any recording check. Run from the repository root. Keep the scene, display settings, frame cap and game version fixed. Use new CSV filenames on each run.
 
 ```powershell
 .\tools\Measure-Reclip.ps1 -Seconds 30 -Gpu -PrivateWorkingSet -Csv .\paused.csv
 .\tools\Measure-Reclip.ps1 -Seconds 30 -Gpu -PrivateWorkingSet -Csv .\balanced.csv
 .\tools\Measure-Reclip.ps1 -Gallery -Seconds 15 -Gpu -PrivateWorkingSet -Csv .\playback.csv
+.\tools\Measure-Reclip.ps1 -Seconds 7200 -IntervalSeconds 10 -PrivateWorkingSet -Csv .\session.csv | Out-Null
 ```
 
 Pause recording for the first sample. For the second, resume on Balanced, close the gallery and wait for the replay to fill. For the third, reopen the gallery and play a clip. Repeat each condition and compare the same scene with Reclip fully quit using your game's frame-time graph. This script records **Reclip's process cost**, so the game itself, drivers, other processes and frame-time impact need separate measurement.
+
+Use the last command for a two-hour [recorder session](recorder-soak.md). `-Seconds` accepts up to 86,400 seconds and `-IntervalSeconds` accepts 1–600. The CSV gets each row immediately, including process ID, thread count and handle count. Ctrl+C preserves completed samples. Compare several minutes after the replay has filled to the same scene near the end, separating active saves from idle periods. Sample the gallery in a second terminal with `-Gallery` and a different CSV.
 
 - `CpuOneCorePct` measures CPU time as a percentage of one logical processor. It can exceed 100% when threads run concurrently. `CpuMachinePct` divides that figure by the number of logical processors available to PowerShell.
 - **-PrivateWorkingSet** adds `PrivateWorkingSetMiB`, the RAM currently resident for this process alone. `WorkingSetMiB` includes shared pages. `PrivateMiB` measures committed private memory, which can include pages outside RAM. See [Windows memory counters](https://learn.microsoft.com/en-us/windows/win32/memory/memory-performance-information). Memory readings use MiB (1,048,576 bytes). Blank readings mean unavailable.
@@ -200,17 +211,25 @@ Non-Windows builds are a development environment for the gallery, media and repl
 - [Video](../crates/video/src/win) binds [Windows Graphics Capture to a window](https://learn.microsoft.com/en-us/windows/win32/api/windows.graphics.capture.interop/nf-windows-graphics-capture-interop-igraphicscaptureiteminterop-createforwindow). The preferred path scales the D3D11 texture into an NV12 surface for a hardware Media Foundation H.264 encoder. If the encoder falls behind, it skips frames to bound latency.
 - [Audio](../crates/recorder/src/platform/audio.rs) captures WASAPI [process loopback](https://learn.microsoft.com/en-us/windows/win32/api/audioclientactivationparams/ns-audioclientactivationparams-audioclient_process_loopback_params) or the default output, plus a separate mono stream from the selected input when enabled. The two streams use independent [packet timestamps](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiocaptureclient-getbuffer) aligned with the video clock. A missing microphone never changes the playback source. When a device reports invalid timestamps, the [fallback clock](../crates/recorder/src/platform/audio_clock.rs) uses consecutive audio frame positions. A discontinuity, a gap or more than 20 ms of skew resets the estimate. A [manual-reset event](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-createeventw) also forwards mute to the separate recording check.
 - [Replay](../crates/recorder/src/replay.rs) groups video packets by keyframe and bounds retained media by time, count and bytes. F8 takes a snapshot of shared packet references. A lower-priority [writer](../crates/recorder/src/mux.rs) mixes the centered microphone with stereo playback one block at a time, encodes the result as one stereo AAC track and normally packages the existing H.264 stream. [Mic processing](../crates/recorder/src/mic_filter.rs) runs before volume and mixing. Optional [editable audio](../crates/recorder/src/mux/split.rs) reuses the same PCM blocks for the two additional AAC tracks. The gallery [checks the layout](../crates/media/src/split.rs) before using [Windows media compositions](https://learn.microsoft.com/en-us/windows/apps/develop/media-authoring-processing/media-compositions-and-editing) to preview and export a chosen mix. When a keyframe is too far back, it decodes from a temporary input, cuts away the excess and stages the result on the destination drive. Temporary files are removed on normal completion and handled errors. A forced process kill can leave a temporary file behind. Publication never overwrites an existing file. One additional save may wait behind the active write.
-- [The GPUI gallery](../crates/gallery/src) lives in its own process. It exchanges state and commands with the recorder over standard pipes. [Windows playback and editing](../crates/media/src/windows) use native media APIs. The grid and lists only render visible rows. Opening a clip starts its player and timeline. Going back drops those resources and keeps the last screen of thumbnails and recent edits in memory.
+- [The GPUI gallery](../crates/gallery/src) lives in its own process. It exchanges state and commands with the recorder over standard pipes. [Windows playback and editing](../crates/media/src/windows) use native media APIs. The grid and lists only render visible rows. Opening a clip starts its player and timeline. Going back drops the player and strip while keeping recently used thumbnails, peak arrays and edits in memory. See the [gallery measurements](research.md#preview-9-gallery-memory).
 
 ## Preview verification
 
-### Unreleased fixes after Preview 8
+### Preview 9
 
-The offline suites passed 226 tests on Linux and 221 Windows tests under Wine 11, including five separate graphics and desktop checks. The live update check passed on both. The executable versions are unchanged.
+The local offline suites passed **240 tests on Linux** and **232 Windows x64 tests under Wine 11**, including five separate graphics and desktop checks. The live GitHub conditional request test also passed on each platform. Formatting, Linux Clippy and Windows MSVC Clippy passed. The Windows ZIP used the GNU toolchain and LLD. Both programs reported `0.1.0-preview.9` in their resources and command output. We verified imports, behavior with missing media components, tray startup and shutdown, archive contents and sample decoding. The gallery version check used Wine with replacement ICU support.
+
+- The [recorder runs](recorder-soak.md) cover 24 simulated hours per replay length on each platform, continuous recording with virtual sources, repeated saves and 100 short sessions. The [gallery measurements](research.md#preview-9-gallery-memory) include 1,000 Favorites round trips, 34 fullscreen cycles and 26 editor reopens. The PowerShell sampler wrote each row while running and reported missing counters while testing with real Linux processes and simulated Windows counters.
+- In the Linux development gallery, a three-track recording produced different peaks for game, mic and recorded mix. Returning to the recorded mix reused its peaks. Trimming at two waveform positions exported one audio track with 5.27 seconds of video. The original bytes were unchanged. A blocked development decoder was cancelled before renaming and permanently deleting a disposable file.
+- The Windows gallery under Wine used test-only compatibility changes and substitute frames. Checks included 100% and 150% scaling, restoring a maximized window, cursor hiding, fast and slow double-clicks, seeking and repeated entry and exit. We tested the Windows waveform reader separately against real recordings.
+
+Preview 9 also includes the fixes made after Preview 8. The following checks were performed on that earlier build.
 
 - The Linux gallery showed all 12 numbered intervals of a 30.92-second, 58 fps clip with a single keyframe. Delaying each seek also exercised switching, renaming and permanently deleting a clip while its timeline was loading.
 - Under Wine, the Windows recorder saved prerecorded H.264 with the replay hotkey. The overlay stayed over the test game at 100% and 150% display scaling, let clicks through and disappeared after 2.7 seconds. A failed save produced no success message.
 - The Windows gallery used the same test-only compatibility changes as Preview 8. Cancelling a delete, replacing a file during confirmation and holding a lock that prevented deletion all left the file intact. Native Windows thumbnail decoding, exclusive fullscreen and capture exclusion still need a Windows PC.
+
+The next hardware pass should check real game capture and frame times, GPU and codec behavior, audio timing, longer sessions, hardware video playback, and switching monitors at different scales.
 
 ### Preview 8
 

@@ -334,6 +334,7 @@ impl Gallery {
                         "Playback & trim",
                         &[
                             ("Play or pause", "Space"),
+                            ("Fullscreen", "F / F11 / Esc"),
                             ("Step a frame", "← / →"),
                             ("Move a second", "Shift + ← / →"),
                             ("Mark start or end", "I / O"),

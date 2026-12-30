@@ -16,12 +16,14 @@ mod backend;
 mod export;
 mod player;
 mod split;
+mod waveform;
 
 pub use export::{
     Estimate, ExportControl, ExportOptions, ExportProgress, OptionalEncoders, Quality, export,
     optional_encoders, trim_replay,
 };
 pub use player::{Player, Snapshot};
+pub use waveform::{WAVEFORM_BINS, waveform};
 
 /// Balance of the two isolated tracks, as percentages of their recorded level.
 /// At unity, use the recorder's pre-mixed track including its peak limiter.

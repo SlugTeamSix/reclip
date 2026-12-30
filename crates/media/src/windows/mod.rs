@@ -427,7 +427,9 @@ pub(super) fn render(
 }
 
 mod preview;
+mod waveform;
 pub(super) use preview::play;
+pub(super) use waveform::AudioReader;
 
 #[cfg(test)]
 mod tests {

@@ -9,6 +9,7 @@ mod delete;
 mod editor;
 mod export;
 mod filters;
+mod fullscreen;
 mod grid;
 mod hover;
 mod organize;
@@ -22,9 +23,10 @@ mod timeline;
 mod titlebar;
 mod updates;
 mod views;
+mod waveforms;
 mod workers;
 
-use std::{ops::Range, path::PathBuf, time::Duration};
+use std::{ops::Range, path::PathBuf, rc::Rc, time::Duration};
 
 use async_channel::{Receiver, Sender};
 use gpui::{
@@ -74,6 +76,7 @@ struct ClipList {
 }
 
 struct Gallery {
+    platform: Rc<dyn gpui::Platform>,
     focus: FocusHandle,
     panel_focus: FocusHandle,
     panel: Option<Panel>,
@@ -102,6 +105,7 @@ struct Gallery {
     sidebar_visible: bool,
     library_error: Option<String>,
     previews: Previews,
+    waveforms: waveforms::Waveforms,
     scanning: bool,
     refresh_queued: bool,
     #[cfg(windows)]
@@ -109,6 +113,7 @@ struct Gallery {
     #[cfg(windows)]
     copying: bool,
     editor: Option<Editor>,
+    fullscreen: Option<fullscreen::Fullscreen>,
     drag: Option<Drag>,
     buffer_preview: Option<u32>,
     audio: audio::AudioPanel,
@@ -139,6 +144,7 @@ impl Gallery {
         updates: Receiver<workers::Update>,
         commands: Sender<Command>,
         previews: Previews,
+        platform: Rc<dyn gpui::Platform>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -172,6 +178,8 @@ impl Gallery {
             }
             app.previews
                 .set_visible(visible, |image| cx.drop_image(image, None));
+            app.waveforms.hidden = !visible;
+            app.request_previews(cx);
             app.set_export_clock(visible, cx);
             if app.panel == Some(Panel::Audio) {
                 app.audio.levels = Default::default();
@@ -217,7 +225,8 @@ impl Gallery {
             while let Ok(result) = images.recv().await {
                 if view
                     .update(cx, |app, cx| {
-                        app.previews.accept(result);
+                        app.previews
+                            .accept(result, |image| cx.drop_image(image, None));
                         cx.notify();
                     })
                     .is_err()
@@ -228,6 +237,7 @@ impl Gallery {
         })
         .detach();
         Self {
+            platform,
             focus,
             panel_focus: cx.focus_handle(),
             panel: None,
@@ -256,6 +266,7 @@ impl Gallery {
             sidebar_visible: false,
             library_error: None,
             previews,
+            waveforms: Default::default(),
             scanning: false,
             refresh_queued: false,
             #[cfg(windows)]
@@ -263,6 +274,7 @@ impl Gallery {
             #[cfg(windows)]
             copying: false,
             editor: None,
+            fullscreen: None,
             drag: None,
             buffer_preview: None,
             audio: audio::AudioPanel::default(),
@@ -308,6 +320,8 @@ impl Gallery {
         self.connected = true;
         self.snapshot = state;
         if folder_changed {
+            self.previews.retain_clips(&[], cx);
+            self.waveforms.retain_clips(&[]);
             self.library_error = None;
             self.sidebar = ClipList::default();
             self.library = ClipList::default();
@@ -480,6 +494,7 @@ impl Gallery {
     fn refresh_clips(&mut self, cx: &mut Context<Self>) {
         self.previews
             .retry_failed(|image| cx.drop_image(image, None));
+        self.waveforms.retry_failed();
         self.scan(cx);
     }
 
@@ -553,6 +568,8 @@ impl Gallery {
                 .is_some_and(|e| clips.contains(&e.clip));
         let changed =
             self.clips.catalog.configured_limit_gb() != clips.catalog.configured_limit_gb();
+        self.previews.retain_clips(&clips.files, cx);
+        self.waveforms.retain_clips(&clips.files);
         self.clips = clips;
         if changed {
             self.reset_storage(cx);
@@ -649,22 +666,12 @@ impl Gallery {
             0..0
         };
         requests.extend(visible.filter_map(|i| self.clips.get(i).cloned().map(Request::Card)));
-        // Keep the last screen of thumbnails warm during editing. Never
-        // schedule new background work for tiles that are no longer visible.
-        if self.editor.is_some() {
-            for clip in self.library.rows.clone().filter_map(|i| self.clips.get(i)) {
-                if self.previews.card(clip).is_some()
-                    && !requests
-                        .iter()
-                        .any(|r| matches!(r, Request::Card(c) if c == clip))
-                {
-                    requests.push(Request::Card(clip.clone()));
-                }
-            }
-        }
-        if let Some(target) = self.deletion_target().or_else(|| self.renaming_target()) {
+        let closing = self.deletion_target().or_else(|| self.renaming_target());
+        if let Some(target) = closing {
             requests.retain(|r| r.clip() != target);
         }
+        let audible = self.editor.as_ref().filter(|e| Some(&e.clip) != closing);
+        self.waveforms.request(audible, cx);
         self.previews.request(requests, cx);
     }
 
@@ -755,12 +762,13 @@ fn start() -> Result<(), String> {
     let previews =
         Previews::start().map_err(|err| format!("Cannot start the thumbnail worker. {err}"))?;
     #[cfg(windows)]
-    let application = gpui::Application::with_platform(std::rc::Rc::new(
+    let platform: Rc<dyn gpui::Platform> = Rc::new(
         gpui_platform_windows::WindowsPlatform::new(false)
             .map_err(|err| format!("Cannot initialize the gallery on this PC.\n\n{err:#}"))?,
-    ));
+    );
     #[cfg(not(windows))]
-    let application = gpui_platform::application();
+    let platform = gpui_platform::current_platform(false);
+    let application = gpui::Application::with_platform(platform.clone());
 
     application.run(move |cx: &mut App| {
         cx.on_window_closed(|cx, _| {
@@ -794,7 +802,9 @@ fn start() -> Result<(), String> {
                 window_min_size: Some(min_size),
                 ..Default::default()
             },
-            move |window, cx| cx.new(|cx| Gallery::new(updates, commands, previews, window, cx)),
+            move |window, cx| {
+                cx.new(|cx| Gallery::new(updates, commands, previews, platform, window, cx))
+            },
         );
         cx.spawn(async move |cx| {
             if let Err(err) = task.await {

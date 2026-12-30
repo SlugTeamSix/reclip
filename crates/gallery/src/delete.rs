@@ -266,12 +266,13 @@ impl Gallery {
             .map(|e| e.stop_preview());
         self.request_previews(cx);
         let thumbnail = self.previews.wait_for_clip(&clip);
+        let waveform = self.waveforms.closing(&clip);
         let hover = self.hover.closing();
         let (send, receive) = async_channel::bounded(1);
         let worker = thread::Builder::new()
             .name("delete-clip".into())
             .spawn(move || {
-                let result = wait_for_release([player, thumbnail, hover])
+                let result = wait_for_release([player, thumbnail, waveform, hover])
                     .and_then(|()| target.delete_permanently())
                     .map(|()| Deleted {
                         metadata_failed: Store::for_folder(&folder)
@@ -327,6 +328,8 @@ impl Gallery {
                 if self.clips.contains(&request.clip) {
                     self.clips
                         .replace(&request.clip, None, &self.filter, self.browse.oldest_first);
+                    self.previews.retain_clips(&self.clips.files, cx);
+                    self.waveforms.retain_clips(&self.clips.files);
                     self.browse.cursor = None;
                     self.drafts.retain(|(clip, _)| *clip != request.clip);
                     if current {
@@ -370,7 +373,7 @@ impl Gallery {
 }
 
 pub(super) fn wait_for_release(
-    readers: [Option<async_channel::Receiver<()>>; 3],
+    readers: [Option<async_channel::Receiver<()>>; 4],
 ) -> io::Result<()> {
     let started = Instant::now();
     while readers.iter().flatten().any(|r| !r.is_closed()) {

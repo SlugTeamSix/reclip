@@ -352,6 +352,9 @@ fn span(seconds: u32) -> u64 {
 }
 
 #[cfg(test)]
+mod soak;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -18,12 +18,18 @@ const PREVIEW_MAX: u32 = 1280;
 // Use device pixels so a HiDPI window keeps the same detail. Bound the width
 // by the actual image area (excluding letterboxing), rounded up in 128px
 // increments to avoid replacing textures for small layout changes.
-fn preview_width(width: f32, height: f32, scale: f32, aspect: f32) -> Option<u32> {
+fn preview_width(
+    width: f32,
+    height: f32,
+    scale: f32,
+    aspect: f32,
+    fullscreen: bool,
+) -> Option<u32> {
     let displayed = width.min(height * aspect) * scale;
     if displayed.is_finite() && displayed > 0. {
         Some(
             (displayed.ceil() as u32)
-                .clamp(256, PREVIEW_MAX)
+                .clamp(256, if fullscreen { 1920 } else { PREVIEW_MAX })
                 .next_multiple_of(128),
         )
     } else {
@@ -66,6 +72,7 @@ pub struct Editor {
     pending_seek: Option<u64>,
     player: Player,
     preview_width: u32,
+    pub(super) pending_click: Option<Task<()>>,
     resize: Option<Task<()>>,
     _watch: Task<()>,
 }
@@ -108,6 +115,7 @@ impl Editor {
             pending_seek: None,
             player,
             preview_width: PREVIEW_MAX,
+            pending_click: None,
             resize: None,
             _watch: watch,
         }
@@ -158,7 +166,12 @@ impl Editor {
         }
     }
 
-    pub fn measure_preview(&self, info: &Info, cx: &Context<Gallery>) -> impl IntoElement + use<> {
+    pub fn measure_preview(
+        &self,
+        info: &Info,
+        fullscreen: bool,
+        cx: &Context<Gallery>,
+    ) -> impl IntoElement + use<> {
         let view = cx.weak_entity();
         let aspect = info.width as f32 / info.height as f32;
         let previous = self.preview_width;
@@ -169,6 +182,7 @@ impl Editor {
                     bounds.size.height.into(),
                     window.scale_factor(),
                     aspect,
+                    fullscreen,
                 ) else {
                     return;
                 };
@@ -303,7 +317,7 @@ impl Gallery {
         let scrubbing = matches!(
             &self.drag,
             Some(crate::sliders::Drag::Slider {
-                track: Track::Trim,
+                track: Track::Trim | Track::Seek,
                 ..
             })
         );
@@ -330,6 +344,7 @@ impl Gallery {
 
     pub fn pause_playback(&mut self) {
         if let Some(editor) = &mut self.editor {
+            editor.pending_click = None;
             editor.play_on_load = false;
             if editor.playing {
                 editor.set_playing(false);
@@ -350,6 +365,7 @@ impl Gallery {
         let Some(editor) = &mut self.editor else {
             return;
         };
+        editor.pending_click = None;
         if editor.info.is_none() || editor.error.is_some() || self.drag.is_some() {
             return;
         }
@@ -409,6 +425,34 @@ impl Gallery {
             }
         }
         cx.notify();
+    }
+
+    pub(super) fn play_button(&self, playing: bool, cx: &mut Context<Self>) -> Button {
+        control("play", if playing { "Pause" } else { "Play selection" })
+            .size(px(34.))
+            .hover(|s| s.bg(rgb(TINT)))
+            .tooltip(hint("Play or pause (Space)"))
+            .child(icon(if playing { Icon::Pause } else { Icon::Play }, 20.))
+            .on_click(cx.listener(|app, _, _, cx| app.edit(Edit::Play, cx)))
+    }
+
+    pub(super) fn mute_button(&self, cx: &mut Context<Self>) -> Button {
+        small(
+            "mute",
+            if self.muted {
+                "Unmute preview (M). This only affects playback."
+            } else {
+                "Mute preview (M). To share without sound, select Remove audio in the export menu."
+            },
+            if self.muted { Icon::Mute } else { Icon::Volume },
+        )
+        .on_click(cx.listener(|app, _, _, cx| app.edit(Edit::Mute, cx)))
+    }
+
+    pub(super) fn loop_button(&self, editor: &Editor, cx: &mut Context<Self>) -> Button {
+        small("loop", "Loop selection (L)", Icon::Loop)
+            .when(editor.looping, |b| b.bg(rgb(TINT)))
+            .on_click(cx.listener(|app, _, _, cx| app.edit(Edit::Loop, cx)))
     }
 
     pub fn trimmer(&self, editor: &Editor, compact: bool, cx: &mut Context<Self>) -> Div {
@@ -504,21 +548,7 @@ impl Gallery {
                     }),
             )
             .child(step(false, cx))
-            .child(
-                control("play", "Play or pause selection")
-                    .size(px(34.))
-                    .hover(|s| s.bg(rgb(TINT)))
-                    .tooltip(hint("Play or pause (Space)"))
-                    .child(icon(
-                        if editor.playing {
-                            Icon::Pause
-                        } else {
-                            Icon::Play
-                        },
-                        20.,
-                    ))
-                    .on_click(cx.listener(|app, _, _, cx| app.edit(Edit::Play, cx))),
-            )
+            .child(self.play_button(editor.playing, cx))
             .child(step(true, cx))
             .child(
                 row()
@@ -526,19 +556,7 @@ impl Gallery {
                     .justify_end()
                     .gap(px(5.))
                     .when(info.has_audio(), |r| {
-                        r.child(
-                            small(
-                                "mute",
-                                if self.muted {
-                                    "Unmute preview (M). This only affects playback."
-                                } else {
-                                    "Mute preview (M). To share without sound, select Remove audio in the export menu."
-                                },
-                                if self.muted { Icon::Mute } else { Icon::Volume },
-                            )
-                            .on_click(cx.listener(|app, _, _, cx| app.edit(Edit::Mute, cx))),
-                        )
-                        .child(
+                        r.child(self.mute_button(cx)).child(
                             self.slider(
                                 Track::Volume,
                                 if self.muted { 0. } else { self.volume },
@@ -549,14 +567,11 @@ impl Gallery {
                             .mr(px(4.)),
                         )
                     })
-                    .child(
-                        small("loop", "Loop selection (L)", Icon::Loop)
-                            .when(editor.looping, |b| b.bg(rgb(TINT)))
-                            .on_click(cx.listener(|app, _, _, cx| app.edit(Edit::Loop, cx))),
-                    )
+                    .child(self.loop_button(editor, cx))
                     .child(divider().mx(px(3.)))
                     .child(reveal)
-                    .child(delete),
+                    .child(delete)
+                    .child(self.fullscreen_button(cx)),
             );
         column()
             .bg(rgb(PANEL))
@@ -570,7 +585,7 @@ impl Gallery {
                 panel.child(self.track_notice(info.audio_tracks, plan, cx))
             })
             .child(controls)
-            .child(self.filmstrip(trim, compact, cx))
+            .child(self.filmstrip(trim, compact, info.has_audio(), cx))
             .child(match &self.exporting {
                 Some(task) => self.export_progress(task, compact, cx),
                 None => self.trim_options(trim, compact, info, cx),
@@ -665,14 +680,28 @@ impl Gallery {
             )
     }
 
-    fn filmstrip(&self, trim: Timeline, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn filmstrip(
+        &self,
+        trim: Timeline,
+        compact: bool,
+        audio: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let start = trim.fraction(trim.start);
         let end = trim.fraction(trim.end);
         let head = trim.fraction(trim.position);
-        let height = if compact { 48. } else { 64. };
+        // The picture, sound and trim handles share one time axis.
+        let (film, lane) = match (compact, audio) {
+            (true, false) => (48., 0.),
+            (false, false) => (64., 0.),
+            (true, true) => (42., 20.),
+            (false, true) => (56., 28.),
+        };
+        let height = film + lane;
         let images = self.previews.strip();
         let strip = row()
-            .size_full()
+            .w_full()
+            .h(px(film))
             .rounded(px(3.))
             .overflow_hidden()
             .gap(px(1.))
@@ -713,6 +742,7 @@ impl Gallery {
                     .w_full()
                     .h(px(height))
                     .child(strip)
+                    .when(audio, |area| area.child(self.waveforms.lane(lane)))
                     .child(
                         div()
                             .absolute()
@@ -835,12 +865,13 @@ mod tests {
     #[test]
     fn preview_limits_respect_letterboxing_scale_and_the_fullscreen_cap() {
         let wide = 16. / 9.;
-        assert_eq!(preview_width(887., 499., 1., wide), Some(896));
-        assert_eq!(preview_width(683., 280., 1., wide), Some(512));
-        assert_eq!(preview_width(683., 280., 2., wide), Some(1024));
-        assert_eq!(preview_width(887., 499., 1.5, wide), Some(1280));
-        assert_eq!(preview_width(3800., 1960., 1., wide), Some(1280));
-        assert_eq!(preview_width(887., 499., 1., 9. / 16.), Some(384));
-        assert_eq!(preview_width(0., 0., 1., wide), None);
+        assert_eq!(preview_width(887., 499., 1., wide, false), Some(896));
+        assert_eq!(preview_width(683., 280., 1., wide, false), Some(512));
+        assert_eq!(preview_width(683., 280., 2., wide, false), Some(1024));
+        assert_eq!(preview_width(887., 499., 1.5, wide, false), Some(1280));
+        assert_eq!(preview_width(3800., 1960., 1., wide, false), Some(1280));
+        assert_eq!(preview_width(887., 499., 1., 9. / 16., false), Some(384));
+        assert_eq!(preview_width(3840., 2160., 1., wide, true), Some(1920));
+        assert_eq!(preview_width(0., 0., 1., wide, false), None);
     }
 }

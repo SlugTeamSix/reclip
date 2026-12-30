@@ -22,6 +22,8 @@ windows = { version = "0.62.2", features = [
     "Media_Playback",
     "Media_Transcoding",
     "Storage_Streams",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_LibraryLoader",
     "Win32_System_WinRT",
 ] }
 windows-future = "0.3"

@@ -201,6 +201,8 @@ pub enum Icon {
     Close,
     Minimize,
     Maximize,
+    Expand,
+    Collapse,
     Restore,
     Trash,
     Download,
@@ -264,6 +266,8 @@ pub fn icon(glyph: Icon, size: f32) -> Svg {
         Close => stroke!(r#"<path d="m6 6 12 12M6 18 18 6"/>"#),
         Minimize => stroke!(r#"<path d="M5 12h14"/>"#),
         Maximize => stroke!(r#"<rect x="5" y="5" width="14" height="14" rx="1"/>"#),
+        Expand => stroke!(r#"<path d="M3 9V4h6m6 0h6v5m0 6v5h-6m-6 0H3v-5"/>"#),
+        Collapse => stroke!(r#"<path d="M9 3v6H3m18 0h-6V3M3 15h6v6m6 0v-6h6"/>"#),
         Restore => stroke!(
             r#"<rect x="4" y="8" width="12" height="12" rx="1"/><path d="M8 8V4h12v12h-4"/>"#
         ),

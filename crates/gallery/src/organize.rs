@@ -382,6 +382,7 @@ impl Gallery {
         let readers = [
             player,
             self.previews.wait_for_clip(&old),
+            self.waveforms.closing(&old),
             self.hover.closing(),
         ];
         let worker = cx.background_executor().spawn(async move {
@@ -449,6 +450,8 @@ impl Gallery {
                         &self.filter,
                         self.browse.oldest_first,
                     );
+                    self.previews.retain_clips(&self.clips.files, cx);
+                    self.waveforms.retain_clips(&self.clips.files);
                     self.browse.cursor = self.clips.iter().position(|clip| *clip == new);
                     self.send(
                         Command::ClipRenamed {
