@@ -100,12 +100,14 @@ If the game fails to record, check whether the built-in test works, whether Wind
 
 ## Check the gallery
 
-1. Open a folder with enough clips to scroll. Confirm the grid starts newest first with no active player. Try mouse wheel, scrollbar, arrows, **Enter**, **Home**, **End**, list view and reversed sort. Open a clip near the end. Resize from four columns to two while in the player. Press **Esc** or **Ctrl+L** and check the same file remains visible.
+1. Open a folder with enough clips to scroll. Confirm the grid starts newest first with no active player, that each month starts a new row and that every day has one heading. Try mouse wheel, scrollbar, arrows, **Enter**, **Home**, **End**, list view and reversed sort. Open a clip near the end. Resize from four columns to two while in the player. Press **Esc** or **Ctrl+L** and check the same file remains visible.
 2. Drag both handles, then click the ruler just outside the selection. Press **I** or **O** to extend the cut. **Space** should play only the selection. Switch clips and return to the original after a new save. Its trim, loop state, playhead and undo history should return paused. Start an export and go back to Clips. Confirm the progress row and Cancel stay available, and that the original file is unchanged.
 3. In **Settings → Recorder**, drag the replay slider to 120 seconds and press the left arrow once. Check for 119 seconds. Try the 20-second preset and confirm all controls remain reachable at minimum window size.
 4. Disable automatic detection and select a window manually. Pause and resume with that window open. Pause again and close the window. Resuming should leave Reclip idle. Restore automatic detection if desired.
 5. Drag the title bar and double-click its empty space. Try minimize, maximize, restore and close with the editor and with settings visible. On Windows 11 try snapping, then restoring across displays at different scales. Pressing the title bar buttons should leave the trim unchanged. Closing the gallery leaves the recorder in the tray.
 6. Use a clip with motion across the whole recording. Compare the middle of each of the 12 timeline cells with the picture at the playhead. Switch clips, minimize the window and try a rename while thumbnails are still loading. Frames from a previous clip must never fill the new strip. A scene that actually stays still can have matching thumbnails. The optional `all_twelve_timeline_cells_seek_independently_between_keyframes` test exercises 12 different pictures in one long group of frames. Windows uses individual frame requests to avoid [a reported problem with repeated batch thumbnails](https://github.com/microsoft/WindowsAppSDK/issues/5049).
+
+7. Record a game that has no icon yet, then refresh. Check that its own icon replaces the controller on clips, headings and [**Filters**](filters.png). Pick a game by pattern in **Settings → Known games**, such as `Game_*.exe`, and confirm it starts buffering.
 
 ### Fullscreen playback and waveforms
 

@@ -263,7 +263,7 @@ impl Gallery {
                     .gap(px(12.))
                     .when_some(clip, |r, clip| {
                         r.child(
-                            title(caption(&self.clips.catalog, clip).0.to_owned())
+                            title(caption(&self.clips.catalog, clip).0.into_owned())
                                 .min_w(px(0.))
                                 .truncate()
                                 .id("clip-name")

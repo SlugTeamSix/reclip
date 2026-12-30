@@ -9,6 +9,8 @@ mod desktop;
 #[cfg(windows)]
 mod feedback;
 #[cfg(windows)]
+mod icon;
+#[cfg(windows)]
 mod tray;
 
 #[cfg(windows)]
@@ -18,6 +20,7 @@ pub use {
     audio::{capture_audio, devices},
     desktop::{desktop, focus_gallery, unchanged},
     feedback::{save_sound, set_start_on_login, start_on_login},
+    icon::window_icon,
     tray::{Tray, show_error},
 };
 
@@ -140,6 +143,9 @@ mod development {
     }
     pub fn set_start_on_login(_: bool) -> anyhow::Result<()> {
         anyhow::bail!("Startup registration requires Windows")
+    }
+    pub fn window_icon(_: u64) -> Option<reclip_core::icons::GameIcon> {
+        None
     }
     pub fn save_sound() {}
     pub fn writer_priority() {}

@@ -18,11 +18,14 @@ pub struct Preferences {
     pub settings: Settings,
 }
 
+/// Raise this when a saved game list needs a one-time change.
+pub const CATALOG_VERSION: u8 = 2;
+
 impl Default for Preferences {
     fn default() -> Self {
         Self {
             paused: false,
-            catalog_version: 1,
+            catalog_version: CATALOG_VERSION,
             settings: Settings::default(),
         }
     }
@@ -63,7 +66,10 @@ pub fn load(path: &Path) -> Result<Preferences> {
     }
     if config.catalog_version == 0 {
         reclip_core::upgrade_default_games(&mut games);
-        config.catalog_version = 1;
+    }
+    if config.catalog_version < CATALOG_VERSION {
+        reclip_core::replace_fivem_entry(&mut games);
+        config.catalog_version = CATALOG_VERSION;
     }
     settings.games = games;
     Ok(config)
@@ -103,10 +109,18 @@ pub fn executable(input: &str) -> Result<String> {
             && value.to_ascii_lowercase().ends_with(".exe")
             && !value
                 .chars()
-                .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
+                .any(|c| c.is_control() || "<>:\"/\\|?".contains(c))
+            // A pattern still has to name something. `*.exe` would record
+            // every app on the PC.
+            && (!value.contains('*')
+                || value[..value.len() - 4]
+                    .chars()
+                    .filter(|c| c.is_alphanumeric())
+                    .count()
+                    >= 3)
             && !value.eq_ignore_ascii_case("reclip.exe")
             && !value.eq_ignore_ascii_case("reclip-gallery.exe"),
-        "Enter a game filename such as cs2.exe"
+        "Enter a game filename such as cs2.exe or Game_*.exe"
     );
     Ok(value.to_owned())
 }
@@ -139,7 +153,7 @@ mod tests {
     #[test]
     fn catalog_upgrades_only_apply_to_legacy_preferences() {
         let fresh = Preferences::default();
-        assert_eq!(fresh.catalog_version, 1);
+        assert_eq!(fresh.catalog_version, CATALOG_VERSION);
         let legacy: Preferences = serde_json::from_str(r#"{"games":[]}"#).unwrap();
         assert_eq!(legacy.catalog_version, 0);
         let dir = tempfile::tempdir().unwrap();
@@ -148,6 +162,16 @@ mod tests {
         let old = load(&path).unwrap();
         assert!(old.settings.games.is_empty());
         assert_eq!(old.catalog_version, fresh.catalog_version);
+        store(&path, &old).unwrap();
+        assert_eq!(load(&path).unwrap(), old);
+        fs::write(
+            &path,
+            br#"{"catalog_version":1,"games":["FiveM_GTAProcess.exe","x.exe"]}"#,
+        )
+        .unwrap();
+        let old = load(&path).unwrap();
+        assert_eq!(old.settings.games, ["FiveM_*GTAProcess.exe", "x.exe"]);
+        assert_eq!(old.catalog_version, CATALOG_VERSION);
         store(&path, &old).unwrap();
         assert_eq!(load(&path).unwrap(), old);
     }
@@ -163,7 +187,7 @@ mod tests {
         .unwrap();
         let mut pref = load(&path).unwrap();
         assert_eq!(pref.settings.games, ["My Game.exe"]);
-        assert_eq!(pref.catalog_version, 1);
+        assert_eq!(pref.catalog_version, CATALOG_VERSION);
         assert_eq!(pref.settings.mix.game_level, 100);
         assert_eq!(pref.settings.mix.mic_level, 150);
         assert_eq!(pref.settings.mix.gate_db, Some(-70));
@@ -214,6 +238,9 @@ mod tests {
         assert_eq!(pref.settings.games, ["GAME.Exe"]);
         for name in [
             "*.exe",
+            "a*b.exe",
+            "**--**.exe",
+            "game*",
             ".exe",
             "game",
             "dir/game.exe",
@@ -222,5 +249,6 @@ mod tests {
         ] {
             assert!(executable(name).is_err());
         }
+        assert_eq!(executable(" Game_*.exe ").unwrap(), "Game_*.exe");
     }
 }

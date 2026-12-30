@@ -7,7 +7,6 @@ use crate::{
     timeline::{clock, file_size},
 };
 use gpui::{Context, Div, FontWeight, ObjectFit, img, prelude::*, px, rgb, rgba, uniform_list};
-use reclip_core::library::Clip;
 
 impl Gallery {
     pub(super) fn sidebar(&self, width: f32, cx: &mut Context<Self>) -> Div {
@@ -34,7 +33,7 @@ impl Gallery {
                             .on_click(cx.listener(|app, _, _, cx| app.refresh_clips(cx))),
                     ),
             )
-            .child(self.clip_list(false, cx))
+            .child(self.sidebar_clips(cx))
             .child(rule())
             .child(
                 control("folder", "Open clips folder (Ctrl+O)")
@@ -53,38 +52,23 @@ impl Gallery {
             )
     }
 
-    // Measure and decode just the rows on screen. Both views share the same
-    // cache so expanding the library reuses the sidebar's thumbnails.
-    pub(super) fn clip_list(&self, expanded: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let id = if expanded { "files" } else { "clip-list" };
-        let scroll = if expanded {
-            &self.library.scroll
-        } else {
-            &self.sidebar.scroll
-        };
+    // Measure and decode just the rows on screen. The library shares the same
+    // cache so expanding it reuses the sidebar's thumbnails.
+    fn sidebar_clips(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let scroll = &self.sidebar.scroll;
         uniform_list(
-            id,
+            "clip-list",
             self.clips.len(),
             cx.processor(move |app, range: std::ops::Range<usize>, _, cx| {
-                let visible = if expanded {
-                    &mut app.library.rows
-                } else {
-                    &mut app.sidebar.rows
-                };
+                let visible = &mut app.sidebar.rows;
                 // GPUI measures a single item before laying out the real viewport.
                 if (range.len() > 1 || app.clips.len() == 1) && range != *visible {
                     *visible = range.clone();
-                    if expanded {
-                        app.stop_hover(cx);
-                    }
                     app.request_previews(cx);
                 }
                 range
-                    .filter_map(|i| {
-                        app.clips
-                            .get(i)
-                            .map(|clip| app.clip_row(clip, expanded, cx))
-                    })
+                    .filter(|&i| i < app.clips.len())
+                    .map(|i| app.clip_row(i, false, cx))
                     .collect::<Vec<_>>()
             }),
         )
@@ -94,21 +78,16 @@ impl Gallery {
         .w_full()
     }
 
-    fn clip_row(&self, clip: &Clip, expanded: bool, cx: &mut Context<Self>) -> Button {
+    pub(super) fn clip_row(&self, index: usize, expanded: bool, cx: &mut Context<Self>) -> Button {
+        let clip = &self.clips[index];
         let path = clip.path.clone();
         let target = clip.clone();
         let selected = self.editor.as_ref().is_some_and(|e| &e.clip == clip)
-            || (expanded && self.browse.cursor.and_then(|i| self.clips.get(i)) == Some(clip));
+            || (expanded && self.browse.cursor == Some(index));
         let image = self.previews.card(clip);
         let (name, stamp) = caption(&self.clips.catalog, clip);
-        let details = if expanded {
-            stamp.map_or_else(
-                || file_size(clip.bytes),
-                |s| format!("{s}   ·   {}", file_size(clip.bytes)),
-            )
-        } else {
-            stamp.unwrap_or_else(|| file_size(clip.bytes))
-        };
+        let size = file_size(clip.bytes);
+        let details = stamp.map_or_else(|| size.clone(), |day| format!("{day}  ·  {size}"));
         let thumb = row()
             .relative()
             .flex_shrink_0()
@@ -168,8 +147,9 @@ impl Gallery {
                             .when(!expanded && self.starred(clip), |r| {
                                 r.child(icon(Icon::StarFilled, 12.).text_color(rgb(ALERT)))
                             })
+                            .children(self.clips.game(index).map(|g| self.game_icon(g, 15.)))
                             .child(
-                                title(name.to_owned())
+                                title(name.into_owned())
                                     .min_w(px(0.))
                                     .text_size(px(13.))
                                     .truncate(),

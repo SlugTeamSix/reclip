@@ -55,7 +55,6 @@ impl Drag {
 pub struct Scrollbar {
     view: WeakEntity<Gallery>,
     handle: ScrollHandle,
-    grid_columns: Option<usize>,
 }
 
 impl Scrollbar {
@@ -63,102 +62,102 @@ impl Scrollbar {
         Self {
             view: cx.weak_entity(),
             handle: list.0.borrow().base_handle.clone(),
-            grid_columns: None,
         }
-    }
-
-    pub fn grid(mut self, columns: usize) -> Self {
-        self.grid_columns = Some(columns);
-        self
     }
 }
 
 impl UniformListDecoration for Scrollbar {
     fn compute(
         &self,
-        range: std::ops::Range<usize>,
+        _: std::ops::Range<usize>,
         bounds: Bounds<Pixels>,
         offset: Point<Pixels>,
         item_height: Pixels,
         count: usize,
         _: &mut Window,
-        cx: &mut App,
+        _: &mut App,
     ) -> AnyElement {
-        // Only decorations receive the final viewport, without GPUI's
-        // extra single-row measurements. Even a tall tile can fill a screen.
-        if let Some(columns) = self.grid_columns {
-            let _ = self.view.update(cx, |app, cx| {
-                let visible = range.start * columns..(range.end * columns).min(app.clips.len());
-                if visible != app.library.rows {
-                    app.stop_hover(cx);
-                    app.library.rows = visible;
-                    app.request_previews(cx);
-                }
-            });
-        }
-        let height = f32::from(bounds.size.height);
-        let content = f32::from(item_height) * count as f32;
-        let extent = content - height;
-        if extent <= 0. || height <= 24. {
-            return div().into_any_element();
-        }
-        let thumb = (height * height / content).max(24.);
-        let travel = height - thumb;
-        let top = f32::from(bounds.origin.y - offset.y);
-        let position = f32::from(-offset.y).clamp(0., extent);
-        let start = position / extent * travel;
-        let view = self.view.clone();
-        let handle = self.handle.clone();
         // Decorations start at the scrolled origin of the content.
-        div()
-            .relative()
-            .w(bounds.size.width)
-            .h(bounds.size.height)
-            .child(
-                div()
-                    .id("scrollbar")
-                    .absolute()
-                    .top(-offset.y)
-                    .right_0()
-                    .w(px(10.))
-                    .h(bounds.size.height)
-                    .occlude()
-                    .role(Role::ScrollBar)
-                    .aria_label("Scroll list")
-                    .aria_min_numeric_value(0.)
-                    .aria_max_numeric_value(f64::from(extent))
-                    .aria_numeric_value(f64::from(position))
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(start))
-                            .left(px(3.))
-                            .w(px(4.))
-                            .h(px(thumb))
-                            .rounded(px(2.))
-                            .bg(rgb(0x656565)),
-                    )
-                    .on_mouse_down(MouseButton::Left, move |event, _, cx| {
-                        let within = f32::from(event.position.y) - top - start;
-                        let grab = if (0. ..=thumb).contains(&within) {
-                            within
-                        } else {
-                            thumb * 0.5
-                        };
-                        let _ = view.update(cx, |app, cx| {
-                            app.drag = Some(Drag::Scroll {
-                                handle: handle.clone(),
-                                origin: top + grab,
-                                travel,
-                                extent,
-                            });
-                            app.drag_to(event.position, cx);
-                        });
-                        cx.stop_propagation();
-                    }),
-            )
-            .into_any_element()
+        let viewport = Bounds::new(bounds.origin - point(px(0.), offset.y), bounds.size);
+        scrollbar(
+            self.view.clone(),
+            self.handle.clone(),
+            viewport,
+            -offset.y,
+            f32::from(-offset.y),
+            f32::from(item_height) * count as f32,
+        )
     }
+}
+
+/// Draw over the right edge of `viewport`. `inset` is how far below the
+/// element's own origin the viewport starts.
+pub fn scrollbar(
+    view: WeakEntity<Gallery>,
+    handle: ScrollHandle,
+    viewport: Bounds<Pixels>,
+    inset: Pixels,
+    scrolled: f32,
+    content: f32,
+) -> AnyElement {
+    let height = f32::from(viewport.size.height);
+    let extent = content - height;
+    if extent <= 0. || height <= 24. {
+        return div().into_any_element();
+    }
+    let thumb = (height * height / content).max(24.);
+    let travel = height - thumb;
+    let top = f32::from(viewport.origin.y);
+    let position = scrolled.clamp(0., extent);
+    let start = position / extent * travel;
+    div()
+        .relative()
+        .w(viewport.size.width)
+        .h(viewport.size.height)
+        .child(
+            div()
+                .id("scrollbar")
+                .absolute()
+                .top(inset)
+                .right_0()
+                .w(px(10.))
+                .h(viewport.size.height)
+                .occlude()
+                .role(Role::ScrollBar)
+                .aria_label("Scroll list")
+                .aria_min_numeric_value(0.)
+                .aria_max_numeric_value(f64::from(extent))
+                .aria_numeric_value(f64::from(position))
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(start))
+                        .left(px(3.))
+                        .w(px(4.))
+                        .h(px(thumb))
+                        .rounded(px(2.))
+                        .bg(rgb(0x656565)),
+                )
+                .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                    let within = f32::from(event.position.y) - top - start;
+                    let grab = if (0. ..=thumb).contains(&within) {
+                        within
+                    } else {
+                        thumb * 0.5
+                    };
+                    let _ = view.update(cx, |app, cx| {
+                        app.drag = Some(Drag::Scroll {
+                            handle: handle.clone(),
+                            origin: top + grab,
+                            travel,
+                            extent,
+                        });
+                        app.drag_to(event.position, cx);
+                    });
+                    cx.stop_propagation();
+                }),
+        )
+        .into_any_element()
 }
 
 impl Gallery {

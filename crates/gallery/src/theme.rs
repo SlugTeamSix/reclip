@@ -225,6 +225,7 @@ pub enum Icon {
     Alert,
     Stop,
     Film,
+    Gamepad,
     Grid,
     List,
     Newest,
@@ -309,6 +310,9 @@ pub fn icon(glyph: Icon, size: f32) -> Svg {
         Stop => stroke!(r#"<rect x="5" y="5" width="14" height="14" rx="2" fill="black"/>"#),
         Film => stroke!(
             r#"<rect x="2" y="3" width="20" height="18" rx="3"/><path d="M7 3v18M17 3v18M2 9h5m10 0h5M2 15h5m10 0h5M7 12h10"/>"#
+        ),
+        Gamepad => stroke!(
+            r#"<path d="M7 6h10a5 5 0 0 1 5 4.4l.6 5.1a2.9 2.9 0 0 1-5.1 2.1L15.5 15h-7l-2 2.6a2.9 2.9 0 0 1-5.1-2.1L2 10.4A5 5 0 0 1 7 6Z"/><path d="M8 9v3.4M6.3 10.7h3.4M15 10.7h.1M17.5 10.7h.1"/>"#
         ),
         Grid => stroke!(
             r#"<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>"#

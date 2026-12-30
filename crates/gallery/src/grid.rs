@@ -1,17 +1,18 @@
-//! The collection opens without a player. Rows have a predictable height so
-//! thousands of files cost the same to lay out as one screen of thumbnails.
+//! The collection opens without a player. Rows and headings have a predictable
+//! height so thousands of files build only one screen of thumbnails.
 use crate::{
-    ClipList, Gallery,
+    Gallery, Library,
     collection::caption,
-    sliders::Scrollbar,
+    days::{self, DAY, Kind, Layout, scroll_to, scroll_top},
+    sliders::scrollbar,
     theme::*,
     timeline::{clock, file_size},
 };
 use gpui::{
-    Context, Div, FontWeight, ObjectFit, ScrollStrategy, Window, img, prelude::*, px, rgb, rgba,
-    uniform_list,
+    Context, Div, FontWeight, ObjectFit, Window, canvas, div, img, prelude::*, px, rgb, rgba,
 };
 use reclip_core::library::Clip;
+use std::{ops::Range, rc::Rc};
 
 #[derive(Default)]
 pub(super) struct Browse {
@@ -48,8 +49,8 @@ impl Grid {
         }
     }
 
-    fn indices(self, row: usize, count: usize) -> std::ops::Range<usize> {
-        (row * self.columns)..((row + 1) * self.columns).min(count)
+    fn span(self, tiles: usize) -> f32 {
+        self.width * tiles as f32 + self.gap * tiles.saturating_sub(1) as f32
     }
 }
 
@@ -68,15 +69,25 @@ impl Gallery {
         self.browse.oldest_first = !self.browse.oldest_first;
         self.browse.cursor = None;
         self.clips.reverse();
-        self.library = ClipList::default();
+        self.library = Library::default();
         cx.notify();
     }
 
-    pub(super) fn collection(&mut self, width: f32, cx: &mut Context<Self>) -> Div {
+    pub(super) fn collection(&mut self, width: f32, height: f32, cx: &mut Context<Self>) -> Div {
         let grid = Grid::new(width);
         let list = self.browse.list;
         let columns = if list { 1 } else { grid.columns };
         let row_height = if list { 72. } else { grid.height + 78. };
+        let dates = (0..self.clips.len()).map(|i| self.clips.day(i));
+        let layout = Rc::new(Layout::new(dates, columns, row_height, list));
+        let scroll = self.library.scroll.clone();
+        // The collection reaches the bottom of the window. Its top is known
+        // once it has been on screen.
+        let viewport = (height - f32::from(scroll.bounds().origin.y)).max(1.);
+        let reveal = |index, to_top| {
+            let top = layout.reveal(index, scroll_top(&scroll), viewport, to_top);
+            scroll_to(&scroll, top);
+        };
         if let Some(index) = self
             .browse
             .return_to
@@ -86,9 +97,7 @@ impl Gallery {
             // Resume keyboard navigation from the actual file even if a new
             // save changed its row or the user switched clips in the sidebar.
             self.browse.cursor = Some(index);
-            self.library
-                .scroll
-                .scroll_to_item(index / columns, ScrollStrategy::Nearest);
+            reveal(index, false);
         } else if self.browse.columns != columns || self.browse.row_height != row_height {
             // Retain the item at the top when a resize reflows the grid or
             // the user switches between tiles and the compact list.
@@ -97,14 +106,12 @@ impl Gallery {
                 .cursor
                 .filter(|i| self.library.rows.contains(i))
                 .unwrap_or(self.library.rows.start);
-            self.library.scroll.scroll_to_item_strict(
-                anchor.min(self.clips.len().saturating_sub(1)) / columns,
-                ScrollStrategy::Top,
-            );
+            reveal(anchor.min(self.clips.len().saturating_sub(1)), true);
         }
 
         self.browse.columns = columns;
         self.browse.row_height = row_height;
+        self.library.layout = layout.clone();
         let oldest = self.browse.oldest_first;
         let sort = if oldest {
             "Oldest first"
@@ -187,37 +194,116 @@ impl Gallery {
         if self.clips.is_empty() {
             return body.child(self.no_matches(cx));
         }
-        if list {
-            return body.child(rule()).child(self.clip_list(true, cx));
-        }
-
-        let scroll = &self.library.scroll;
-        let tiles = uniform_list(
-            "clip-grid",
-            self.clips.len().div_ceil(columns),
-            cx.processor(move |app, rows: std::ops::Range<usize>, _, cx| {
-                rows.map(|index| {
-                    row()
-                        .items_start()
-                        .h(px(row_height))
-                        .w_full()
-                        .px(px(grid.inset))
-                        .gap(px(grid.gap))
-                        .children(grid.indices(index, app.clips.len()).map(|i| {
-                            app.tile(&app.clips[i], grid, app.browse.cursor == Some(i), cx)
-                        }))
-                })
-                .collect::<Vec<_>>()
-            }),
+        // Build enough for the tallest the list can be. Resizing or closing a
+        // banner can grow it before its new bounds are known.
+        let top = layout.clamp(scroll_top(&scroll), height);
+        let bands = layout.visible(top, scroll_top(&scroll).max(top) + height);
+        let inset = if list { 15. } else { grid.inset };
+        let bands = bands.iter().map(|band| {
+            let content = match &band.kind {
+                Kind::Month(first) => self.month_heading(*first),
+                Kind::Day(first) => self.day_heading(*first),
+                Kind::Clips { clips, headed } => self.clip_band(clips.clone(), *headed, grid, cx),
+            };
+            let inset = match &band.kind {
+                Kind::Clips { .. } if list => 0.,
+                _ => inset,
+            };
+            div()
+                .absolute()
+                .left_0()
+                .top(px(band.top))
+                .w_full()
+                .h(px(band.height))
+                .px(px(inset))
+                .child(content)
+        });
+        let list_view = div()
+            .id("library")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&scroll)
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(layout.height))
+                    .children(bands),
+            );
+        body.when(list, |b| b.child(rule())).child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
+                .child(list_view)
+                .child(self.viewport_overlay(layout, cx)),
         )
-        .track_scroll(scroll)
-        .with_decoration(Scrollbar::new(scroll, cx).grid(columns))
-        .flex_1()
-        .w_full();
-        body.child(tiles)
     }
 
-    fn tile(&self, clip: &Clip, grid: Grid, selected: bool, cx: &mut Context<Self>) -> Div {
+    /// The final bounds are known here. Load thumbnails for what is on screen
+    /// and draw the scrollbar in the same pass, so it never lags behind.
+    fn viewport_overlay(&self, layout: Rc<Layout>, cx: &Context<Self>) -> impl IntoElement {
+        let view = cx.weak_entity();
+        let handle = self.library.scroll.clone();
+        canvas(
+            move |bounds, window, cx| {
+                let top = scroll_top(&handle);
+                let bottom = top + f32::from(bounds.size.height);
+                // A sliver left by rounding isn't a visible row.
+                let visible = days::clips(layout.visible(top + 1., bottom - 1.));
+                let _ = view.update(cx, |app, cx| {
+                    if visible != app.library.rows {
+                        app.stop_hover(cx);
+                        app.library.rows = visible;
+                        app.request_previews(cx);
+                    }
+                });
+                let mut bar = scrollbar(view, handle, bounds, px(0.), top, layout.height);
+                bar.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+                bar
+            },
+            |_, mut bar, window, cx| bar.paint(window, cx),
+        )
+        .absolute()
+        .inset_0()
+        .size_full()
+    }
+
+    fn clip_band(
+        &self,
+        clips: Range<usize>,
+        headed: bool,
+        grid: Grid,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        if self.browse.list {
+            return column().child(self.clip_row(clips.start, true, cx));
+        }
+        let day = |i| self.clips.day(i);
+        let starts = |i: usize| i == 0 || day(i - 1) != day(i);
+        column()
+            .when(headed, |c| {
+                c.child(row().h(px(DAY)).gap(px(grid.gap)).children(
+                    days::runs(clips.clone(), day).into_iter().map(|run| {
+                        div()
+                            .w(px(grid.span(run.len())))
+                            .flex_shrink_0()
+                            .when(starts(run.start), |d| d.child(self.day_heading(run.start)))
+                    }),
+                ))
+            })
+            .child(
+                row()
+                    .items_start()
+                    .gap(px(grid.gap))
+                    .children(clips.map(|i| self.tile(i, grid, cx))),
+            )
+    }
+
+    fn tile(&self, index: usize, grid: Grid, cx: &mut Context<Self>) -> Div {
+        let clip = &self.clips[index];
+        let selected = self.browse.cursor == Some(index);
         let (name, stamp) = caption(&self.clips.catalog, clip);
         let size = file_size(clip.bytes);
         let details = stamp.map_or_else(|| size.clone(), |stamp| format!("{stamp}  ·  {size}"));
@@ -295,8 +381,9 @@ impl Gallery {
                     .when(self.starred(clip), |r| {
                         r.child(icon(Icon::StarFilled, 14.).text_color(rgb(ALERT)))
                     })
+                    .children(self.clips.game(index).map(|g| self.game_icon(g, 17.)))
                     .child(
-                        title(name.to_owned())
+                        title(name.into_owned())
                             .min_w(px(0.))
                             .text_size(px(15.))
                             .line_height(px(20.))
@@ -376,8 +463,6 @@ impl Gallery {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let count = self.clips.len();
-        let columns = self.browse.columns.max(1);
         let visible = &self.library.rows;
         let cursor = self.browse.cursor.filter(|i| visible.contains(i));
         match key {
@@ -395,11 +480,18 @@ impl Gallery {
                 }
             }
             "up" | "down" | "left" | "right" | "home" | "end" | "pageup" | "pagedown" => {
-                let index = next_tile(key, cursor, visible.clone(), columns, count);
+                let Library {
+                    layout,
+                    scroll,
+                    rows,
+                } = &self.library;
+                let index = next_tile(key, cursor, rows.clone(), layout, self.clips.len());
+                let height = f32::from(scroll.bounds().size.height);
+                scroll_to(
+                    scroll,
+                    layout.reveal(index, scroll_top(scroll), height, false),
+                );
                 self.browse.cursor = Some(index);
-                self.library
-                    .scroll
-                    .scroll_to_item(index / columns, ScrollStrategy::Nearest);
                 window.focus(&self.focus, cx);
                 cx.notify();
             }
@@ -412,61 +504,53 @@ impl Gallery {
 fn next_tile(
     key: &str,
     cursor: Option<usize>,
-    visible: std::ops::Range<usize>,
-    columns: usize,
+    visible: Range<usize>,
+    layout: &Layout,
     count: usize,
 ) -> usize {
     let last = count.saturating_sub(1);
-    let page = (visible.len() / columns).saturating_sub(1).max(1) * columns;
+    let page = layout.rows(&visible).saturating_sub(1).max(1) as isize;
     let first = visible.start.min(last);
-    match (key, cursor) {
-        ("home", _) => 0,
-        ("end", _) => last,
-        ("pageup", _) => cursor.unwrap_or(first).saturating_sub(page),
-        ("pagedown", _) => (cursor.unwrap_or(first) + page).min(last),
-        (_, None) => first,
-        ("left", Some(i)) => i.saturating_sub(1),
-        ("right", Some(i)) => (i + 1).min(last),
-        ("up", Some(i)) => {
-            if i >= columns {
-                i - columns
-            } else {
-                i
-            }
-        }
-        ("down", Some(i)) if (i / columns + 1) * columns < count => (i + columns).min(last),
-        (_, Some(i)) => i,
+    let from = cursor.unwrap_or(first).min(last);
+    match key {
+        "home" => 0,
+        "end" => last,
+        "pageup" => layout.step(from, -page),
+        "pagedown" => layout.step(from, page),
+        _ if cursor.is_none() => first,
+        "left" => from.saturating_sub(1),
+        "right" => (from + 1).min(last),
+        "up" => layout.step(from, -1),
+        "down" => layout.step(from, 1),
+        _ => from,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::NaiveDate;
 
     #[test]
     fn rows_fit_the_window_without_stretching_the_last_tile() {
         for (viewport, columns) in [(740., 2), (1160., 3), (1400., 4), (1920., 5)] {
             let grid = Grid::new(viewport);
             assert_eq!(grid.columns, columns);
-            let occupied =
-                2. * grid.inset + grid.width * columns as f32 + grid.gap * (columns - 1) as f32;
+            let occupied = 2. * grid.inset + grid.span(columns);
             assert!((occupied - viewport).abs() < 0.01);
             assert!((grid.height - grid.width * 9. / 16.).abs() <= 0.5);
-
-            for count in [0_usize, 1, columns, columns + 1, 1505] {
-                let rows = count.div_ceil(columns);
-                assert!(
-                    (0..rows)
-                        .flat_map(|row| grid.indices(row, count))
-                        .eq(0..count)
-                );
-            }
         }
     }
 
     #[test]
     fn keyboard_respects_the_viewport_and_a_partial_final_row() {
-        let go = |key, index| next_tile(key, index, 6..13, 3, 13);
+        // Twelve clips one day and the last on another, in the same month.
+        let layout = |count, columns| {
+            let day = move |i| NaiveDate::from_ymd_opt(2026, 12, 29 - (i / 12) as u32).unwrap();
+            Layout::new((0..count).map(day), columns, 250., false)
+        };
+        let small = layout(13, 3);
+        let go = |key, index| next_tile(key, index, 6..13, &small, 13);
         assert_eq!(go("down", None), 6);
         assert_eq!(go("down", Some(11)), 12);
         assert_eq!(go("down", Some(12)), 12);
@@ -476,8 +560,12 @@ mod tests {
         assert_eq!(go("home", Some(11)), 0);
         assert_eq!(go("left", Some(0)), 0);
         assert_eq!(go("end", None), 12);
-        assert_eq!(next_tile("pagedown", None, 0..9, 3, 1505), 6);
-        assert_eq!(next_tile("pageup", Some(6), 6..15, 3, 1505), 0);
-        assert_eq!(next_tile("pagedown", Some(6), 6..9, 3, 10), 9);
+        let big = layout(300, 3);
+        assert_eq!(next_tile("pagedown", None, 0..9, &big, 300), 6);
+        assert_eq!(next_tile("pageup", Some(6), 6..15, &big, 300), 0);
+        assert_eq!(next_tile("pagedown", Some(6), 6..9, &layout(10, 3), 10), 9);
+        // Nothing to move to, and a cursor the list has outgrown.
+        assert_eq!(next_tile("down", None, 0..0, &layout(0, 3), 0), 0);
+        assert_eq!(next_tile("down", Some(40), 6..13, &small, 13), 12);
     }
 }

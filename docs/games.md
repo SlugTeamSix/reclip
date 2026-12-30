@@ -4,13 +4,23 @@ Reclip includes [278 Windows executable names](../crates/core/src/games.rs) with
 
 If your old list contains exactly the 34 original entries, the upgrade expands it. An edited or empty list stays as you left it. **Settings → Known games → Add missing games** adds absent defaults, including any you previously removed, and keeps your custom entries.
 
-Both `ReadyOrNot-Win64-Shipping.exe` and `ReadyOrNotSteam-Win64-Shipping.exe` now map to **Ready or Not**. If you already saved a Preview 7 or 8 list, use **Add missing games** to include the Steam variant or add its executable on its own. Saved lists and existing recordings stay unchanged.
+Both `ReadyOrNot-Win64-Shipping.exe` and `ReadyOrNotSteam-Win64-Shipping.exe` now map to **Ready or Not**. If you already saved a Preview 7 or 8 list, use **Add missing games** to include the Steam variant or add its executable on its own. Older clips named after either file show **Ready or Not** in the gallery. The files keep their names.
 
 ## When a game is missing
 
 1. Start the game and get past its launcher. In **Settings → Open windows**, find the window that shows gameplay.
 2. Use **Record** for this session. Press **F8** after a few seconds and check the saved clip.
-3. If its executable name belongs to that game alone, use **+** to remember it. You can also choose **Add .exe** under **Known games**.
+3. If its executable name belongs to that game alone, use **+** to remember it. You can also type the filename or choose **Browse** under **Known games**.
+
+## Names that change
+
+Some games put a build number in the filename. FiveM runs as `FiveM_b3258_GTAProcess.exe` one month and with another number the next. In **Known games**, `*` stands for any text, including none. The built-in `FiveM_*GTAProcess.exe` covers every build and leaves out FiveM's launcher and helper programs.
+
+Add your own the same way, such as `Game_*.exe`. Keep the part that never changes as long as you can. A pattern needs at least three letters or digits besides the `*`, so `*.exe` can't record every program on your PC. Clips from your own patterns are named after the file that was running.
+
+Upgrading replaces a saved `FiveM_GTAProcess.exe` with the pattern. If you removed FiveM, it stays removed.
+
+## How matching works
 
 The recorder compares the entire filename, ignoring ASCII capitalization and folder location. Any window using the same executable name can match. For games running through a shared runtime such as `javaw.exe`, use **Record** each time. Adding that runtime would make unrelated Java apps eligible for automatic recording. Disable automatic detection or remove an entry in **Known games** if it captures the wrong window.
 

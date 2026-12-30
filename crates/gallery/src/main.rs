@@ -5,6 +5,7 @@ mod audio;
 mod clipboard;
 mod clips;
 mod collection;
+mod days;
 mod delete;
 mod editor;
 mod export;
@@ -26,15 +27,16 @@ mod views;
 mod waveforms;
 mod workers;
 
-use std::{ops::Range, path::PathBuf, rc::Rc, time::Duration};
+use std::{collections::HashMap, ops::Range, path::PathBuf, rc::Rc, time::Duration};
 
 use async_channel::{Receiver, Sender};
 use gpui::{
-    App, Bounds, Context, FocusHandle, ScrollStrategy, Task, TitlebarOptions,
+    App, Bounds, Context, FocusHandle, ScrollHandle, ScrollStrategy, Task, TitlebarOptions,
     UniformListScrollHandle, Window, WindowBounds, WindowOptions, prelude::*, px, size,
 };
 use reclip_core::{
     Command, Snapshot,
+    icons::GameIcon,
     library::{self, Clip},
 };
 use reclip_media::{ExportOptions, Quality};
@@ -44,7 +46,7 @@ use editor::Editor;
 use export::ActiveExport;
 use sliders::Drag;
 use text_input::TextInput;
-use workers::{Previews, Request};
+use workers::{Picture, Previews, Request};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel {
@@ -75,6 +77,14 @@ struct ClipList {
     scroll: UniformListScrollHandle,
 }
 
+/// The main collection has headings between its rows, so it isn't a GPUI list.
+#[derive(Default)]
+struct Library {
+    rows: Range<usize>,
+    scroll: ScrollHandle,
+    layout: Rc<days::Layout>,
+}
+
 struct Gallery {
     platform: Rc<dyn gpui::Platform>,
     focus: FocusHandle,
@@ -95,11 +105,13 @@ struct Gallery {
     hover: hover::Hover,
     game_filters: UniformListScrollHandle,
     date_filters: UniformListScrollHandle,
-    library: ClipList,
+    library: Library,
+    icons: HashMap<String, (GameIcon, Picture)>,
     browse: grid::Browse,
     drafts: Vec<(Clip, editor::Draft)>,
     sidebar: ClipList,
     games_scroll: UniformListScrollHandle,
+    game_input: gpui::Entity<TextInput>,
     missing_games: bool,
     windows_scroll: UniformListScrollHandle,
     sidebar_visible: bool,
@@ -256,11 +268,13 @@ impl Gallery {
             hover: Default::default(),
             game_filters: UniformListScrollHandle::new(),
             date_filters: UniformListScrollHandle::new(),
-            library: ClipList::default(),
+            library: Library::default(),
+            icons: HashMap::new(),
             browse: grid::Browse::default(),
             drafts: vec![],
             sidebar: ClipList::default(),
             games_scroll: UniformListScrollHandle::new(),
+            game_input: Self::game_field(window, cx),
             missing_games: false,
             windows_scroll: UniformListScrollHandle::new(),
             sidebar_visible: false,
@@ -311,7 +325,8 @@ impl Gallery {
                 cx,
             );
         }
-        if !self.connected || state.settings.games != self.snapshot.settings.games {
+        let games_changed = !self.connected || state.settings.games != self.snapshot.settings.games;
+        if games_changed {
             let current = reclip_core::game_lookup(&state.settings.games);
             self.missing_games = reclip_core::DEFAULT_GAMES
                 .iter()
@@ -319,12 +334,15 @@ impl Gallery {
         }
         self.connected = true;
         self.snapshot = state;
+        if games_changed {
+            self.confirm_typed_game(cx);
+        }
         if folder_changed {
             self.previews.retain_clips(&[], cx);
             self.waveforms.retain_clips(&[]);
             self.library_error = None;
             self.sidebar = ClipList::default();
-            self.library = ClipList::default();
+            self.library = Library::default();
             self.clips = Collection::default();
             self.filter = Filter::default();
             self.search
@@ -554,6 +572,7 @@ impl Gallery {
     fn apply_scan(&mut self, mut clips: Collection, cx: &mut Context<Self>) {
         self.library_error = None;
         self.stop_hover(cx);
+        self.keep_icons(std::mem::take(&mut clips.icons), cx);
         clips.filter(&self.filter, self.browse.oldest_first);
         // New saves may move every tile by one. Keep an open editor or
         // keyboard cursor attached to the same file, even if filtered out.

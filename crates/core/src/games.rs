@@ -1,7 +1,8 @@
 //! Local Windows game catalog. For selection criteria and sources, see docs/games.md.
 
-/// Process image filenames sorted by ASCII case-insensitive name. A running
-/// game can have several images depending on the store or graphics API.
+/// Process image filenames sorted by ASCII case-insensitive name. `*` stands
+/// for any text. A running game can have several images depending on the store
+/// or graphics API.
 pub const DEFAULT_GAMES: &[(&str, &str)] = &[
     ("7DaysToDie.exe", "7 Days to Die"),
     ("ACMirage.exe", "Assassin's Creed Mirage"),
@@ -108,7 +109,9 @@ pub const DEFAULT_GAMES: &[(&str, &str)] = &[
     ("ff7rebirth_.exe", "Final Fantasy VII Rebirth"),
     ("ff7remake_.exe", "Final Fantasy VII Remake"),
     ("ffxiv_dx11.exe", "Final Fantasy XIV"),
-    ("FiveM_GTAProcess.exe", "FiveM"),
+    // Its name includes the game build and a second client, such as
+    // FiveM_b3258_GTAProcess.exe or FiveM_cl2_b3258_GTAProcess.exe.
+    ("FiveM_*GTAProcess.exe", "FiveM"),
     ("FlightSimulator.exe", "Microsoft Flight Simulator"),
     ("FlightSimulator2024.exe", "Microsoft Flight Simulator 2024"),
     ("FortniteClient-Win64-Shipping.exe", "Fortnite"),
@@ -356,26 +359,88 @@ fn compare(left: &str, right: &str) -> std::cmp::Ordering {
     folded(left).cmp(folded(right))
 }
 
+/// Older lists have only the plain name. Keep the user's choice to include or
+/// remove FiveM, but let the entry cover every build.
+pub fn replace_fivem_entry(games: &mut Vec<String>) {
+    const PATTERN: &str = "FiveM_*GTAProcess.exe";
+    let listed = games.iter().any(|game| game == PATTERN);
+    let old = |game: &String| game.eq_ignore_ascii_case("FiveM_GTAProcess.exe");
+    if let Some(at) = games.iter().position(old) {
+        if listed {
+            games.remove(at);
+        } else {
+            games[at] = PATTERN.into();
+        }
+    }
+}
+
+/// `*` matches any run of characters, including none. Ignore ASCII case, like
+/// the exact names.
+fn matches(pattern: &str, exe: &str) -> bool {
+    let (pattern, exe) = (pattern.as_bytes(), exe.as_bytes());
+    let (mut p, mut e) = (0, 0);
+    let mut retry = None;
+    while e < exe.len() {
+        if pattern.get(p) == Some(&b'*') {
+            retry = Some((p + 1, e));
+            p += 1;
+        } else if pattern
+            .get(p)
+            .is_some_and(|c| c.eq_ignore_ascii_case(&exe[e]))
+        {
+            p += 1;
+            e += 1;
+        } else if let Some((after, start)) = retry {
+            // Let the last star take one more character and try again.
+            retry = Some((after, start + 1));
+            (p, e) = (after, start + 1);
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|c| *c == b'*')
+}
+
 /// Most lists are already in catalog order. Check once per desktop scan
 /// so manually ordered preferences still match without sorting on every poll.
 pub fn game_lookup(games: &[String]) -> impl Fn(&str) -> bool + '_ {
     let sorted = games.is_sorted_by(|a, b| compare(a, b).is_le());
-    move |exe| match games {
-        [only] => only.eq_ignore_ascii_case(exe),
-        _ if sorted => games.binary_search_by(|file| compare(file, exe)).is_ok(),
-        _ => games.iter().any(|game| game.eq_ignore_ascii_case(exe)),
+    let patterns: Vec<_> = games.iter().filter(|game| game.contains('*')).collect();
+    move |exe| {
+        let listed = match games {
+            [only] => only.eq_ignore_ascii_case(exe),
+            _ if sorted => games.binary_search_by(|file| compare(file, exe)).is_ok(),
+            _ => games.iter().any(|game| game.eq_ignore_ascii_case(exe)),
+        };
+        listed || patterns.iter().any(|pattern| matches(pattern, exe))
     }
 }
 
 /// Show the same title in game detection, live status and clip filenames.
 pub fn game_label(exe: &str) -> &str {
-    if let Ok(index) = DEFAULT_GAMES.binary_search_by(|(file, _)| compare(file, exe)) {
-        return DEFAULT_GAMES[index].1;
+    if let Some(label) = catalog_label(exe) {
+        return label;
     }
     match exe.rsplit_once('.') {
         Some((name, extension)) if extension.eq_ignore_ascii_case("exe") => name,
         _ => exe,
     }
+}
+
+fn catalog_label(exe: &str) -> Option<&'static str> {
+    if let Ok(index) = DEFAULT_GAMES.binary_search_by(|(file, _)| compare(file, exe)) {
+        return Some(DEFAULT_GAMES[index].1);
+    }
+    DEFAULT_GAMES
+        .iter()
+        .find(|(file, _)| file.contains('*') && matches(file, exe))
+        .map(|(_, label)| *label)
+}
+
+/// Clips saved before a game joined the catalog carry its executable name
+/// without the extension. Find the title it would have today.
+pub fn known_label(name: &str) -> Option<&'static str> {
+    catalog_label(&format!("{name}.exe")).filter(|label| *label != name)
 }
 
 #[cfg(test)]
@@ -393,8 +458,10 @@ mod tests {
             assert!(!label.is_empty() && label.chars().count() <= 64);
             for value in [exe, label] {
                 assert_eq!(value.trim_matches([' ', '.']), value);
+                // Only a filename can be a pattern. Labels name clips.
                 assert!(
                     !value
+                        .replace('*', if value == exe { "" } else { "*" })
                         .chars()
                         .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
                 );
@@ -420,6 +487,71 @@ mod tests {
             assert!(!game_lookup(&games)("cs2.exe.bak"));
             assert!(!game_lookup(&games)("game.exe"));
             games.reverse();
+        }
+    }
+
+    #[test]
+    fn patterns_match_every_build_of_a_game() {
+        for (pattern, exe, expected) in [
+            ("Game_*.exe", "game_DX12.EXE", true),
+            ("Game_*.exe", "Game_.exe", true),
+            ("Game_*.exe", "Game.exe", false),
+            ("Game_*.exe", "MyGame_1.exe", false),
+            ("Game_*.exe", "Game_1.exe.bak", false),
+            ("*-Win64-*.exe", "Pal-Win64-Win64-Shipping.exe", true),
+            ("a*b*c.exe", "abbbcbc.exe", true),
+            ("a*b*c.exe", "acb.exe", false),
+        ] {
+            assert_eq!(matches(pattern, exe), expected, "{pattern} {exe}");
+        }
+        let mut games = crate::Settings::default().games;
+        let builds = [
+            "FiveM_GTAProcess.exe",
+            "FiveM_b3258_GTAProcess.exe",
+            "fivem_B3889_gtaprocess.EXE",
+            "FiveM_cl2_b3258_GTAProcess.exe",
+        ];
+        let others = [
+            "FiveM.exe",
+            "FiveM_b3258_DumpServer.exe",
+            "FiveM_ChromeBrowser.exe",
+        ];
+        for _ in 0..2 {
+            for exe in builds {
+                assert!(game_lookup(&games)(exe), "{exe}");
+                assert_eq!(game_label(exe), "FiveM");
+            }
+            for exe in others {
+                assert!(!game_lookup(&games)(exe), "{exe}");
+                assert_eq!(catalog_label(exe), None);
+            }
+            games.reverse();
+        }
+        // The upgrade keeps an opt-out, other entries and their order.
+        let mut old = vec![
+            "b.exe".into(),
+            "fivem_gtaprocess.exe".into(),
+            "a.exe".into(),
+        ];
+        for _ in 0..2 {
+            replace_fivem_entry(&mut old);
+            assert_eq!(old, ["b.exe", "FiveM_*GTAProcess.exe", "a.exe"]);
+        }
+        assert!(game_lookup(&old)(builds[1]));
+        old.remove(1);
+        replace_fivem_entry(&mut old);
+        assert_eq!(old, ["b.exe", "a.exe"]);
+    }
+
+    #[test]
+    fn older_clips_get_todays_title() {
+        assert_eq!(
+            known_label("ReadyOrNotSteam-Win64-Shipping"),
+            Some("Ready or Not")
+        );
+        assert_eq!(known_label("FiveM_b3258_GTAProcess"), Some("FiveM"));
+        for name in ["Discord", "Ready or Not", "Terraria", ""] {
+            assert_eq!(known_label(name), None, "{name}");
         }
     }
 

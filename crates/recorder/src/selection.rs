@@ -38,12 +38,8 @@ impl Desktop {
         if !settings.auto {
             return None;
         }
-        let known = |w: &&GameWindow| {
-            settings
-                .games
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case(&w.exe))
-        };
+        let listed = reclip_core::game_lookup(&settings.games);
+        let known = |w: &&GameWindow| listed(&w.exe);
         let mut candidates = self.windows.iter().filter(known);
         let mut visible = candidates
             .clone()
@@ -60,6 +56,20 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pattern_chooses_the_running_build() {
+        let desktop = Desktop {
+            windows: vec![
+                window(1, "FiveM.exe"),
+                window(2, "FiveM_b3258_GTAProcess.exe"),
+            ],
+            ..Default::default()
+        };
+        let settings = Settings::default();
+        let chosen = desktop.choose(&settings, false, None, None).unwrap();
+        assert_eq!((chosen.hwnd, label(chosen).as_str()), (2, "FiveM"));
+    }
 
     fn window(hwnd: u64, exe: &str) -> GameWindow {
         GameWindow {
