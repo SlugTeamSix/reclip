@@ -22,9 +22,9 @@ pub struct Timeline {
     frame_period: f64,
 }
 
-/// A history belongs to one open clip. Record the original range once per
+/// A history belongs to one clip. Record the original range once per
 /// gesture, even if the user drags a handle across hundreds of frames.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct History {
     undo: VecDeque<Timeline>,
     redo: Vec<Timeline>,
@@ -32,6 +32,10 @@ pub struct History {
 
 impl History {
     const LIMIT: usize = 20;
+
+    pub fn is_empty(&self) -> bool {
+        self.undo.is_empty() && self.redo.is_empty()
+    }
 
     pub fn record(&mut self, before: Timeline, after: Timeline) {
         if before.start == after.start && before.end == after.end {

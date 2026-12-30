@@ -1,8 +1,8 @@
-//! Event-driven WASAPI loopback. Process capture includes the target's children
+//! Event-driven WASAPI. Process loopback includes the target’s children
 //! only. Failure never broadens the capture scope to system audio.
 use anyhow::{Context, Result, ensure};
-use reclip_core::Audio;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use wasapi::{
     AudioCaptureClient, AudioClient, DeviceEnumerator, Direction, Handle, SampleType, StreamMode,
     WaveFormat,
@@ -14,9 +14,9 @@ use windows_sys::Win32::System::{
 
 use super::{
     audio_clock::{Packet, deliver, take_pcm},
-    audio_route::{self, Route},
+    audio_route::{self, AudioSource, Device, Route},
 };
-use crate::replay::{PCM_FRAME, SAMPLE_RATE, SECOND, Sound};
+use crate::replay::{MIC_FRAME, PCM_FRAME, SAMPLE_RATE, SECOND, Sound};
 
 struct Apartment;
 
@@ -33,27 +33,34 @@ struct Stream {
     event: Handle,
 }
 
-fn start_stream(route: Route, stop: &AtomicBool) -> Result<Option<Stream>> {
+fn direction(device: Device) -> Direction {
+    match device {
+        Device::Input => Direction::Capture,
+        Device::Output => Direction::Render,
+    }
+}
+
+fn start_stream(route: Route, stop: &AtomicBool, format: &WaveFormat) -> Result<Option<Stream>> {
     let mut client = match route {
         Route::Game(pid) => AudioClient::new_application_loopback_client(pid, true)
             .join()
             .context("Game audio requires a Windows version with process loopback")?,
-        // Activate the render interface class so Windows can move this shared
-        // loopback stream when the user changes the default playback device.
-        Route::FollowDefault => AudioClient::new_default_device_client(Direction::Render).join()?,
-        Route::FixedDefault => DeviceEnumerator::new()?
-            .get_default_device(Direction::Render)?
+        // Let Windows follow a change to the default input or output.
+        Route::FollowDefault(device) => {
+            AudioClient::new_default_device_client(direction(device)).join()?
+        }
+        Route::FixedDefault(device) => DeviceEnumerator::new()?
+            .get_default_device(direction(device))?
             .get_iaudioclient()?,
     };
     if stop.load(Ordering::Acquire) {
         return Ok(None);
     }
-    let format = WaveFormat::new(16, 16, SampleType::Int, SAMPLE_RATE as usize, 2, None);
     let mode = StreamMode::EventsShared {
         autoconvert: true,
         buffer_duration_hns: 0,
     };
-    client.initialize_client(&format, Direction::Capture, mode, None)?;
+    client.initialize_client(format, Direction::Capture, mode, None)?;
     let event = client.set_get_eventhandle()?;
     let stream = Stream {
         packets: client.get_audiocaptureclient()?,
@@ -68,12 +75,12 @@ fn start_stream(route: Route, stop: &AtomicBool) -> Result<Option<Stream>> {
 }
 
 pub fn capture_audio(
-    pid: u32,
-    scope: Audio,
+    source: AudioSource,
     stop: &AtomicBool,
+    ready: impl FnOnce(),
     mut push: impl FnMut(Sound),
 ) -> Result<()> {
-    if scope == Audio::Off || stop.load(Ordering::Acquire) {
+    if stop.load(Ordering::Acquire) {
         return Ok(());
     }
     let result = unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) };
@@ -84,10 +91,28 @@ pub fn capture_audio(
         unsafe { QueryPerformanceFrequency(&mut frequency) } != 0 && frequency > 0,
         "Cannot read audio clock"
     );
-    let Some(stream) = audio_route::start(pid, scope, stop, |route| start_stream(route, stop))?
+    // The default one-channel mask in wasapi is front left. Explicitly
+    // request center so Windows downmixes multi-channel inputs to mono.
+    let (frame, mask) = if source == AudioSource::Microphone {
+        (MIC_FRAME, Some(wasapi::SPEAKER_FRONT_CENTER))
+    } else {
+        (PCM_FRAME, None)
+    };
+    let format = WaveFormat::new(
+        16,
+        16,
+        SampleType::Int,
+        SAMPLE_RATE as usize,
+        frame / 2,
+        mask,
+    );
+    let Some(stream) =
+        audio_route::start(source, stop, |route| start_stream(route, stop, &format))?
     else {
         return Ok(());
     };
+    ready();
+    let mut last_packet = Instant::now();
     let mut batch = Vec::with_capacity(8);
     let mut pcm = Vec::new();
     while !stop.load(Ordering::Acquire) {
@@ -100,21 +125,22 @@ pub fn capture_audio(
             if frames == 0 {
                 break;
             }
-            ensure!(frames <= SAMPLE_RATE, "Invalid loopback packet size");
-            pcm.resize(frames as usize * PCM_FRAME, 0);
+            ensure!(frames <= SAMPLE_RATE, "Invalid audio packet size");
+            pcm.resize(frames as usize * frame, 0);
             let (read, info) = stream.packets.read_from_device(&mut pcm)?;
             if read == 0 {
                 break;
             }
-            pcm.truncate(read as usize * PCM_FRAME);
+            pcm.truncate(read as usize * frame);
             batch.push(Packet {
                 timestamp: (!info.flags.timestamp_error).then_some(info.timestamp),
                 frames: read,
-                pcm: take_pcm(&mut pcm, info.flags.silent),
+                pcm: take_pcm(&mut pcm, info.flags.silent, read as usize),
             });
             total += read;
         }
         if !batch.is_empty() {
+            last_packet = Instant::now();
             let mut now = 0i64;
             ensure!(
                 unsafe { QueryPerformanceCounter(&mut now) } != 0,
@@ -122,6 +148,13 @@ pub fn capture_audio(
             );
             let tick = (i128::from(now) * i128::from(SECOND) / i128::from(frequency)) as u64;
             deliver(&mut batch, tick, &mut push);
+        } else if source == AudioSource::Microphone
+            && last_packet.elapsed() >= Duration::from_secs(3)
+        {
+            // Device loss can stop delivery without signaling an error.
+            // Even a silent mic normally delivers packets. Loopback can
+            // legitimately stop delivering while the game is quiet.
+            anyhow::bail!("Microphone stopped delivering packets");
         }
     }
     stream.client.stop_stream()?;

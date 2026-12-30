@@ -1,4 +1,4 @@
-//! A compact sidebar and an expanded library over the same local MP4s.
+//! Compact sidebar and optional list view for the same local MP4s.
 use crate::{
     Gallery,
     sliders::Scrollbar,
@@ -30,7 +30,7 @@ impl Gallery {
                     .child(spacer())
                     .child(
                         small("refresh-clips", "Refresh clips (F5)", Icon::Refresh)
-                            .on_click(cx.listener(|app, _, _, cx| app.scan(cx))),
+                            .on_click(cx.listener(|app, _, _, cx| app.refresh_clips(cx))),
                     ),
             )
             .child(self.clip_list(false, cx))
@@ -92,8 +92,9 @@ impl Gallery {
 
     fn clip_row(&self, clip: &Clip, expanded: bool, cx: &mut Context<Self>) -> Button {
         let path = clip.path.clone();
-        let target = path.clone();
-        let selected = self.editor.as_ref().is_some_and(|e| &e.clip == clip);
+        let target = clip.clone();
+        let selected = self.editor.as_ref().is_some_and(|e| &e.clip == clip)
+            || (expanded && self.browse.cursor.and_then(|i| self.clips.get(i)) == Some(clip));
         let image = self.previews.card(clip);
         let (name, stamp) = caption(&clip.name);
         let details = if expanded {
@@ -164,12 +165,8 @@ impl Gallery {
                     ),
             )
             .on_click(cx.listener(move |app, _, w, cx| {
-                app.select_path(&target, cx);
-                if expanded {
-                    app.change_panel(None, w, cx);
-                } else {
-                    w.focus(&app.focus, cx);
-                }
+                app.open_clip(&target, cx);
+                w.focus(&app.focus, cx);
             }));
         let r = row()
             .id(clip_id(

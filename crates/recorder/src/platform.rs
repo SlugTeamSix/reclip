@@ -2,8 +2,8 @@
 mod audio;
 #[cfg(any(windows, test))]
 mod audio_clock;
-#[cfg(any(windows, test))]
 mod audio_route;
+pub use audio_route::AudioSource;
 #[cfg(windows)]
 mod desktop;
 #[cfg(windows)]
@@ -89,7 +89,6 @@ pub use development::*;
 #[cfg(not(windows))]
 mod development {
     use crate::{Input, replay::Sound, selection::Desktop};
-    use reclip_core::{Audio, State};
     use std::sync::{atomic::AtomicBool, mpsc::Sender};
 
     pub struct Tray;
@@ -102,14 +101,7 @@ mod development {
             anyhow::ensure!(!background, "Tray mode requires Windows");
             Ok((!exit).then_some(Self))
         }
-        pub fn publish(
-            &mut self,
-            _: &State,
-            _: reclip_core::SaveKey,
-            _: bool,
-            _: usize,
-            _: bool,
-        ) -> bool {
+        pub fn publish(&mut self, _: &reclip_core::Snapshot, _: usize, _: bool) -> bool {
             false
         }
         pub fn notify(&self, text: &str, _: bool) {
@@ -118,9 +110,9 @@ mod development {
     }
     pub fn focus_gallery(_: u32) {}
     pub fn capture_audio(
-        _: u32,
-        _: Audio,
+        _: super::AudioSource,
         _: &AtomicBool,
+        _: impl FnOnce(),
         _: impl FnMut(Sound),
     ) -> anyhow::Result<()> {
         anyhow::bail!("Audio capture requires Windows")

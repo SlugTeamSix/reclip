@@ -15,7 +15,7 @@ use std::{
 use crate::{Input, controller::MAX_PENDING_SAVES};
 use anyhow::{Context as _, Result, bail};
 use parking_lot::Mutex;
-use reclip_core::{Command, SaveKey, State};
+use reclip_core::{Audio, Command, MicStatus, SaveKey, Snapshot, State};
 use windows_sys::{
     Win32::{
         Foundation::*,
@@ -51,6 +51,7 @@ struct Status {
     savable: bool,
     update: bool,
     key: Option<SaveKey>,
+    mic: Option<bool>,
 }
 
 struct Context {
@@ -142,14 +143,11 @@ impl Tray {
         }))
     }
 
-    pub fn publish(
-        &mut self,
-        state: &State,
-        key: SaveKey,
-        savable: bool,
-        saves: usize,
-        update: bool,
-    ) -> bool {
+    pub fn publish(&mut self, snapshot: &Snapshot, saves: usize, update: bool) -> bool {
+        let state = &snapshot.state;
+        let key = snapshot.settings.save_key;
+        let savable = snapshot.buffered_ms > 0;
+        let mic = (snapshot.settings.audio != Audio::Off).then_some(snapshot.settings.microphone);
         let active = matches!(state, State::Starting { .. } | State::Recording { .. });
         // Register on the window's owning thread. A busy key is retried at
         // the next publication. Never leave the old key active after a change.
@@ -170,6 +168,15 @@ impl Tray {
             State::Recording { game, .. } => format!("Reclip · Recording {game}"),
             State::Error { message } => format!("Reclip · {message}"),
         };
+        if active {
+            tip.push_str(match (&snapshot.microphone, mic) {
+                (_, None) => " · Audio off",
+                (_, Some(false)) => " · Mic off",
+                (MicStatus::Live, _) => " · Mic live",
+                (MicStatus::Unavailable(_), _) => " · Mic unavailable",
+                _ => " · Mic starting",
+            });
+        }
         if saves >= MAX_PENDING_SAVES {
             tip.push_str(" · Saving two replays");
         } else if saves > 0 {
@@ -180,6 +187,7 @@ impl Tray {
         }
         let status = Status {
             tip,
+            mic,
             update,
             paused: matches!(state, State::Paused),
             active,
@@ -321,6 +329,21 @@ fn menu(hwnd: HWND, context: &Context) {
         };
         wide_text(&mut save, &label);
         AppendMenuW(popup, flags, 2, save.as_ptr());
+        let mic_flags = if status.mic.is_some() {
+            MF_STRING
+        } else {
+            MF_GRAYED
+        };
+        AppendMenuW(
+            popup,
+            mic_flags,
+            6,
+            match status.mic {
+                Some(true) => w!("Turn microphone off"),
+                Some(false) => w!("Turn microphone on"),
+                None => w!("Microphone (audio off)"),
+            },
+        );
         AppendMenuW(
             popup,
             MF_STRING,
@@ -352,6 +375,7 @@ fn menu(hwnd: HWND, context: &Context) {
             3 => Input::TogglePause,
             4 => Input::Folder,
             5 => Input::Quit,
+            6 => Input::Command(Command::SetMicrophone(!status.mic.unwrap_or_default())),
             _ => return,
         };
         let _ = context.tx.send(input);
@@ -455,22 +479,60 @@ mod tests {
         let active = State::Starting {
             game: "Test".into(),
         };
-        assert!(!tray.publish(&State::Idle, SaveKey::F8, false, 0, false));
+        fn publish(
+            tray: &mut Tray,
+            state: &State,
+            key: SaveKey,
+            savable: bool,
+            saves: usize,
+            update: bool,
+        ) -> bool {
+            let mut snapshot = Snapshot {
+                state: state.clone(),
+                buffered_ms: u64::from(savable),
+                ..Default::default()
+            };
+            snapshot.settings.save_key = key;
+            tray.publish(&snapshot, saves, update)
+        }
+        assert!(!publish(
+            &mut tray,
+            &State::Idle,
+            SaveKey::F8,
+            false,
+            0,
+            false
+        ));
+        let mut audio = Snapshot {
+            state: active.clone(),
+            microphone: MicStatus::Live,
+            ..Default::default()
+        };
+        tray.publish(&audio, 0, false);
+        assert!(tray.status.lock().tip.contains("Mic live"));
+        assert_eq!(tray.status.lock().mic, Some(true));
+        audio.settings.microphone = false;
+        tray.publish(&audio, 0, false);
+        assert_eq!(tray.status.lock().mic, Some(false));
+        audio.settings.audio = Audio::Off;
+        tray.publish(&audio, 0, false);
+        assert_eq!(tray.status.lock().mic, None);
+        tray.publish(&Snapshot::default(), 0, false);
 
         // A second owner on this thread simulates a shortcut conflict.
         unsafe {
             assert_ne!(RegisterHotKey(null_mut(), 2, MOD_NOREPEAT, VK_F8 as u32), 0);
-            let conflict = tray.publish(&active, SaveKey::F8, false, 0, false);
+            let conflict = publish(&mut tray, &active, SaveKey::F8, false, 0, false);
             assert_ne!(UnregisterHotKey(null_mut(), 2), 0);
             assert!(!conflict);
         }
-        assert!(tray.publish(&active, SaveKey::F8, true, 1, true));
+        assert!(publish(&mut tray, &active, SaveKey::F8, true, 1, true));
         assert!(tray.status.lock().tip.contains("Update available"));
         assert!(tray.status.lock().savable);
-        assert!(tray.publish(&active, SaveKey::F8, true, 2, false));
+        assert!(publish(&mut tray, &active, SaveKey::F8, true, 2, false));
         assert!(!tray.status.lock().savable);
         assert!(!tray.status.lock().tip.contains("Update available"));
-        assert!(tray.publish(&active, SaveKey::F8, true, 0, false));
+        assert!(publish(&mut tray, &active, SaveKey::F8, true, 0, false));
         assert!(tray.status.lock().savable);
         unsafe {
             assert_eq!(RegisterHotKey(null_mut(), 2, MOD_NOREPEAT, VK_F8 as u32), 0);
@@ -482,7 +544,7 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(1)),
             Ok(Input::Command(Command::Save))
         ));
-        assert!(tray.publish(&active, SaveKey::F9, true, 0, false));
+        assert!(publish(&mut tray, &active, SaveKey::F9, true, 0, false));
         unsafe {
             assert_ne!(RegisterHotKey(null_mut(), 2, MOD_NOREPEAT, VK_F8 as u32), 0);
             assert_eq!(RegisterHotKey(null_mut(), 3, MOD_NOREPEAT, VK_F9 as u32), 0);
@@ -491,24 +553,38 @@ mod tests {
             SendMessageW(tray.hwnd, WM_HOTKEY, VK_F9 as usize, 0);
             assert!(matches!(rx.try_recv(), Ok(Input::Command(Command::Save))));
             // A requested key may be busy. Release the old key anyway.
-            assert!(!tray.publish(&active, SaveKey::F8, true, 0, false));
+            assert!(!publish(&mut tray, &active, SaveKey::F8, true, 0, false));
             assert_ne!(RegisterHotKey(null_mut(), 3, MOD_NOREPEAT, VK_F9 as u32), 0);
             assert_ne!(UnregisterHotKey(null_mut(), 2), 0);
             assert_ne!(UnregisterHotKey(null_mut(), 3), 0);
-            assert!(tray.publish(&active, SaveKey::F8, true, 0, false));
-            assert!(!tray.publish(&active, SaveKey::Off, true, 0, false));
+            assert!(publish(&mut tray, &active, SaveKey::F8, true, 0, false));
+            assert!(!publish(&mut tray, &active, SaveKey::Off, true, 0, false));
             SendMessageW(tray.hwnd, WM_HOTKEY, VK_F8 as usize, 0);
             assert!(rx.try_recv().is_err());
             assert_ne!(RegisterHotKey(null_mut(), 2, MOD_NOREPEAT, VK_F8 as u32), 0);
             assert_ne!(UnregisterHotKey(null_mut(), 2), 0);
         }
-        assert!(tray.publish(&active, SaveKey::F8, true, 0, false));
-        assert!(!tray.publish(&State::Paused, SaveKey::F8, false, 0, false));
+        assert!(publish(&mut tray, &active, SaveKey::F8, true, 0, false));
+        assert!(!publish(
+            &mut tray,
+            &State::Paused,
+            SaveKey::F8,
+            false,
+            0,
+            false
+        ));
         unsafe {
             assert_ne!(RegisterHotKey(null_mut(), 2, MOD_NOREPEAT, VK_F8 as u32), 0);
             assert_ne!(UnregisterHotKey(null_mut(), 2), 0);
         }
-        assert!(tray.publish(&active, SaveKey::F8, true, 0, false));
-        assert!(!tray.publish(&State::Idle, SaveKey::F8, false, 1, false));
+        assert!(publish(&mut tray, &active, SaveKey::F8, true, 0, false));
+        assert!(!publish(
+            &mut tray,
+            &State::Idle,
+            SaveKey::F8,
+            false,
+            1,
+            false
+        ));
     }
 }

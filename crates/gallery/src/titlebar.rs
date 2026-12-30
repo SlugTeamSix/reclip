@@ -5,7 +5,7 @@ use gpui::{
     AccessibleAction, Context, CursorStyle, Div, FontWeight, Role, Window, WindowControlArea, div,
     prelude::*, px, rgb, rgba,
 };
-use reclip_core::{Command, State};
+use reclip_core::{Audio, Command, MicStatus, State};
 
 use crate::{Gallery, Panel, clips::caption, theme::*};
 
@@ -137,9 +137,49 @@ impl Gallery {
             })
     }
 
+    fn mic_button(&self, cx: &mut Context<Self>) -> Button {
+        let settings = &self.snapshot.settings;
+        let enabled = settings.mic_enabled();
+        let (label, color) = match &self.snapshot.microphone {
+            _ if !enabled => ("Mic off", MUTED),
+            MicStatus::Inactive => ("Mic on", TEXT),
+            MicStatus::Starting => ("Mic…", MUTED),
+            MicStatus::Live => ("Mic live", TEXT),
+            MicStatus::Unavailable(_) => ("Mic error", ALERT),
+        };
+        let description = self.mic_hint();
+        control("mic", label)
+            .h(px(32.))
+            .px(px(8.))
+            .mr(px(6.))
+            .gap(px(5.))
+            .text_color(rgb(color))
+            .hover(|s| s.bg(rgb(HOVER)))
+            .child(icon(if enabled { Icon::Mic } else { Icon::MicOff }, 16.).text_color(rgb(color)))
+            .child(label)
+            .aria_description(description)
+            .tooltip(hint(description))
+            .when(settings.audio == Audio::Off, |b| {
+                b.on_click(
+                    cx.listener(|app, _, w, cx| app.change_panel(Some(Panel::Recorder), w, cx)),
+                )
+            })
+            .when(settings.audio != Audio::Off, |b| {
+                b.role(Role::CheckBox)
+                    .aria_toggled(if enabled {
+                        gpui::Toggled::True
+                    } else {
+                        gpui::Toggled::False
+                    })
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.send(Command::SetMicrophone(!enabled), cx)
+                    }))
+            })
+    }
+
     fn toolbar(&self, sidebar: f32, width: f32, cx: &mut Context<Self>) -> Div {
         let (color, status) = self.status();
-        let wide = sidebar > 0.;
+        let wide = width >= 948.;
         let clip = self.editor.as_ref().map(|e| &e.clip);
         let video = self.editor.as_ref().and_then(|e| e.info.as_ref());
         let ready = self.can_save();
@@ -175,51 +215,40 @@ impl Gallery {
                     .pl(px(12.))
                     .pr(px(12.))
                     .h_full()
-                    .when(wide, |b| {
+                    .when(sidebar > 0., |b| {
                         b.w(px(sidebar))
                             .flex_shrink_0()
                             .border_r_1()
                             .border_color(rgb(BORDER))
                     })
-                    .child(
-                        row()
-                            .h_full()
-                            .gap(px(8.))
-                            .when(wide, |b| b.flex_1())
-                            .when(CUSTOM, |b| b.window_control_area(WindowControlArea::Drag))
-                            .child(icon(Icon::Logo, 22.))
-                            .child(
-                                title("Reclip")
-                                    .text_size(px(16.))
-                                    .font_weight(FontWeight::BOLD),
-                            ),
-                    )
-                    .when(wide, |r| {
+                    .when(wide || clip.is_none(), |r| {
                         r.child(
-                            small(
-                                "browse-library",
-                                "Expand clip library (Ctrl+L)",
-                                Icon::Expand,
-                            )
-                            .on_click(cx.listener(|app, _, w, cx| {
-                                app.change_panel(Some(Panel::Library), w, cx)
-                            })),
+                            row()
+                                .h_full()
+                                .gap(px(8.))
+                                .when(sidebar > 0., |b| b.flex_1())
+                                .when(CUSTOM, |b| b.window_control_area(WindowControlArea::Drag))
+                                .child(icon(Icon::Logo, 22.))
+                                .child(
+                                    title("Reclip")
+                                        .text_size(px(16.))
+                                        .font_weight(FontWeight::BOLD),
+                                ),
+                        )
+                    })
+                    .when(clip.is_some(), |r| {
+                        r.child(
+                            control("library", "Back to clips (Ctrl+L)")
+                                .h(px(32.))
+                                .px(px(8.))
+                                .hover(|s| s.bg(rgb(HOVER)))
+                                .child(icon(Icon::Back, 17.))
+                                .child("Clips")
+                                .tooltip(hint("Back to clips (Ctrl+L)"))
+                                .on_click(cx.listener(|app, _, _, cx| app.show_library(cx))),
                         )
                     }),
             )
-            .when(!wide, |r| {
-                r.child(
-                    control("library", "Browse clips (Ctrl+L)")
-                        .h(px(32.))
-                        .px(px(9.))
-                        .hover(|s| s.bg(rgb(HOVER)))
-                        .child("Clips")
-                        .child(icon(Icon::Down, 14.).text_color(rgb(MUTED)))
-                        .on_click(cx.listener(|app, _, w, cx| {
-                            app.change_panel(Some(Panel::Library), w, cx)
-                        })),
-                )
-            })
             .child(
                 row()
                     .min_w(px(0.))
@@ -259,7 +288,7 @@ impl Gallery {
                 control("status", status.clone())
                     .h(px(32.))
                     .px(px(9.))
-                    .mr(px(6.))
+                    .mr(px(2.))
                     .max_w(px(if width - sidebar >= 858. { 200. } else { 150. }))
                     .text_color(rgb(MUTED))
                     .hover(|s| s.bg(rgb(HOVER)))
@@ -277,6 +306,7 @@ impl Gallery {
                         app.change_panel(Some(panel), w, cx)
                     })),
             )
+            .child(self.mic_button(cx))
             .child(
                 action("save", save_label, ready && self.editor.is_none())
                     .gap(px(8.))

@@ -191,7 +191,9 @@ pub fn segment(id: impl Into<ElementId>, label: impl Into<SharedString>, active:
 #[derive(Clone, Copy)]
 pub enum Icon {
     Logo,
-    Expand,
+    Back,
+    Mic,
+    MicOff,
     Playhead,
     InPoint,
     OutPoint,
@@ -221,6 +223,10 @@ pub enum Icon {
     Alert,
     Stop,
     Film,
+    Grid,
+    List,
+    Newest,
+    Oldest,
     Info,
 }
 
@@ -239,7 +245,13 @@ pub fn icon(glyph: Icon, size: f32) -> Svg {
         Logo => stroke!(
             r#"<path d="M1 20 6.5 4h4L5 20zM8 20l5.5-16L23 12z" fill="black" stroke="none"/>"#
         ),
-        Expand => stroke!(r#"<path d="M3 9V4h5m8 0h5v5M3 15v5h5m8 0h5v-5"/>"#),
+        Back => stroke!(r#"<path d="M20 12H4m7-7-7 7 7 7"/>"#),
+        Mic => stroke!(
+            r#"<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1m-7 8v4"/>"#
+        ),
+        MicOff => stroke!(
+            r#"<path d="M3 3l18 18M9 9v2a3 3 0 0 0 5 2M9.3 3.7A3 3 0 0 1 15 5v4M5 10v1a7 7 0 0 0 12 5M19 10v1q0 1-.3 2M12 18v4"/>"#
+        ),
         Playhead => stroke!(r#"<path d="M3 2h18v11l-9 9-9-9Z" fill="black" stroke="none"/>"#),
         InPoint => stroke!(r#"<path d="M12 3H6v18h6M10 12h11"/>"#),
         OutPoint => stroke!(r#"<path d="M12 3h6v18h-6M14 12H3"/>"#),
@@ -289,6 +301,12 @@ pub fn icon(glyph: Icon, size: f32) -> Svg {
         Film => stroke!(
             r#"<rect x="2" y="3" width="20" height="18" rx="3"/><path d="M7 3v18M17 3v18M2 9h5m10 0h5M2 15h5m10 0h5M7 12h10"/>"#
         ),
+        Grid => stroke!(
+            r#"<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>"#
+        ),
+        List => stroke!(r#"<path d="M4 5h2m4 0h10M4 12h2m4 0h10M4 19h2m4 0h10"/>"#),
+        Newest => stroke!(r#"<path d="M5 4v16m-3-3 3 3 3-3M11 5h10m-10 6h7m-7 6h4"/>"#),
+        Oldest => stroke!(r#"<path d="M5 20V4M2 7l3-3 3 3M11 5h4m-4 6h7m-7 6h10"/>"#),
         Info => stroke!(r#"<circle cx="12" cy="12" r="9.5"/><path d="M12 11v6m0-10v.4"/>"#),
     };
     // GPUI's SVG renderer requires an explicit tint on the glyph itself.

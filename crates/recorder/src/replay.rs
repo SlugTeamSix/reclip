@@ -7,7 +7,7 @@ use std::{
 };
 
 use reclip_core::{MAX_SECONDS, MIN_SECONDS};
-pub use reclip_core::{PCM_FRAME, SAMPLE_RATE};
+pub use reclip_core::{MIC_FRAME, PCM_FRAME, SAMPLE_RATE};
 
 pub const SECOND: u64 = 10_000_000; // QPC ticks in 100 ns units
 pub const AUDIO_JITTER_FRAMES: usize = SAMPLE_RATE as usize / 500; // 2 ms
@@ -48,10 +48,58 @@ pub struct Sound {
     pub pcm: Vec<u8>,
 }
 
-impl Sound {
-    fn end(&self) -> u64 {
-        self.pts
-            .saturating_add((self.pcm.len() / PCM_FRAME) as u64 * SECOND / SAMPLE_RATE as u64)
+// Keep sources separate until a save. They arrive on independent device clocks,
+// and muting the microphone must never erase game audio or buffered video.
+#[derive(Default)]
+struct AudioBuffer<const FRAME: usize> {
+    packets: VecDeque<Arc<Sound>>,
+    bytes: usize,
+}
+
+impl<const FRAME: usize> AudioBuffer<FRAME> {
+    const LIMIT: usize = AUDIO_BYTES / PCM_FRAME * FRAME;
+
+    fn push(&mut self, sound: Sound) {
+        if sound.pcm.is_empty()
+            || sound.pcm.capacity() > Self::LIMIT
+            || !sound.pcm.len().is_multiple_of(FRAME)
+            || self
+                .packets
+                .back()
+                .is_some_and(|last| last.pts >= sound.pts)
+        {
+            return;
+        }
+        self.bytes += sound.pcm.capacity();
+        self.packets.push_back(Arc::new(sound));
+    }
+
+    fn end(sound: &Sound) -> u64 {
+        sound
+            .pts
+            .saturating_add((sound.pcm.len() / FRAME) as u64 * SECOND / u64::from(SAMPLE_RATE))
+    }
+
+    fn prune(&mut self, earliest: u64, history: u64) {
+        let newest = self.packets.back().map_or(0, |a| a.pts);
+        let cutoff = newest.saturating_sub(history + KEY_SLACK).max(earliest);
+        while self.packets.front().is_some_and(|a| Self::end(a) <= cutoff)
+            || self.bytes > Self::LIMIT
+            || self.packets.len() > 64_000
+        {
+            let Some(sound) = self.packets.pop_front() else {
+                break;
+            };
+            self.bytes -= sound.pcm.capacity();
+        }
+    }
+
+    fn snapshot(&self, start: u64, end: u64) -> Vec<Arc<Sound>> {
+        self.packets
+            .iter()
+            .filter(|a| a.pts < end && Self::end(a) > start)
+            .cloned()
+            .collect()
     }
 }
 
@@ -65,6 +113,7 @@ pub struct Clip {
     pub height: u32,
     pub pictures: Vec<Arc<Picture>>,
     pub sounds: Vec<Arc<Sound>>,
+    pub mic: Vec<Arc<Sound>>,
 }
 
 struct Group {
@@ -84,8 +133,8 @@ pub struct Replay {
     groups: VecDeque<Group>,
     video_bytes: usize,
     video_count: usize,
-    sounds: VecDeque<Arc<Sound>>,
-    audio_bytes: usize,
+    playback: AudioBuffer<PCM_FRAME>,
+    mic: AudioBuffer<MIC_FRAME>,
 }
 
 impl Replay {
@@ -103,8 +152,8 @@ impl Replay {
             groups: VecDeque::new(),
             video_bytes: 0,
             video_count: 0,
-            sounds: VecDeque::new(),
-            audio_bytes: 0,
+            playback: AudioBuffer::default(),
+            mic: AudioBuffer::default(),
         }
     }
 
@@ -122,8 +171,8 @@ impl Replay {
         self.video_count = 0;
         self.width = width;
         self.height = height;
-        self.sounds.clear();
-        self.audio_bytes = 0;
+        self.playback = AudioBuffer::default();
+        self.clear_mic();
     }
 
     pub fn push_picture(&mut self, picture: Picture) {
@@ -172,17 +221,21 @@ impl Replay {
     }
 
     pub fn push_sound(&mut self, sound: Sound) {
-        if self.stale()
-            || sound.pcm.is_empty()
-            || sound.pcm.capacity() > AUDIO_BYTES
-            || !sound.pcm.len().is_multiple_of(PCM_FRAME)
-            || self.sounds.back().is_some_and(|last| last.pts >= sound.pts)
-        {
-            return;
+        if !self.stale() {
+            self.playback.push(sound);
+            self.prune_audio();
         }
-        self.audio_bytes += sound.pcm.capacity();
-        self.sounds.push_back(Arc::new(sound));
-        self.prune_audio();
+    }
+
+    pub fn push_mic(&mut self, sound: Sound) {
+        if !self.stale() {
+            self.mic.push(sound);
+            self.prune_audio();
+        }
+    }
+
+    pub fn clear_mic(&mut self) {
+        self.mic = AudioBuffer::default();
     }
 
     fn last(&self) -> Option<&Picture> {
@@ -224,23 +277,14 @@ impl Replay {
     }
 
     fn prune_audio(&mut self) {
-        let newest = self.sounds.back().map_or(0, |a| a.pts);
-        // Keep just enough preroll to cover a packet crossing the first IDR.
+        // Keep enough preroll to cover a packet crossing the first IDR.
         // An encoder that never produces one cannot build a full PCM history.
         let history = if self.groups.is_empty() { 0 } else { self.span };
-        let cutoff = newest
-            .saturating_sub(history + KEY_SLACK)
-            .max(self.earliest)
+        let earliest = self
+            .earliest
             .max(self.groups.front().map_or(0, |g| g.start));
-        while self.sounds.front().is_some_and(|a| a.end() <= cutoff)
-            || self.audio_bytes > AUDIO_BYTES
-            || self.sounds.len() > 64_000
-        {
-            let Some(sound) = self.sounds.pop_front() else {
-                break;
-            };
-            self.audio_bytes -= sound.pcm.capacity();
-        }
+        self.playback.prune(earliest, history);
+        self.mic.prune(earliest, history);
     }
 
     pub fn stale(&self) -> bool {
@@ -251,7 +295,11 @@ impl Replay {
     /// outside the replay lock. Keep the stale warning and reject audio and
     /// delta frames until a new keyframe arrives.
     pub fn take_stale(&mut self) -> Option<Self> {
-        if !self.stale() || (self.groups.is_empty() && self.sounds.is_empty()) {
+        if !self.stale()
+            || (self.groups.is_empty()
+                && self.playback.packets.is_empty()
+                && self.mic.packets.is_empty())
+        {
             return None;
         }
         let empty = Self {
@@ -288,18 +336,13 @@ impl Replay {
         for group in &self.groups {
             pictures.extend(group.pictures.iter().cloned());
         }
-        let sounds = self
-            .sounds
-            .iter()
-            .filter(|a| a.pts < end && a.end() > start)
-            .cloned()
-            .collect();
         Some(Clip {
             trim_lead_ms: self.earliest.saturating_sub(start).div_ceil(10_000),
             width: self.width,
             height: self.height,
             pictures,
-            sounds,
+            sounds: self.playback.snapshot(start, end),
+            mic: self.mic.snapshot(start, end),
         })
     }
 }
@@ -329,6 +372,10 @@ mod tests {
         // Save at 30s, 34s, ... 126s, crossing several full buffer lengths.
         for n in 0..1260 {
             let picture = frame(n, n % 10 == 0);
+            replay.push_mic(Sound {
+                pts: picture.pts,
+                pcm: vec![1; MIC_FRAME],
+            });
             replay.push_sound(Sound {
                 pts: picture.pts,
                 pcm: vec![1; PCM_FRAME],
@@ -345,12 +392,15 @@ mod tests {
             assert!(clip.pictures[0].key);
             assert_eq!(clip.pictures[0].pts, start);
             assert_eq!(clip.sounds[0].pts, start);
+            assert_eq!(clip.mic.len(), 300);
+            assert_eq!(clip.mic[0].pts, start);
             let last = clip.pictures.last().unwrap();
             assert_eq!(last.pts + last.duration, start + 30 * SECOND);
             if let Some(prior) = previous {
                 for i in 0..260 {
                     assert!(Arc::ptr_eq(&prior.pictures[i + 40], &clip.pictures[i]));
                     assert!(Arc::ptr_eq(&prior.sounds[i + 40], &clip.sounds[i]));
+                    assert!(Arc::ptr_eq(&prior.mic[i + 40], &clip.mic[i]));
                 }
             }
             previous = Some(clip);
@@ -501,12 +551,15 @@ mod tests {
         pcm.extend_from_slice(&[1; 4]);
         let audio = pcm.capacity();
         replay.push_sound(Sound { pts: 0, pcm });
-        assert_eq!((replay.video_bytes, replay.audio_bytes), (retained, audio));
+        assert_eq!(
+            (replay.video_bytes, replay.playback.bytes),
+            (retained, audio)
+        );
         for n in 1..=209 {
             replay.push_picture(frame(n, n % 10 == 0));
         }
         assert_eq!(replay.buffered_ms(), 20_000);
-        assert_eq!((replay.video_bytes, replay.audio_bytes), (200 * 16, 0));
+        assert_eq!((replay.video_bytes, replay.playback.bytes), (200 * 16, 0));
     }
 
     #[test]
@@ -551,7 +604,7 @@ mod tests {
             pts: 2 * SECOND,
             pcm: vec![1; 480 * 4],
         });
-        assert_eq!(replay.audio_bytes, 0);
+        assert_eq!(replay.playback.bytes, 0);
         replay.push_picture(frame(40, false));
         assert!(replay.snapshot().is_none());
         replay.push_picture(frame(41, true));
@@ -574,10 +627,14 @@ mod tests {
         replay.received = Some(Instant::now() - Duration::from_secs(4));
         let expired = replay.take_stale().unwrap();
         assert_eq!(
-            (replay.video_bytes, replay.video_count, replay.audio_bytes),
+            (
+                replay.video_bytes,
+                replay.video_count,
+                replay.playback.bytes
+            ),
             (0, 0, 0)
         );
-        assert!(replay.groups.is_empty() && replay.sounds.is_empty());
+        assert!(replay.groups.is_empty() && replay.playback.packets.is_empty());
         assert!(replay.take_stale().is_none());
         assert_eq!(Arc::strong_count(&pending.pictures[0]), 2);
         drop(expired);
@@ -589,7 +646,7 @@ mod tests {
             pts: 4 * SECOND,
             pcm: vec![1; PCM_FRAME],
         });
-        assert!(replay.stale() && replay.audio_bytes == 0);
+        assert!(replay.stale() && replay.playback.bytes == 0);
         assert!(replay.snapshot().is_none());
         replay.push_picture(frame(41, true));
         assert!(!replay.stale());
@@ -598,6 +655,43 @@ mod tests {
         assert_eq!((fresh.width, fresh.height), (1280, 720));
         assert_eq!(fresh.pictures.len(), 1);
         assert!(fresh.sounds.is_empty());
+    }
+
+    #[test]
+    fn muting_only_discards_unsaved_voice_and_new_capture_starts_clean() {
+        let mut replay = Replay::new(30);
+        replay.start(1280, 720);
+        replay.push_picture(frame(10, true));
+        replay.push_sound(Sound {
+            pts: SECOND,
+            pcm: vec![1; PCM_FRAME],
+        });
+        // Mono starts a sample before the video and overlaps by one sample.
+        replay.push_mic(Sound {
+            pts: SECOND - TRACK_TICK,
+            pcm: vec![2; 2 * MIC_FRAME],
+        });
+        replay.push_mic(Sound {
+            pts: SECOND,
+            pcm: vec![1],
+        }); // malformed
+        let pending = replay.snapshot().unwrap();
+        assert_eq!(pending.mic.len(), 1);
+        replay.clear_mic();
+        assert_eq!(replay.mic.bytes, 0);
+        let muted = replay.snapshot().unwrap();
+        assert!(muted.mic.is_empty());
+        assert!(Arc::ptr_eq(&pending.sounds[0], &muted.sounds[0]));
+        assert!(Arc::ptr_eq(&pending.pictures[0], &muted.pictures[0]));
+        assert_eq!(pending.mic[0].pcm, [2; 4]);
+        replay.push_mic(Sound {
+            pts: SECOND + 10,
+            pcm: vec![3; MIC_FRAME],
+        });
+        assert_eq!(replay.snapshot().unwrap().mic[0].pcm, [3; 2]);
+        replay.start(1280, 720);
+        replay.push_picture(frame(10, true));
+        assert!(replay.snapshot().unwrap().mic.is_empty());
     }
 
     #[test]
@@ -610,8 +704,11 @@ mod tests {
                 pcm: vec![1; PCM_FRAME],
             });
         }
-        assert_eq!(replay.sounds.len(), 4);
-        assert_eq!(replay.sounds.front().unwrap().pts, 120 * SECOND - KEY_SLACK);
+        assert_eq!(replay.playback.packets.len(), 4);
+        assert_eq!(
+            replay.playback.packets.front().unwrap().pts,
+            120 * SECOND - KEY_SLACK
+        );
         replay.push_picture(frame(1200, true));
         assert_eq!(replay.snapshot().unwrap().sounds.len(), 1);
     }

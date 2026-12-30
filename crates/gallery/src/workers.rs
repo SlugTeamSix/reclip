@@ -86,7 +86,7 @@ impl Request {
 
     fn decode(self) -> Response {
         let (duration, frames) = match &self {
-            Self::Card(clip) => match card(&clip.path, 224) {
+            Self::Card(clip) => match card(&clip.path, 416) {
                 Ok((info, image)) => (info.duration_ms, Ok(vec![image])),
                 Err(err) => (0, Err(err)),
             },
@@ -163,6 +163,13 @@ impl Previews {
         self.schedule();
     }
 
+    // Retry on explicit refresh only. An unchanged file can become readable
+    // after a temporary lock, and a permanently bad file must not loop.
+    pub fn retry_failed(&mut self) {
+        self.cache.retain(|response| !response.images.is_empty());
+        self.schedule();
+    }
+
     /// Let one in-flight request finish, then keep the cache warm until
     /// the window is visible again. New saves can still change the wanted set.
     pub fn set_visible(&mut self, visible: bool) {
@@ -209,6 +216,12 @@ impl Previews {
             } else {
                 None
             }
+        })
+    }
+
+    pub fn card_failed(&self, clip: &Clip) -> bool {
+        self.cache.iter().any(|item| {
+            matches!(&item.request, Request::Card(c) if c == clip) && item.images.is_empty()
         })
     }
 
@@ -270,17 +283,56 @@ pub fn export_clip(
 mod tests {
     use super::*;
 
+    fn request(name: &str) -> Request {
+        Request::Card(Clip {
+            path: name.into(),
+            name: name.into(),
+            modified: std::time::SystemTime::UNIX_EPOCH,
+            bytes: 500,
+            identity: None,
+        })
+    }
+
+    #[test]
+    fn refresh_only_retries_missing_images_once() {
+        let (requests, queue) = bounded(1);
+        let mut previews = Previews {
+            wanted: vec![request("ok"), request("failed")],
+            cache: vec![Response {
+                request: request("ok"),
+                duration: 500,
+                images: vec![
+                    picture(Frame {
+                        width: 1,
+                        height: 1,
+                        bgra: vec![0; 4],
+                    })
+                    .unwrap(),
+                ],
+            }],
+            active: Some(request("failed").clip().clone()),
+            on_finish: None,
+            visible: true,
+            requests,
+            results: bounded(1).1,
+        };
+        let failure = || Response {
+            request: request("failed"),
+            duration: 0,
+            images: vec![],
+        };
+        previews.accept(failure());
+        assert!(queue.is_empty());
+        previews.retry_failed();
+        assert_eq!(queue.try_recv().unwrap(), request("failed"));
+        assert!(previews.card(request("ok").clip()).is_some());
+        previews.retry_failed();
+        previews.accept(failure());
+        assert!(queue.is_empty());
+    }
+
     #[test]
     fn scrolling_skips_queued_files_and_uses_an_active_decode_only_once() {
-        let request = |name: &str| {
-            Request::Card(Clip {
-                path: name.into(),
-                name: name.into(),
-                modified: std::time::SystemTime::UNIX_EPOCH,
-                bytes: 500,
-                identity: None,
-            })
-        };
         let done = |name| Response {
             request: request(name),
             duration: 500,

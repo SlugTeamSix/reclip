@@ -4,10 +4,12 @@
 use crate::{Input, config, mux, session::Session};
 use anyhow::{Context, Result, bail};
 use chrono::Local;
-use reclip_core::{Audio, GameWindow, State, library};
+use reclip_core::{Audio, GameWindow, MicStatus, State, library};
 use std::{
     io,
     mem::size_of,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    path::Path,
     ptr::{null, null_mut},
     sync::mpsc,
     thread,
@@ -15,7 +17,11 @@ use std::{
 };
 use windows_sys::{
     Win32::{
-        Foundation::*, Graphics::Gdi::*, Media::Audio::*, System::LibraryLoader::GetModuleHandleW,
+        Foundation::*,
+        Graphics::Gdi::*,
+        Media::Audio::*,
+        System::LibraryLoader::GetModuleHandleW,
+        System::Threading::{CreateEventW, SetEvent, WaitForSingleObject},
         UI::WindowsAndMessaging::*,
     },
     core::w,
@@ -23,15 +29,63 @@ use windows_sys::{
 
 const LENGTH_MS: u64 = 5000;
 
-pub fn run() -> Result<()> {
-    let mut settings = config::load(&config::location()?)?.settings;
+// The independent test process must honor a mute even if the user turns
+// their mic back on immediately, or a write to settings.json fails. A
+// manual-reset event stays signaled until both the recorder and all active
+// tests release it. This covers a child still starting when mute is pressed.
+const MUTE_EVENT: *const u16 = if cfg!(test) {
+    w!("Local\\Reclip.TestOnly.Mute")
+} else {
+    w!("Local\\Reclip.RecordingCheck.Mute")
+};
+
+fn listen_for_mute() -> io::Result<OwnedHandle> {
+    let raw = unsafe { CreateEventW(null(), 1, 0, MUTE_EVENT) };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: CreateEventW transferred ownership of a valid event handle.
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+}
+
+pub fn mute_checks() -> io::Result<OwnedHandle> {
+    let event = listen_for_mute()?;
+    if unsafe { SetEvent(event.as_raw_handle()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(event)
+}
+
+fn mic_revoked(path: &Path, mic: &mut Option<OwnedHandle>, finishing: bool) -> bool {
+    let Some(event) = mic.as_ref() else {
+        return false;
+    };
+    // Poll after any disk read so a mute during the read still wins.
+    let enabled = !finishing || config::load(path).is_ok_and(|pref| pref.settings.mic_enabled());
+    if enabled && unsafe { WaitForSingleObject(event.as_raw_handle(), 0) } == WAIT_TIMEOUT {
+        return false;
+    }
+    *mic = None;
+    true
+}
+
+pub fn run(with_mic: bool) -> Result<()> {
+    let mut mic = with_mic.then(listen_for_mute).transpose()?;
+    let path = config::location()?;
+    let mut settings = config::load(&path)?.settings;
     config::check_folder(&settings.folder)?;
     // Even if the user normally captures all apps, don't mix unrelated
     // conversations into a diagnostic. Respect their audio-off preference.
     if settings.audio != Audio::Off {
         settings.audio = Audio::Game;
     }
-    let window = CheckWindow::open()?;
+    // Plain --check remains a tone-only diagnostic. Only the explicit
+    // mic check may record the room, and it still respects stored mute.
+    if !settings.mic_enabled() {
+        mic = None;
+    }
+    mic_revoked(&path, &mut mic, false);
+    let window = CheckWindow::open(mic.is_some())?;
     let target = GameWindow {
         hwnd: window.0 as u64,
         pid: std::process::id(),
@@ -49,7 +103,8 @@ pub fn run() -> Result<()> {
                 capture.apply(reclip_video::CaptureBorder::request_access());
             });
     }
-    let session = Session::start(1, target, &settings, border, tx)?;
+    let mut session = Session::start(1, target, &settings, border, tx.clone())?;
+    let mut mic_status = MicStatus::Inactive;
     let started = Instant::now();
     let mut video = String::new();
     let mut audio = None;
@@ -59,6 +114,7 @@ pub fn run() -> Result<()> {
             break Ok(None);
         }
         let mut failure = None;
+        let mut start_mic = false;
         for event in rx.try_iter() {
             match event {
                 Input::Started(
@@ -72,10 +128,14 @@ pub fn run() -> Result<()> {
                         ..
                     },
                 ) => {
+                    start_mic = mic.is_some();
                     let mode = if hardware { "Hardware" } else { "Software" };
                     video = format!("{mode} · {encoder}\n{width} × {height} · target {fps} fps");
                 }
                 Input::Audio(_, error) => audio = error,
+                Input::Microphone(_, token, status) if session.current_mic(&token) => {
+                    mic_status = status;
+                }
                 Input::Ended(_, outcome) => {
                     failure = Some(
                         outcome
@@ -93,6 +153,15 @@ pub fn run() -> Result<()> {
         if elapsed >= 1500 && tone.is_none() && settings.audio == Audio::Game {
             tone = Some(thread::spawn(play_tone));
         }
+        if mic_revoked(&path, &mut mic, elapsed >= LENGTH_MS) {
+            session.set_microphone(false, &tx);
+            mic_status = MicStatus::Inactive;
+            unsafe {
+                SetWindowTextW(window.0, w!("Reclip recording check · Microphone off"));
+            }
+        } else if start_mic && let Some(status) = session.set_microphone(true, &tx) {
+            mic_status = status;
+        }
         if elapsed >= LENGTH_MS {
             break Ok(session.replay.lock().snapshot());
         }
@@ -103,22 +172,35 @@ pub fn run() -> Result<()> {
         }
         thread::sleep(Duration::from_millis(15));
     };
+    let mic_enabled = mic.is_some();
+    drop(mic);
     session.join();
     drop(window);
     let played = tone.is_some_and(|thread| thread.join().unwrap_or(false));
     let Some(clip) = result.context("Reclip recording check failed")? else {
         return Ok(());
     };
-    let signal = clip.sounds.iter().any(|s| {
+    let has_signal = |s: &std::sync::Arc<crate::replay::Sound>| {
         s.pcm
             .as_chunks::<2>()
             .0
             .iter()
             .any(|b| i16::from_le_bytes(*b).unsigned_abs() > 32)
-    });
+    };
+    let voice = if with_mic && !mic_enabled {
+        "\nMicrophone off. No microphone audio saved."
+    } else if !mic_enabled {
+        ""
+    } else if clip.mic.iter().any(has_signal) {
+        "\nMicrophone sound captured"
+    } else if let MicStatus::Unavailable(error) = &mic_status {
+        &format!("\n{error}")
+    } else {
+        "\nNo microphone sound detected. Check your input level and mute switch."
+    };
     let sound = if settings.audio == Audio::Off {
         "Audio disabled".to_owned()
-    } else if signal {
+    } else if clip.sounds.iter().any(has_signal) {
         "Test sound captured".to_owned()
     } else if !played {
         "Could not play the test sound. Check the default sound device.".to_owned()
@@ -158,7 +240,7 @@ pub fn run() -> Result<()> {
     let summary = format!(
         "Saved a five-second test clip\n\n{video}\n{encoding}\n\
          {count} frames · {fps:.1} fps average · longest gap {gap_ms:.1} ms\n\
-         {sound}\n{mb:.1} MB · saved in {save_ms} ms\n\n{}\n\nShow the clip in Explorer?",
+         {sound}{voice}\n{mb:.1} MB · saved in {save_ms} ms\n\n{}\n\nShow the clip in Explorer?",
         path.display()
     );
     let text: Vec<u16> = summary.encode_utf16().chain([0]).collect();
@@ -179,7 +261,7 @@ pub fn run() -> Result<()> {
 struct CheckWindow(HWND);
 
 impl CheckWindow {
-    fn open() -> io::Result<Self> {
+    fn open(mic: bool) -> io::Result<Self> {
         unsafe {
             let class = WNDCLASSW {
                 lpfnWndProc: Some(paint),
@@ -194,7 +276,11 @@ impl CheckWindow {
             let hwnd = CreateWindowExW(
                 0,
                 class.lpszClassName,
-                w!("Reclip recording check · Keep this window visible"),
+                if mic {
+                    w!("Reclip recording check · Speak into your microphone")
+                } else {
+                    w!("Reclip recording check · Keep this window visible")
+                },
                 WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
@@ -324,5 +410,54 @@ fn play_tone() -> bool {
             null_mut(),
             SND_SYNC | SND_MEMORY | SND_NODEFAULT,
         ) != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_honors_mute_through_the_final_sample_and_never_rearms() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        // A first-time user may never have needed to write preferences.
+        let mut mic = Some(listen_for_mute().unwrap());
+        assert!(!mic_revoked(&path, &mut mic, true));
+        assert!(mic.is_some());
+
+        std::fs::write(&path, r#"{"microphone":false}"#).unwrap();
+        assert!(mic_revoked(&path, &mut mic, true));
+        assert!(mic.is_none());
+        std::fs::write(&path, r#"{"microphone":true}"#).unwrap();
+        assert!(!mic_revoked(&path, &mut mic, true));
+        assert!(mic.is_none());
+
+        for settings in [r#"{"audio":"Off"}"#, "broken"] {
+            std::fs::write(&path, settings).unwrap();
+            let mut mic = Some(listen_for_mute().unwrap());
+            assert!(mic_revoked(&path, &mut mic, true));
+            assert!(mic.is_none());
+        }
+        // Even if the file is still enabled, a live mute must reach all
+        // simultaneous checks. A later test starts with a new event.
+        std::fs::write(&path, r#"{"microphone":true}"#).unwrap();
+        let mut one = Some(listen_for_mute().unwrap());
+        let mut two = Some(listen_for_mute().unwrap());
+        let guard = mute_checks().unwrap();
+        // A mute followed by a rapid unmute still reaches both listeners.
+        drop(guard);
+        assert!(mic_revoked(&path, &mut one, false));
+        assert!(mic_revoked(&path, &mut two, true));
+        // Simulate an unwritable settings file. A diagnostic that hasn't
+        // even started when the tray mute arrives must honor it too.
+        let guard = mute_checks().unwrap();
+        let mut late = Some(listen_for_mute().unwrap());
+        assert!(mic_revoked(&path, &mut late, false));
+        let mut later = Some(listen_for_mute().unwrap());
+        assert!(mic_revoked(&path, &mut later, true));
+        drop(guard);
+        let mut next = Some(listen_for_mute().unwrap());
+        assert!(!mic_revoked(&path, &mut next, false));
     }
 }

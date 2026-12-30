@@ -31,6 +31,24 @@ fn preview_width(width: f32, height: f32, scale: f32, aspect: f32) -> Option<u32
     }
 }
 
+/// Retain only the edits. Returning to the library releases the decoder,
+/// file handles, preview frames and tasks associated with the player.
+#[derive(Clone)]
+pub(super) struct Draft {
+    trim: Timeline,
+    history: History,
+    looping: bool,
+}
+
+impl Draft {
+    fn has_edits(&self) -> bool {
+        self.looping
+            || self.trim.start != 0
+            || self.trim.end != self.trim.duration
+            || !self.history.is_empty()
+    }
+}
+
 pub struct Editor {
     pub clip: Clip,
     pub frame: Option<Picture>,
@@ -40,6 +58,8 @@ pub struct Editor {
     pub history: History,
     pub playing: bool,
     looping: bool,
+    pending_draft: Option<Draft>,
+    play_on_load: bool,
     pending_seek: Option<u64>,
     player: Player,
     preview_width: u32,
@@ -48,7 +68,13 @@ pub struct Editor {
 }
 
 impl Editor {
-    pub fn open(clip: Clip, volume: f32, muted: bool, cx: &mut Context<Gallery>) -> Self {
+    pub fn open(
+        clip: Clip,
+        volume: f32,
+        muted: bool,
+        draft: Option<Draft>,
+        cx: &mut Context<Gallery>,
+    ) -> Self {
         let player = Player::open(clip.path.clone(), PREVIEW_MAX);
         player.set_volume(volume);
         player.set_muted(muted);
@@ -71,12 +97,30 @@ impl Editor {
             history: History::default(),
             playing: false,
             looping: false,
+            pending_draft: draft,
+            play_on_load: false,
             pending_seek: None,
             player,
             preview_width: PREVIEW_MAX,
             resize: None,
             _watch: watch,
         }
+    }
+
+    fn snapshot(&self) -> Option<Draft> {
+        // A user can return to the library before the probe finishes.
+        if self.info.is_none() {
+            return self.pending_draft.clone();
+        }
+        Some(Draft {
+            trim: self.trim,
+            history: self.history.clone(),
+            looping: self.looping,
+        })
+    }
+
+    pub(super) fn draft(&self) -> Option<Draft> {
+        self.snapshot().filter(Draft::has_edits)
     }
 
     pub fn stop_preview(&mut self) -> async_channel::Receiver<()> {
@@ -86,16 +130,8 @@ impl Editor {
 
     // A failed recycle should not cost the user a careful trim or undo history.
     pub fn reopen(&mut self, volume: f32, muted: bool, cx: &mut Context<Gallery>) {
-        let mut next = Self::open(self.clip.clone(), volume, muted, cx);
+        let mut next = Self::open(self.clip.clone(), volume, muted, self.snapshot(), cx);
         next.frame = self.frame.take();
-        if self.info.is_some() {
-            next.info = self.info.take();
-            next.trim = self.trim;
-            next.history = std::mem::take(&mut self.history);
-            next.looping = self.looping;
-            next.sync_range();
-            next.seek();
-        }
         *self = next;
     }
 
@@ -145,6 +181,12 @@ impl Editor {
         )
         .absolute()
         .inset_0()
+    }
+
+    // A deliberate click on a fresh clip should play it. Automatic rescans,
+    // failed deletes and restored edits should never start sound.
+    pub(super) fn play_on_open(&mut self) {
+        self.play_on_load = self.info.is_none() && self.pending_draft.is_none();
     }
 
     fn set_playing(&mut self, playing: bool) {
@@ -212,16 +254,21 @@ impl Gallery {
             return;
         };
         let update = editor.player.poll();
-        if let Some(image) = update.frame.and_then(picture)
-            && let Some(old) = editor.frame.replace(image)
-        {
-            cx.drop_image(old, None);
-        }
         let loaded = update.info.is_some() && editor.info.is_none();
         if let Some(info) = update.info
             && loaded
         {
-            editor.trim = Timeline::new(info.duration_ms, info.fps);
+            if let Some(draft) = editor.pending_draft.take()
+                && draft.trim.duration == info.duration_ms
+            {
+                editor.trim = draft.trim;
+                editor.history = draft.history;
+                editor.looping = draft.looping;
+                editor.sync_range();
+                editor.seek();
+            } else {
+                editor.trim = Timeline::new(info.duration_ms, info.fps);
+            }
             editor.info = Some(info);
         }
         editor.error = update.error;
@@ -229,29 +276,40 @@ impl Gallery {
         if editor.pending_seek == Some(update.position_ms) || editor.error.is_some() {
             editor.pending_seek = None;
         }
-        if editor.pending_seek.is_none()
-            && !matches!(
-                &self.drag,
-                Some(crate::sliders::Drag::Slider {
-                    track: Track::Trim,
-                    ..
-                })
-            )
+        let scrubbing = matches!(
+            &self.drag,
+            Some(crate::sliders::Drag::Slider {
+                track: Track::Trim,
+                ..
+            })
+        );
+        // The decoder may send frame zero before applying a restored seek.
+        // Keep intermediate frames visible only during an active scrub.
+        if (editor.pending_seek.is_none() || scrubbing)
+            && let Some(image) = update.frame.and_then(picture)
+            && let Some(old) = editor.frame.replace(image)
         {
+            cx.drop_image(old, None);
+        }
+        if editor.pending_seek.is_none() && !scrubbing {
             editor.playing = update.playing;
             editor.trim.position = update.position_ms.min(editor.trim.duration);
         }
         if loaded {
+            if std::mem::take(&mut editor.play_on_load) && editor.error.is_none() {
+                editor.set_playing(true);
+            }
             self.request_previews(cx);
         }
         cx.notify();
     }
 
     pub fn pause_playback(&mut self) {
-        if let Some(editor) = &mut self.editor
-            && editor.playing
-        {
-            editor.set_playing(false);
+        if let Some(editor) = &mut self.editor {
+            editor.play_on_load = false;
+            if editor.playing {
+                editor.set_playing(false);
+            }
         }
     }
 
@@ -347,14 +405,12 @@ impl Gallery {
                     action("retry-preview", "Retry preview", false)
                         .child(icon(Icon::Refresh, 15.))
                         .child("Try again")
-                        .on_click(cx.listener(|app, _, _, cx| app.scan(cx))),
+                        .on_click(cx.listener(|app, _, _, cx| app.refresh_clips(cx))),
                 )
                 .child(
                     action("choose-another", "Choose another clip", true)
                         .child("Choose another clip")
-                        .on_click(cx.listener(|app, _, window, cx| {
-                            app.change_panel(Some(crate::Panel::Library), window, cx)
-                        })),
+                        .on_click(cx.listener(|app, _, _, cx| app.show_library(cx))),
                 );
         }
         let Some(info) = &editor.info else {
@@ -706,7 +762,27 @@ fn ruler(trim: Timeline, compact: bool) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::preview_width;
+    use super::{Draft, History, Marker, Timeline, preview_width};
+
+    #[test]
+    fn playback_alone_needs_no_draft_but_a_redo_does() {
+        let mut draft = Draft {
+            trim: Timeline::new(20_000, 60.),
+            history: History::default(),
+            looping: false,
+        };
+        draft.trim.apply(Marker::Head, 5100);
+        assert!(!draft.has_edits());
+        let before = draft.trim;
+        draft.trim.apply(Marker::In, before.position);
+        draft.history.record(before, draft.trim);
+        assert!(draft.has_edits());
+        draft.trim = draft.history.undo(draft.trim).unwrap();
+        assert!(draft.has_edits());
+        let mut restored = draft.clone();
+        assert_eq!(restored.trim.position, 5100);
+        assert_eq!(restored.history.redo(restored.trim).unwrap().start, 5100);
+    }
 
     #[test]
     fn preview_limits_respect_letterboxing_scale_and_the_fullscreen_cap() {

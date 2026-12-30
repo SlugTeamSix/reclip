@@ -52,6 +52,7 @@ impl Drag {
 pub struct Scrollbar {
     view: WeakEntity<Gallery>,
     handle: ScrollHandle,
+    grid_columns: Option<usize>,
 }
 
 impl Scrollbar {
@@ -59,21 +60,38 @@ impl Scrollbar {
         Self {
             view: cx.weak_entity(),
             handle: list.0.borrow().base_handle.clone(),
+            grid_columns: None,
         }
+    }
+
+    pub fn grid(mut self, columns: usize) -> Self {
+        self.grid_columns = Some(columns);
+        self
     }
 }
 
 impl UniformListDecoration for Scrollbar {
     fn compute(
         &self,
-        _: std::ops::Range<usize>,
+        range: std::ops::Range<usize>,
         bounds: Bounds<Pixels>,
         offset: Point<Pixels>,
         item_height: Pixels,
         count: usize,
         _: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) -> AnyElement {
+        // Only decorations receive the final viewport, without GPUI's
+        // extra single-row measurements. Even a tall tile can fill a screen.
+        if let Some(columns) = self.grid_columns {
+            let _ = self.view.update(cx, |app, cx| {
+                let visible = range.start * columns..(range.end * columns).min(app.clips.len());
+                if visible != app.library.rows {
+                    app.library.rows = visible;
+                    app.request_previews(cx);
+                }
+            });
+        }
         let height = f32::from(bounds.size.height);
         let content = f32::from(item_height) * count as f32;
         let extent = content - height;

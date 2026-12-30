@@ -127,6 +127,8 @@ mod tests {
         assert!(!pref.settings.hide_capture_border);
         // Settings saved by builds before update reminders still load.
         assert!(pref.settings.update_reminders);
+        assert!(pref.settings.mic_enabled());
+        pref.settings.microphone = false;
         pref.settings.update_reminders = false;
         pref.settings.hide_capture_border = true;
         for key in reclip_core::SaveKey::ALL {

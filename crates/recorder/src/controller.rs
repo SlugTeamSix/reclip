@@ -10,7 +10,8 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{DateTime, Local};
 use reclip_core::{
-    BorderStatus, Command, GameWindow, MAX_SECONDS, MIN_SECONDS, Settings, Snapshot, State, library,
+    BorderStatus, Command, GameWindow, MAX_SECONDS, MIN_SECONDS, MicStatus, Settings, Snapshot,
+    State, library,
 };
 
 use reclip_video::{BorderAccess, CaptureBorder};
@@ -108,6 +109,9 @@ struct Controller {
     retry: Option<Retry>,
     audio_issue: Option<String>,
     settings_issue: Option<String>,
+    write_issue: Option<String>,
+    #[cfg(windows)]
+    muted_checks: Option<std::os::windows::io::OwnedHandle>,
     notice_until: Instant,
     background_alert: Option<String>,
     saves: usize,
@@ -124,6 +128,7 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
                 // An unreadable preference file may contain an opt-out.
                 settings: Settings {
                     update_reminders: false,
+                    microphone: false,
                     ..Default::default()
                 },
             },
@@ -156,6 +161,12 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
         watch_windows: false,
         sent: None,
         config_path: path,
+        #[cfg(windows)]
+        muted_checks: if pref.settings.mic_enabled() {
+            None
+        } else {
+            crate::check::mute_checks().ok()
+        },
         state: Snapshot {
             settings: pref.settings,
             updates: releases.info(),
@@ -173,6 +184,7 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
         retry: None,
         audio_issue: None,
         settings_issue,
+        write_issue: None,
         notice_until: Instant::now(),
         background_alert: None,
         saves: 0,
@@ -349,9 +361,7 @@ impl Controller {
         });
         self.state.buffered_ms = displayed_buffer(buffered_ms);
         self.state.hotkey_registered = self.tray.publish(
-            &self.state.state,
-            self.state.settings.save_key,
-            self.state.buffered_ms > 0,
+            &self.state,
             self.saves,
             self.state.update_reminder().is_some(),
         );
@@ -362,19 +372,25 @@ impl Controller {
             )
         });
         self.state.warning = self
-            .settings_issue
+            .write_issue
             .clone()
+            .or_else(|| self.settings_issue.clone())
             .or_else(|| stale.then(|| "Waiting for fresh frames from the game window.".into()))
             .or_else(|| self.audio_issue.clone())
             .or_else(|| hotkey_issue.clone());
         // Once per failure transition, including when the key is already owned
         // by another application. Do not repeat on each automatic retry.
         if self.gallery.is_none() {
-            let issue = match &self.state.state {
+            let issue = self.write_issue.as_deref().or(match &self.state.state {
                 State::Error { message } => Some(message.as_str()),
-                State::Recording { .. } => hotkey_issue.as_deref(),
+                State::Recording { .. } => {
+                    hotkey_issue.as_deref().or(match &self.state.microphone {
+                        MicStatus::Unavailable(reason) => Some(reason.as_str()),
+                        _ => None,
+                    })
+                }
                 _ => None,
-            };
+            });
             if let Some(text) = issue {
                 if self.background_alert.as_deref() != Some(text) {
                     self.tray.notify(text, true);
@@ -467,6 +483,15 @@ impl Controller {
                     );
                 }
                 self.state.state = state;
+                self.sync_microphone();
+            }
+            Input::Microphone(id, token, status)
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.id == id && s.current_mic(&token)) =>
+            {
+                self.state.microphone = status;
             }
             Input::Audio(id, issue) if self.active(id) => {
                 if self.audio_issue != issue
@@ -577,15 +602,18 @@ impl Controller {
             paused: self.paused,
             settings: self.state.settings.clone(),
         };
-        if let Err(error) = config::store(&self.config_path, &pref) {
-            self.settings_issue = Some(format!("Changes are temporary. {error}"));
-        }
+        // A mute takes effect immediately even when preferences are locked.
+        // Clear just the write warning on recovery, preserving folder issues.
+        self.write_issue = config::store(&self.config_path, &pref)
+            .err()
+            .map(|error| format!("Changes are temporary. {error}"));
     }
 
     fn command(&mut self, command: Command) -> Result<()> {
         let in_place = matches!(
             command,
             Command::SetSaveKey(_)
+                | Command::SetMicrophone(_)
                 | Command::SetHideCaptureBorder(_)
                 | Command::SetUpdateReminders(_)
         );
@@ -651,6 +679,10 @@ impl Controller {
                 settings.hide_capture_border = false;
                 self.state.border = BorderStatus::Normal;
             }
+            Command::SetMicrophone(enabled) => {
+                settings.microphone = enabled;
+                self.sync_microphone();
+            }
             Command::SetAudio(audio) => {
                 settings.audio = audio;
                 self.retry = None;
@@ -689,13 +721,21 @@ impl Controller {
             }
             Command::Refresh => {}
         }
+        // Keep mute visible to independent recording checks even when
+        // settings.json is locked or a test has yet to start listening.
+        #[cfg(windows)]
+        if self.state.settings.mic_enabled() {
+            self.muted_checks = None;
+        } else if self.muted_checks.is_none() {
+            self.muted_checks = crate::check::mute_checks().ok();
+        }
         if self.state.settings != old || was_paused != self.paused {
             if was_paused && !self.paused {
                 self.settings_issue = None;
             }
             self.store_preferences();
         }
-        // Shortcut, border and update preferences must not change the selected window
+        // In-place preferences must not change the selected window
         // or restart its encoder and clear the replay.
         if !in_place {
             self.tick();
@@ -703,7 +743,18 @@ impl Controller {
         Ok(())
     }
 
+    fn sync_microphone(&mut self) {
+        if matches!(self.state.state, State::Recording { .. })
+            && let Some(session) = &mut self.session
+            && let Some(status) =
+                session.set_microphone(self.state.settings.mic_enabled(), &self.tx)
+        {
+            self.state.microphone = status;
+        }
+    }
+
     fn stop_session(&mut self) {
+        self.state.microphone = MicStatus::Inactive;
         if self.state.border == BorderStatus::ChangeFailed {
             self.state.border = BorderStatus::Normal;
         }

@@ -1,35 +1,70 @@
-//! Only All apps may try a second output during startup. Once a stream has
-//! started, capture errors go through the session's normal reconnect policy.
-use anyhow::{Context, Result};
+//! Select the allowed endpoint before opening any devices. A failed input
+//! must never fall back to playback, or game capture to an unrelated process.
 use reclip_core::Audio;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Route {
+pub enum AudioSource {
     Game(u32),
-    FollowDefault,
-    FixedDefault,
+    System,
+    Microphone,
 }
 
-pub(super) fn start<T>(
-    pid: u32,
-    scope: Audio,
-    stop: &AtomicBool,
-    mut open: impl FnMut(Route) -> Result<Option<T>>,
-) -> Result<Option<T>> {
-    if stop.load(Ordering::Acquire) {
-        return Ok(None);
+impl AudioSource {
+    pub fn playback(scope: Audio, pid: u32) -> Option<Self> {
+        match scope {
+            Audio::Game => Some(Self::Game(pid)),
+            Audio::System => Some(Self::System),
+            Audio::Off => None,
+        }
     }
-    match scope {
-        Audio::Off => Ok(None),
-        Audio::Game => open(Route::Game(pid)),
-        Audio::System => match open(Route::FollowDefault) {
+}
+
+#[cfg(any(windows, test))]
+pub(super) use routing::*;
+
+#[cfg(any(windows, test))]
+mod routing {
+    use super::AudioSource;
+    use anyhow::{Context, Result};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Device {
+        Input,
+        Output,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Route {
+        Game(u32),
+        FollowDefault(Device),
+        FixedDefault(Device),
+    }
+
+    pub fn start<T>(
+        source: AudioSource,
+        stop: &AtomicBool,
+        mut open: impl FnMut(Route) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        if stop.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let device = match source {
+            AudioSource::Game(pid) => return open(Route::Game(pid)),
+            AudioSource::System => Device::Output,
+            AudioSource::Microphone => Device::Input,
+        };
+        match open(Route::FollowDefault(device)) {
             Ok(stream) => Ok(stream),
             Err(_) if stop.load(Ordering::Acquire) => Ok(None),
-            Err(error) => open(Route::FixedDefault).with_context(|| {
-                format!("Automatic audio routing failed ({error}). Cannot start the current output")
+            Err(error) => open(Route::FixedDefault(device)).with_context(|| {
+                let name = match device {
+                    Device::Input => "microphone",
+                    Device::Output => "output",
+                };
+                format!("Automatic routing failed ({error}). Cannot open the default {name}")
             }),
-        },
+        }
     }
 }
 
@@ -37,48 +72,62 @@ pub(super) fn start<T>(
 mod tests {
     use super::*;
     use anyhow::bail;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
-    fn only_system_audio_can_fall_back_to_the_current_device() {
+    fn playback_and_microphone_cannot_fall_back_to_each_other() {
         let stop = AtomicBool::new(false);
+        assert_eq!(AudioSource::playback(Audio::Off, 17), None);
         let mut attempts = vec![];
         let mut open = |route| {
             attempts.push(route);
-            if route == Route::FixedDefault {
+            if let Route::FixedDefault(_) = route {
                 return Ok(Some(route));
             }
             bail!("stream could not start")
         };
-        assert_eq!(start(17, Audio::Off, &stop, &mut open).unwrap(), None);
-        assert!(start(17, Audio::Game, &stop, &mut open).is_err());
+        let game = AudioSource::playback(Audio::Game, 17).unwrap();
+        let system = AudioSource::playback(Audio::System, 17).unwrap();
+        assert!(start(game, &stop, &mut open).is_err());
         assert_eq!(
-            start(17, Audio::System, &stop, &mut open).unwrap(),
-            Some(Route::FixedDefault)
+            start(system, &stop, &mut open).unwrap(),
+            Some(Route::FixedDefault(Device::Output))
+        );
+        assert_eq!(
+            start(AudioSource::Microphone, &stop, &mut open).unwrap(),
+            Some(Route::FixedDefault(Device::Input))
         );
         assert_eq!(
             attempts,
-            [Route::Game(17), Route::FollowDefault, Route::FixedDefault]
+            [
+                Route::Game(17),
+                Route::FollowDefault(Device::Output),
+                Route::FixedDefault(Device::Output),
+                Route::FollowDefault(Device::Input),
+                Route::FixedDefault(Device::Input)
+            ]
         );
     }
 
     #[test]
     fn a_started_or_cancelled_stream_never_opens_a_second_device() {
         let stop = AtomicBool::new(false);
-        for result in [Some(Route::FollowDefault), None] {
-            let stream = start(7, Audio::System, &stop, |route| {
-                assert_eq!(route, Route::FollowDefault);
+        let first = Route::FollowDefault(Device::Input);
+        for result in [Some(first), None] {
+            let stream = start(AudioSource::Microphone, &stop, |route| {
+                assert_eq!(route, first);
                 Ok(result)
             });
             assert_eq!(stream.unwrap(), result);
         }
-        let cancelled = start::<()>(7, Audio::System, &stop, |route| {
-            assert_eq!(route, Route::FollowDefault);
+        let cancelled = start::<()>(AudioSource::Microphone, &stop, |route| {
+            assert_eq!(route, first);
             stop.store(true, Ordering::Release);
             bail!("device disappeared during activation")
         });
         assert!(cancelled.unwrap().is_none());
         assert!(
-            start::<()>(7, Audio::Game, &stop, |_| panic!("already stopped"))
+            start::<()>(AudioSource::Game(7), &stop, |_| panic!("already stopped"))
                 .unwrap()
                 .is_none()
         );
@@ -86,12 +135,12 @@ mod tests {
 
     #[test]
     fn both_startup_failures_reach_the_session() {
-        let error = start::<()>(9, Audio::System, &AtomicBool::new(false), |route| {
+        let error = start::<()>(AudioSource::System, &AtomicBool::new(false), |route| {
             bail!("{route:?} unavailable")
         })
         .unwrap_err();
         let message = format!("{error:#}");
-        assert!(message.contains("FollowDefault unavailable"));
-        assert!(message.contains("FixedDefault unavailable"));
+        assert!(message.contains("FollowDefault(Output) unavailable"));
+        assert!(message.contains("FixedDefault(Output) unavailable"));
     }
 }

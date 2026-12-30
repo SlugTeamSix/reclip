@@ -13,7 +13,9 @@ use mp4::{AacConfig, AvcConfig, Mp4Config, Mp4Sample, Mp4Writer, TrackConfig};
 use reclip_video::nal_units;
 use ruaac::{AacEncoder, EncoderOptions};
 
-use crate::replay::{AUDIO_JITTER_FRAMES, Clip, PCM_FRAME, Picture, SAMPLE_RATE, SECOND, Sound};
+use crate::replay::{
+    AUDIO_JITTER_FRAMES, Clip, MIC_FRAME, PCM_FRAME, Picture, SAMPLE_RATE, SECOND, Sound,
+};
 
 const AUDIO_BITRATE: u32 = 160_000;
 const BLOCK: usize = 1024;
@@ -182,7 +184,7 @@ fn mux(clip: &Clip, stream: &mut (impl Write + Seek)) -> Result<()> {
     };
     let mut writer = Mp4Writer::write_start(stream, &config)?;
     writer.add_track(&video_track(first, clip)?)?;
-    let mut audio = if !clip.sounds.is_empty() {
+    let mut audio = if !clip.sounds.is_empty() || !clip.mic.is_empty() {
         let mut track = TrackConfig::from(AacConfig {
             bitrate: AUDIO_BITRATE,
             ..Default::default()
@@ -218,33 +220,79 @@ fn mux(clip: &Clip, stream: &mut (impl Write + Seek)) -> Result<()> {
     Ok(())
 }
 
-// A silent game may produce no packets for seconds. Map each packet onto the
-// video's QPC timeline, smoothing clock jitter smaller than two milliseconds.
-// A cursor over borrowed slices keeps extra PCM memory constant at one AAC frame.
+// WASAPI endpoints can start, pause and drift independently. Each cursor maps
+// its own packets onto the same video clock, using just one AAC block of PCM.
 struct Pcm<'a> {
-    packets: &'a [Arc<Sound>],
-    base: u64,
-    previous_end: Option<i64>,
+    playback: CursorPcm<'a>,
+    mic: CursorPcm<'a>,
 }
 
 impl<'a> Pcm<'a> {
     fn new(clip: &'a Clip, base: u64) -> Self {
         Self {
-            packets: &clip.sounds,
-            base,
-            previous_end: None,
+            playback: CursorPcm::new(&clip.sounds, base),
+            mic: CursorPcm::new(&clip.mic, base),
         }
     }
 
     fn planar(&mut self, offset: i64, clip_end: i64, block: &mut [f32; 2 * BLOCK]) {
         block.fill(0.0);
-        // The final WASAPI packet can cross the end of the replay. Some
-        // decoders play the full AAC block despite the shorter MP4 duration.
-        // Only silence may enter the encoder after the last selected sample.
+        // Only silence may enter AAC after the last selected sample.
         let end = (offset + BLOCK as i64).min(clip_end);
+        let sample = |lo, hi| i16::from_le_bytes([lo, hi]) as f32 / 32768.0;
+        self.playback
+            .read::<PCM_FRAME>(offset, end, |out, [l, h, r, s]| {
+                block[out] = sample(l, h);
+                block[BLOCK + out] = sample(r, s);
+            });
+        self.mic.read::<MIC_FRAME>(offset, end, |out, [lo, hi]| {
+            let voice = sample(lo, hi);
+            block[out] = mix(block[out], voice);
+            block[BLOCK + out] = mix(block[BLOCK + out], voice);
+        });
+    }
+}
+
+// Leave either source unchanged on its own and add at unity gain through
+// normal levels. Roll simultaneous peaks off smoothly before full scale.
+fn mix(playback: f32, voice: f32) -> f32 {
+    let sum = playback + voice;
+    let knee = 0.875_f32.max(playback.abs()).max(voice.abs());
+    let excess = sum.abs() - knee;
+    if excess <= 0.0 {
+        sum
+    } else {
+        let headroom = 1.0 - knee;
+        (knee + headroom * excess / (headroom + excess)).copysign(sum)
+    }
+}
+
+struct CursorPcm<'a> {
+    packets: &'a [Arc<Sound>],
+    base: u64,
+    previous_end: Option<i64>,
+}
+
+impl<'a> CursorPcm<'a> {
+    fn new(packets: &'a [Arc<Sound>], base: u64) -> Self {
+        Self {
+            packets,
+            base,
+            previous_end: None,
+        }
+    }
+
+    fn read<const FRAME: usize>(
+        &mut self,
+        offset: i64,
+        end: i64,
+        mut put: impl FnMut(usize, [u8; FRAME]),
+    ) {
         while let Some((sound, rest)) = self.packets.split_first() {
             let delta = i128::from(sound.pts) - i128::from(self.base);
-            let measured = (delta * i128::from(SAMPLE_RATE) / i128::from(SECOND)) as i64;
+            let measured = ((delta * i128::from(SAMPLE_RATE)
+                + delta.signum() * i128::from(SECOND / 2))
+                / i128::from(SECOND)) as i64;
             let start = self
                 .previous_end
                 .filter(|p| p.abs_diff(measured) <= AUDIO_JITTER_FRAMES as u64)
@@ -252,19 +300,18 @@ impl<'a> Pcm<'a> {
             if start >= end {
                 break;
             }
-            let bytes = &sound.pcm;
-            let limit = start + (bytes.len() / PCM_FRAME) as i64;
-            for t in offset.max(start)..end.min(limit) {
-                let i = (t - start) as usize * PCM_FRAME;
-                let out = (t - offset) as usize;
-                block[out] = i16::from_le_bytes([bytes[i], bytes[i + 1]]) as f32 / 32768.0;
-                block[BLOCK + out] =
-                    i16::from_le_bytes([bytes[i + 2], bytes[i + 3]]) as f32 / 32768.0;
+            let frames = sound.pcm.as_chunks::<FRAME>().0;
+            let limit = start + frames.len() as i64;
+            // A device reset may produce overlapping packets. Never mix the
+            // same source into an output sample twice.
+            let first = offset.max(start).max(self.previous_end.unwrap_or(start));
+            for t in first..end.min(limit) {
+                put((t - offset) as usize, frames[(t - start) as usize]);
             }
             if limit > end {
                 break;
             }
-            self.previous_end = Some(limit);
+            self.previous_end = Some(limit.max(self.previous_end.unwrap_or(limit)));
             self.packets = rest;
         }
     }

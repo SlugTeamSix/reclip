@@ -18,7 +18,6 @@ const BIN: &str = if cfg!(windows) {
 
 pub struct Deletion {
     clip: Clip,
-    library: bool,
     phase: Phase,
     _preflight: gpui::Task<()>,
 }
@@ -97,7 +96,6 @@ impl Gallery {
         });
         self.deletion = Some(Deletion {
             clip,
-            library: self.panel == Some(Panel::Library),
             phase: Phase::Checking,
             _preflight: preflight,
         });
@@ -232,15 +230,6 @@ impl Gallery {
             )
     }
 
-    /// Escape and a click outside return to the screen that asked. After the
-    /// operation starts there is no safe cancel point in the Windows shell.
-    pub fn cancel_delete(&mut self) -> Option<Panel> {
-        self.deletion
-            .take()
-            .filter(|d| d.library)
-            .map(|_| Panel::Library)
-    }
-
     fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(request) = &mut self.deletion else {
             return;
@@ -317,11 +306,10 @@ impl Gallery {
             Ok(()) => {
                 if let Some(row) = self.clips.iter().position(|c| *c == request.clip) {
                     self.clips.remove(row);
+                    self.browse.cursor = None;
+                    self.drafts.retain(|(clip, _)| *clip != request.clip);
                     if current {
-                        self.select(
-                            self.clips.len().checked_sub(1).map(|last| row.min(last)),
-                            cx,
-                        );
+                        self.select(None, cx);
                     }
                 }
                 self.show(format!("Clip moved to the {BIN}"), None, false, cx);
@@ -339,11 +327,8 @@ impl Gallery {
                 return;
             }
         }
-        let panel = (request.library && !self.clips.is_empty()).then_some(Panel::Library);
-        self.change_panel(panel, window, cx);
-        if panel.is_none() {
-            self.scan(cx);
-        }
+        self.change_panel(None, window, cx);
+        self.scan(cx);
     }
 
     pub fn deletion_target(&self) -> Option<&Clip> {

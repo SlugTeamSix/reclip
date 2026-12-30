@@ -13,6 +13,7 @@ pub const MIN_SECONDS: u32 = 20;
 pub const MAX_SECONDS: u32 = 120;
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const PCM_FRAME: usize = 4; // interleaved stereo, signed 16-bit little endian
+pub const MIC_FRAME: usize = 2; // mono, signed 16-bit little endian
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -23,19 +24,28 @@ pub struct Settings {
     pub games: Vec<String>,
     pub quality: Quality,
     pub audio: Audio,
+    pub microphone: bool,
     pub save_key: SaveKey,
     pub hide_capture_border: bool,
     pub update_reminders: bool,
 }
 
 impl Settings {
+    /// Preserve the promise of silent recording for existing Audio Off profiles.
+    pub fn mic_enabled(&self) -> bool {
+        self.microphone && self.audio != Audio::Off
+    }
+
     /// Nominal payload of the unsaved replay. The extra keyframe and any GPU
     /// surfaces, encoder allocations and saves in progress are separate.
     pub fn replay_bytes(&self, seconds: u32) -> u64 {
         let (_, _, video_bps) = self.quality.parameters();
         let pcm = match self.audio {
             Audio::Off => 0,
-            _ => u64::from(SAMPLE_RATE) * PCM_FRAME as u64,
+            _ => {
+                u64::from(SAMPLE_RATE)
+                    * (PCM_FRAME + usize::from(self.microphone) * MIC_FRAME) as u64
+            }
         };
         (u64::from(video_bps / 8) + pcm) * u64::from(seconds)
     }
@@ -61,6 +71,7 @@ impl Default for Settings {
                 .collect(),
             quality: Quality::Balanced,
             audio: Audio::Game,
+            microphone: true,
             save_key: SaveKey::F8,
             hide_capture_border: false,
             update_reminders: true,
@@ -228,7 +239,18 @@ pub enum BorderStatus {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MicStatus {
+    #[default]
+    Inactive,
+    Starting,
+    Live,
+    Unavailable(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
+    #[serde(default)]
+    pub microphone: MicStatus,
     #[serde(default)]
     pub updates: updates::UpdateInfo,
     #[serde(default)]
@@ -277,6 +299,7 @@ pub enum Command {
     SetAuto(bool),
     SetBuffer(u32),
     SetAudio(Audio),
+    SetMicrophone(bool),
     SetSaveKey(SaveKey),
     SetHideCaptureBorder(bool),
     SetUpdateReminders(bool),
@@ -342,11 +365,17 @@ mod tests {
     #[test]
     fn replay_estimate_includes_live_length_and_uncompressed_audio() {
         let mut settings = Settings::default();
+        assert!(settings.mic_enabled());
+        assert_eq!(settings.replay_bytes(settings.buffer_seconds), 53_640_000);
+        settings.microphone = false;
+        assert!(!settings.mic_enabled());
         assert_eq!(settings.replay_bytes(settings.buffer_seconds), 50_760_000);
         settings.quality = Quality::High;
         settings.audio = Audio::System;
         assert_eq!(settings.replay_bytes(120), 323_040_000);
+        settings.microphone = true;
         settings.audio = Audio::Off;
+        assert!(!settings.mic_enabled());
         assert_eq!(settings.replay_bytes(120), 300_000_000);
         settings.quality = Quality::Performance;
         assert_eq!(settings.replay_bytes(20), 12_500_000);

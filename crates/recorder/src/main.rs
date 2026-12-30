@@ -32,6 +32,11 @@ enum Input {
     UpdateChecked(u64, updates::Outcome),
     BorderChanged(u64, bool, bool),
     Audio(u64, Option<String>),
+    Microphone(
+        u64,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        reclip_core::MicStatus,
+    ),
     Ended(u64, Result<()>),
     Saved(Result<PathBuf>),
 }
@@ -54,7 +59,7 @@ fn run() -> Result<()> {
             platform::require_media()?;
         }
         if test {
-            return check::run();
+            return check::run(args.iter().any(|arg| arg == "--with-mic"));
         }
     }
     let background = args.iter().any(|a| a == "--tray");

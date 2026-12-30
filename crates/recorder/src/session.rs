@@ -1,11 +1,12 @@
 use crate::{
     Input, platform,
+    platform::AudioSource,
     replay::{Picture, Replay},
     selection,
 };
 use anyhow::{Result, anyhow};
 use parking_lot::Mutex;
-use reclip_core::{Audio, GameWindow, Quality, Settings, State};
+use reclip_core::{Audio, GameWindow, MicStatus, Quality, Settings, State};
 use reclip_video::{CaptureBorder, EncoderSettings, Event, Target};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
@@ -26,6 +27,7 @@ pub struct Session {
     audio: Audio,
     stop: Arc<AtomicBool>,
     video: Option<JoinHandle<()>>,
+    mic_stop: Option<Arc<AtomicBool>>,
 }
 
 impl Session {
@@ -90,12 +92,13 @@ impl Session {
                                 fps,
                             };
                             let _ = control.send(Input::Started(id, state));
-                            if !audio_started && scope != Audio::Off {
+                            if !audio_started
+                                && let Some(source) = AudioSource::playback(scope, target.pid)
+                            {
                                 audio_started = true;
                                 if let Err(e) = start_audio(
                                     id,
-                                    target.pid,
-                                    scope,
+                                    source,
                                     cancelled.clone(),
                                     Arc::downgrade(&ring),
                                     control.clone(),
@@ -134,11 +137,49 @@ impl Session {
             audio: scope,
             stop,
             video: Some(video),
+            mic_stop: None,
         })
+    }
+
+    // Only called after the video session starts. Repeated Started events
+    // (e.g. a window resize) must not start a second copy of the microphone.
+    pub fn set_microphone(&mut self, enabled: bool, tx: &Sender<Input>) -> Option<MicStatus> {
+        if !enabled {
+            if let Some(stop) = self.mic_stop.take() {
+                stop.store(true, Ordering::Release);
+                self.replay.lock().clear_mic();
+            }
+            return Some(MicStatus::Inactive);
+        }
+        if self.mic_stop.is_some() || self.stop.load(Ordering::Acquire) {
+            return None;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let result = start_audio(
+            self.id,
+            AudioSource::Microphone,
+            stop.clone(),
+            Arc::downgrade(&self.replay),
+            tx.clone(),
+        );
+        self.mic_stop = Some(stop);
+        Some(match result {
+            Ok(()) => MicStatus::Starting,
+            Err(error) => MicStatus::Unavailable(format!("Mic unavailable · {error}")),
+        })
+    }
+
+    pub fn current_mic(&self, stop: &Arc<AtomicBool>) -> bool {
+        self.mic_stop
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, stop))
     }
 
     pub fn cancel(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(stop) = self.mic_stop.take() {
+            stop.store(true, Ordering::Release);
+        }
     }
 
     pub fn finished(&self) -> bool {
@@ -161,30 +202,52 @@ impl Drop for Session {
 
 fn start_audio(
     id: u64,
-    pid: u32,
-    scope: Audio,
+    source: AudioSource,
     stop: Arc<AtomicBool>,
     replay: Weak<Mutex<Replay>>,
     tx: Sender<Input>,
 ) -> Result<()> {
+    let mic = source == AudioSource::Microphone;
     thread::Builder::new()
-        .name("loopback".into())
+        .name(if mic { "microphone" } else { "loopback" }.into())
         .spawn(move || {
-            let mut failures = 0;
+            let report = |error: Option<String>| {
+                let message = match source {
+                    AudioSource::Microphone => Input::Microphone(
+                        id,
+                        stop.clone(),
+                        error.map_or(MicStatus::Live, MicStatus::Unavailable),
+                    ),
+                    _ => Input::Audio(id, error),
+                };
+                let _ = tx.send(message);
+            };
+            let mut failures = 0_u32;
             while !stop.load(Ordering::Acquire) {
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    platform::capture_audio(pid, scope, &stop, |sound| {
-                        // Device activation and waits can outlive this session.
-                        // Never pin its entire video history on the audio thread.
-                        let Some(replay) = replay.upgrade() else {
-                            return;
-                        };
-                        if failures > 0 {
-                            let _ = tx.send(Input::Audio(id, None));
+                    platform::capture_audio(
+                        source,
+                        &stop,
+                        || report(None),
+                        |sound| {
+                            // Device activation and waits can outlive this session.
+                            // Never pin its entire video history on the audio thread.
+                            let Some(replay) = replay.upgrade() else {
+                                return;
+                            };
                             failures = 0;
-                        }
-                        replay.lock().push_sound(sound);
-                    })
+                            // Serialize the final cancellation check with clear_mic.
+                            // Even a pending callback cannot restore muted audio.
+                            let mut replay = replay.lock();
+                            if !stop.load(Ordering::Acquire) {
+                                if mic {
+                                    replay.push_mic(sound);
+                                } else {
+                                    replay.push_sound(sound);
+                                }
+                            }
+                        },
+                    )
                 }))
                 .unwrap_or_else(|_| Err(anyhow!("Audio capture stopped unexpectedly")));
                 if stop.load(Ordering::Acquire) {
@@ -193,13 +256,23 @@ fn start_audio(
                 let Err(error) = result else {
                     break;
                 };
-                failures += 1;
-                let _ = tx.send(Input::Audio(id, Some(format!("No audio · {error}"))));
-                if failures >= 3 {
+                failures = failures.saturating_add(1);
+                let issue = match source {
+                    AudioSource::Game(_) => "Game audio unavailable",
+                    AudioSource::System => "App audio unavailable",
+                    AudioSource::Microphone => {
+                        "Mic unavailable. Check your Windows input device and microphone access"
+                    }
+                };
+                report(Some(format!("{issue} · {error}")));
+                if !mic && failures >= 3 {
                     break;
                 }
-                // Give an unplugged/replaced output endpoint time to settle.
-                for _ in 0..20 {
+                // An absent mic or a denied permission can recover mid-game.
+                // Back off after two quick retries. Reopening it must not
+                // require toggling mute and erasing the earlier conversation.
+                let delay = if failures >= 3 { 150 } else { 20 };
+                for _ in 0..delay {
                     if stop.load(Ordering::Acquire) {
                         return;
                     }

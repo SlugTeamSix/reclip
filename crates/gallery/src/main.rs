@@ -6,6 +6,7 @@ mod clips;
 mod delete;
 mod editor;
 mod export;
+mod grid;
 mod panels;
 mod presets;
 mod sliders;
@@ -16,11 +17,7 @@ mod updates;
 mod views;
 mod workers;
 
-use std::{
-    ops::Range,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{ops::Range, path::PathBuf, time::Duration};
 
 use async_channel::{Receiver, Sender};
 use gpui::{
@@ -40,7 +37,6 @@ use workers::{Previews, Request};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel {
-    Library,
     Recorder,
     Games,
     Windows,
@@ -72,6 +68,8 @@ struct Gallery {
     commands: Sender<Command>,
     clips: Vec<Clip>,
     library: ClipList,
+    browse: grid::Browse,
+    drafts: Vec<(Clip, editor::Draft)>,
     sidebar: ClipList,
     games_scroll: UniformListScrollHandle,
     windows_scroll: UniformListScrollHandle,
@@ -176,6 +174,8 @@ impl Gallery {
             commands,
             clips: vec![],
             library: ClipList::default(),
+            browse: grid::Browse::default(),
+            drafts: vec![],
             sidebar: ClipList::default(),
             games_scroll: UniformListScrollHandle::new(),
             windows_scroll: UniformListScrollHandle::new(),
@@ -228,7 +228,10 @@ impl Gallery {
             self.sidebar = ClipList::default();
             self.library = ClipList::default();
             self.clips.clear();
+            self.browse.cursor = None;
+            self.browse.return_to = None;
             self.select(None, cx);
+            self.drafts.clear();
         }
         if folder_changed || saved {
             self.scan(cx);
@@ -286,17 +289,12 @@ impl Gallery {
         cx.notify();
     }
 
-    fn change_panel(
-        &mut self,
-        mut panel: Option<Panel>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn change_panel(&mut self, panel: Option<Panel>, window: &mut Window, cx: &mut Context<Self>) {
         if self.deleting() {
             return;
         }
         if self.panel == Some(Panel::Delete) && self.deletion.is_some() {
-            panel = self.cancel_delete();
+            self.deletion = None;
         }
         if panel.is_some() {
             self.pause_playback();
@@ -314,12 +312,9 @@ impl Gallery {
             self.send(Command::WatchWindows(picker), cx);
         }
         self.panel = panel;
-        self.library.rows = 0..0;
         self.request_previews(cx);
-        match panel {
-            Some(Panel::Library) => self.scan(cx),
-            Some(Panel::Export) => self.check_encoders(cx),
-            _ => {}
+        if panel == Some(Panel::Export) {
+            self.check_encoders(cx);
         }
         cx.notify();
     }
@@ -336,9 +331,11 @@ impl Gallery {
         cx.notify();
         // Use an independent process so closing the gallery won't interrupt
         // the file write. It must not inherit the gallery's control pipes.
-        let task = cx.background_executor().spawn(async {
+        let with_mic = self.snapshot.settings.mic_enabled();
+        let task = cx.background_executor().spawn(async move {
             recorder_command()?
                 .arg("--check")
+                .args(with_mic.then_some("--with-mic"))
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -363,6 +360,11 @@ impl Gallery {
             });
         })
         .detach();
+    }
+
+    fn refresh_clips(&mut self, cx: &mut Context<Self>) {
+        self.previews.retry_failed();
+        self.scan(cx);
     }
 
     fn scan(&mut self, cx: &mut Context<Self>) {
@@ -391,13 +393,18 @@ impl Gallery {
                     return;
                 }
                 match result {
-                    Ok(clips) => {
+                    Ok(mut clips) => {
                         app.library_error = None;
-                        // Saving or refreshing must not interrupt an unsaved trim.
-                        let current = app.editor.as_ref().map(|e| &e.clip);
-                        let index = current
-                            .and_then(|c| clips.iter().position(|item| item == c))
-                            .or_else(|| (!clips.is_empty()).then_some(0));
+                        if app.browse.oldest_first {
+                            clips.reverse();
+                        }
+                        // New saves may move every tile by one. Keep an open
+                        // editor or keyboard cursor attached to the same file.
+                        let locate = |clip: &Clip| clips.iter().position(|c| c == clip);
+                        let index = app.editor.as_ref().and_then(|e| locate(&e.clip));
+                        app.browse.cursor = app.browse.cursor
+                            .and_then(|i| app.clips.get(i)).and_then(locate);
+                        app.drafts.retain(|(clip, _)| clips.contains(clip));
                         app.clips = clips;
                         app.select(index, cx);
                     }
@@ -422,34 +429,64 @@ impl Gallery {
         if next != self.editor.as_ref().map(|e| &e.clip)
             || self.editor.as_ref().is_some_and(|e| e.error.is_some())
         {
-            self.drag = None;
+            if self.drag.is_some() {
+                self.release(cx);
+            }
+            let next = index.and_then(|i| self.clips.get(i));
             if self.panel == Some(Panel::Export) {
                 self.panel = None;
             }
-            if let Some(editor) = self.editor.take()
-                && let Some(image) = editor.frame
-            {
-                cx.drop_image(image, None);
+            if let Some(editor) = self.editor.take() {
+                // Keep edits only. The decoder, frame and playback device
+                // should be released as soon as the viewer closes.
+                if let Some(draft) = editor.draft()
+                    && self.clips.contains(&editor.clip)
+                {
+                    self.drafts.push((editor.clip.clone(), draft));
+                    if self.drafts.len() > 32 {
+                        self.drafts.remove(0);
+                    }
+                }
+                if let Some(image) = editor.frame {
+                    cx.drop_image(image, None);
+                }
             }
-            self.editor = next.map(|clip| Editor::open(clip.clone(), self.volume, self.muted, cx));
+            self.editor = next.map(|clip| {
+                let draft = self
+                    .drafts
+                    .iter()
+                    .position(|(c, _)| c == clip)
+                    .map(|at| self.drafts.remove(at).1);
+                Editor::open(clip.clone(), self.volume, self.muted, draft, cx)
+            });
         }
         self.request_previews(cx);
         cx.notify();
     }
 
-    // A new hotkey save can reorder the gallery between paint and click.
-    fn select_path(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if let Some(index) = self.clips.iter().position(|clip| clip.path == path) {
-            // Keep the highlighted item in view after switching between the
-            // sidebar and expanded library, even for clips far down the list.
+    // A hotkey save can reorder the gallery between paint and click.
+    fn open_clip(&mut self, target: &Clip, cx: &mut Context<Self>) {
+        if let Some(index) = self.clips.iter().position(|clip| clip == target) {
             self.sidebar
                 .scroll
                 .scroll_to_item(index, ScrollStrategy::Nearest);
-            self.library
-                .scroll
-                .scroll_to_item(index, ScrollStrategy::Nearest);
+            self.browse.cursor = None;
             self.select(Some(index), cx);
+            if let Some(editor) = &mut self.editor {
+                editor.play_on_open();
+            }
         }
+    }
+
+    fn show_library(&mut self, cx: &mut Context<Self>) {
+        if self.panel.is_some() {
+            return;
+        }
+        if let Some(editor) = &self.editor {
+            self.browse.return_to = Some(editor.clip.clone());
+            self.select(None, cx);
+        }
+        self.scan(cx);
     }
 
     fn request_previews(&mut self, cx: &mut Context<Self>) {
@@ -459,9 +496,7 @@ impl Gallery {
         {
             requests.push(Request::Strip(editor.clip.clone(), editor.trim.duration));
         }
-        // The expanded library and the sidebar can both be mounted. Only
-        // switch to the library once layout has measured its first real range.
-        let visible = if self.panel == Some(Panel::Library) && !self.library.rows.is_empty() {
+        let visible = if self.editor.is_none() {
             self.library.rows.clone()
         } else if self.sidebar_visible {
             self.sidebar.rows.clone()
@@ -469,6 +504,19 @@ impl Gallery {
             0..0
         };
         requests.extend(visible.filter_map(|i| self.clips.get(i).cloned().map(Request::Card)));
+        // Keep the last screen of thumbnails warm during editing. Never
+        // schedule new background work for tiles that are no longer visible.
+        if self.editor.is_some() {
+            for clip in self.library.rows.clone().filter_map(|i| self.clips.get(i)) {
+                if self.previews.card(clip).is_some()
+                    && !requests
+                        .iter()
+                        .any(|r| matches!(r, Request::Card(c) if c == clip))
+                {
+                    requests.push(Request::Card(clip.clone()));
+                }
+            }
+        }
         if let Some(target) = self.deletion_target() {
             requests.retain(|r| r.clip() != target);
         }

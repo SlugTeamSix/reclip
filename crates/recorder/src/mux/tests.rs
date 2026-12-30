@@ -11,14 +11,94 @@ fn pcm_packet(pts: u64, count: usize, amplitude: i16) -> Sound {
     Sound { pts, pcm }
 }
 
-fn marker(pts: u64) -> Sound {
-    let mut sound = pcm_packet(pts, 480, 0);
-    for (i, frame) in sound.pcm.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let v = ((std::f32::consts::TAU * i as f32 / 48.0).sin() * 13000.0) as i16;
-        frame[..2].copy_from_slice(&v.to_le_bytes());
-        frame[2..].copy_from_slice(&v.to_le_bytes());
+fn mic_packet(pts: u64, count: usize, amplitude: i16) -> Sound {
+    Sound {
+        pts,
+        pcm: amplitude.to_le_bytes().repeat(count),
     }
-    sound
+}
+
+fn tone(pts: u64, hz: f32, channels: usize) -> Sound {
+    let mut pcm = Vec::with_capacity(480 * channels * 2);
+    for i in 0..480 {
+        let phase = std::f32::consts::TAU * i as f32 * hz / SAMPLE_RATE as f32;
+        let sample = (phase.sin() * 13000.0) as i16;
+        for _ in 0..channels {
+            pcm.extend_from_slice(&sample.to_le_bytes());
+        }
+    }
+    Sound { pts, pcm }
+}
+
+fn marker(pts: u64) -> Sound {
+    tone(pts, 1000.0, 2)
+}
+
+#[test]
+fn fractional_qpc_ticks_do_not_pull_in_the_previous_mic_sample() {
+    let base = SECOND;
+    let tick = SECOND / u64::from(SAMPLE_RATE);
+    let mut clip = timed_clip(3);
+    clip.sounds = vec![Arc::new(pcm_packet(base + tick, 1, 8192))];
+    clip.mic = vec![Arc::new(Sound {
+        pts: base - tick,
+        pcm: [-8192_i16, 4096, 0]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect(),
+    })];
+    let mut block = [0.0; BLOCK * 2];
+    Pcm::new(&clip, base).planar(0, 3, &mut block);
+    assert_eq!(&block[..3], &[0.125, 0.25, 0.0]);
+    assert_eq!(&block[BLOCK..BLOCK + 3], &[0.125, -0.25, 0.0]);
+}
+
+#[test]
+fn microphone_follows_its_own_clock_without_doubling_overlaps() {
+    let base = SECOND * 12_345;
+    let ms = SECOND / 1000;
+    let mut clip = timed_clip(1536);
+    clip.sounds = vec![Arc::new(pcm_packet(base + 3 * ms, 480, 8192))];
+    let mut leading = mic_packet(base - 5 * ms, 480, 4096);
+    leading.pcm[..240 * MIC_FRAME].fill(0);
+    clip.mic = vec![
+        Arc::new(leading),
+        // A millisecond of device jitter. Snap to the mic at 5 ms.
+        Arc::new(mic_packet(base + 6 * ms, 720, 8192)),
+        // A 3 ms overlap. Use only the part from 20 to 27 ms.
+        Arc::new(mic_packet(base + 17 * ms, 480, 16384)),
+        Arc::new(mic_packet(base + 30 * ms, 480, 4096)),
+    ];
+    let mut pcm = Pcm::new(&clip, base);
+    let mut block = [0.0; BLOCK * 2];
+    for offset in [0, BLOCK] {
+        pcm.planar(offset as i64, 1536, &mut block);
+        for i in 0..BLOCK {
+            let t = offset + i;
+            let voice = match t {
+                0..240 | 1440..1536 => 0.125,
+                240..960 => 0.25,
+                960..1296 => 0.5,
+                _ => 0.0,
+            };
+            let game = if (144..624).contains(&t) { 0.25 } else { 0.0 };
+            assert_eq!(block[i], voice + game, "left sample {t}");
+            assert_eq!(block[BLOCK + i], voice - game, "right sample {t}");
+        }
+    }
+}
+
+#[test]
+fn mixing_preserves_solo_levels_and_limits_simultaneous_peaks() {
+    for s in [-1.0, -0.99, -0.5, 0.0, 0.5, 0.99, 1.0] {
+        assert_eq!(mix(s, 0.0), s);
+        assert_eq!(mix(0.0, s), s);
+        assert_eq!(mix(s, -s), 0.0);
+        let peak = mix(s, s);
+        assert_eq!(peak.signum(), s.signum());
+        assert!((s.abs()..=1.0).contains(&peak.abs()));
+    }
+    assert!((0.875..1.0).contains(&mix(0.5, 0.5)));
 }
 
 #[test]
@@ -33,6 +113,7 @@ fn sync_handles_leading_audio_jitter_and_silence() {
         width: 1920,
         height: 1080,
         trim_lead_ms: 0,
+        mic: vec![],
         pictures: vec![],
         sounds,
     };
@@ -55,6 +136,7 @@ fn a_packet_spanning_three_blocks_preserves_the_next_jitter_correction() {
         width: 1280,
         height: 720,
         trim_lead_ms: 0,
+        mic: vec![],
         pictures: vec![],
         sounds: vec![
             Arc::new(pcm_packet(base, 2 * BLOCK + 16, 8192)),
@@ -107,6 +189,7 @@ fn timed_clip(end: u64) -> Clip {
         width: 1280,
         height: 720,
         trim_lead_ms: 0,
+        mic: vec![],
         pictures,
         sounds,
     }
@@ -120,6 +203,9 @@ fn final_aac_padding_cannot_contain_samples_outside_the_replay() {
             let mut sound = pcm_packet(0, end as usize, 8192);
             sound.pcm.extend(pcm_packet(0, BLOCK, tail).pcm);
             clip.sounds = vec![Arc::new(sound)];
+            let mut voice = mic_packet(0, end as usize, 4096);
+            voice.pcm.extend(mic_packet(0, BLOCK, tail).pcm);
+            clip.mic = vec![Arc::new(voice)];
             let mut stream = Cursor::new(Vec::new());
             mux(&clip, &mut stream).unwrap();
             stream.into_inner()
@@ -184,6 +270,7 @@ fn corrupt_input_never_publishes_a_partial_file() {
         width: 1920,
         height: 1080,
         trim_lead_ms: 0,
+        mic: vec![],
         pictures: vec![Arc::new(Picture {
             pts: 0,
             duration: 333_333,
@@ -259,6 +346,96 @@ fn encoded_frames(source: &str, key_interval: u32) -> Vec<Vec<u8>> {
         frame.extend_from_slice(unit);
     }
     frames
+}
+
+// Check each tone separately on each side of a real decoded stereo mix.
+// Measuring both phases makes this insensitive to the encoder's delay.
+fn assert_tones(path: &Path, checks: &[(usize, bool, bool)]) {
+    let samples = decode_audio(path, 2);
+    let frames = samples.as_chunks::<2>().0;
+    for &(ms, mic, game) in checks {
+        let window = &frames[ms * 48..(ms + 100) * 48];
+        for (hz, present) in [(500, mic), (1000, game)] {
+            let expected = if present { 5000.0..20000.0 } else { 0.0..200.0 };
+            for channel in 0..2 {
+                let mut a = 0.0;
+                let mut b = 0.0;
+                for (i, frame) in window.iter().enumerate() {
+                    let v = f32::from(frame[channel]);
+                    let phase = std::f32::consts::TAU * (i * hz) as f32 / SAMPLE_RATE as f32;
+                    let (sin, cos) = phase.sin_cos();
+                    a += v * sin;
+                    b += v * cos;
+                }
+                let level = a.hypot(b) * 2.0 / window.len() as f32;
+                assert!(
+                    expected.contains(&level),
+                    "{path:?}, {ms} ms, channel {channel}, {hz} Hz, level {level}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires ffmpeg with libx264 and ffprobe on PATH"]
+fn mic_only_and_mixed_replays_share_one_stereo_track_through_trim() {
+    use reclip_media::{ExportOptions, Quality, export, probe};
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut replay = Replay::new(30);
+    replay.start(320, 180);
+    let base = 123_456 * SECOND;
+    for (n, data) in encoded_frames(TEST_VIDEO, 30).into_iter().enumerate() {
+        let key = nal_units(&data).any(|nal| nal[0] & 31 == 5);
+        replay.push_picture(Picture {
+            pts: base + n as u64 * SECOND / 30,
+            duration: SECOND / 30,
+            key,
+            data,
+        });
+    }
+    // 500 Hz mic from 250 to 1450 ms, 1 kHz playback from 600 to 1850 ms.
+    for n in 25..145 {
+        replay.push_mic(tone(base + n * SECOND / 100, 500.0, 1));
+    }
+    let solo = replay.snapshot().unwrap();
+    for n in 60..185 {
+        replay.push_sound(marker(base + n * SECOND / 100));
+    }
+    let mixed = replay.snapshot().unwrap();
+    for (clip, game) in [(solo, false), (mixed, true)] {
+        let path = save(clip, temp.path(), "test", Local::now()).unwrap();
+        let file = fs::File::open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        let mp4 = mp4::Mp4Reader::read_header(file, len).unwrap();
+        assert_eq!(mp4.tracks().len(), 2);
+        assert_eq!(
+            mp4.tracks()[&2].channel_config().unwrap(),
+            mp4::ChannelConfig::Stereo
+        );
+        assert_tones(
+            &path,
+            &[
+                (50, false, false),
+                (350, true, false),
+                (900, true, game),
+                (1600, false, game),
+            ],
+        );
+        if game {
+            let mut options = ExportOptions::from(Quality::Compact);
+            let trim = export(&path, temp.path(), 300, 1800, options, |_| {}).unwrap();
+            assert_eq!(probe(&trim).unwrap().audio_tracks, 1);
+            assert_tones(
+                &trim,
+                &[(100, true, false), (600, true, true), (1300, false, true)],
+            );
+            options.remove_audio = true;
+            let silent = export(&path, temp.path(), 300, 1800, options, |_| {}).unwrap();
+            assert!(!probe(&silent).unwrap().has_audio());
+        }
+    }
 }
 
 #[test]
@@ -509,21 +686,37 @@ fn mp4_roundtrip() {
     assert!(peak(10_100) < 100 && peak(10_600) > 8000 && peak(19_750) > 8000);
 }
 
-fn audio_peaks(path: &Path) -> impl Fn(usize) -> u16 {
+fn decode_audio(path: &Path, channels: u32) -> Vec<i16> {
     let raw = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
+        .args(["-v", "error", "-xerror", "-i"])
         .arg(path)
-        .args(["-vn", "-ac", "1", "-f", "s16le", "-"])
+        .args([
+            "-vn",
+            "-ar",
+            "48000",
+            "-ac",
+            &channels.to_string(),
+            "-f",
+            "s16le",
+            "-",
+        ])
         .output()
         .unwrap();
-    assert!(raw.status.success());
-    let samples: Vec<i16> = raw
-        .stdout
+    assert!(
+        raw.status.success(),
+        "{}",
+        String::from_utf8_lossy(&raw.stderr)
+    );
+    raw.stdout
         .as_chunks::<2>()
         .0
         .iter()
-        .map(|b| i16::from_le_bytes([b[0], b[1]]))
-        .collect();
+        .map(|&b| i16::from_le_bytes(b))
+        .collect()
+}
+
+fn audio_peaks(path: &Path) -> impl Fn(usize) -> u16 {
+    let samples = decode_audio(path, 1);
     move |ms: usize| {
         samples[ms * 48..(ms + 100) * 48]
             .iter()

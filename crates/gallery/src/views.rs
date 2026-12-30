@@ -264,7 +264,7 @@ impl Gallery {
                                     .on_click(cx.listener(
                                         |app, _, w, cx| {
                                             if app.library_error.is_some() {
-                                                app.scan(cx);
+                                                app.refresh_clips(cx);
                                             } else {
                                                 app.change_panel(Some(Panel::Games), w, cx);
                                             }
@@ -421,6 +421,7 @@ impl Gallery {
         }
         let arrows = self.panel == Some(Panel::Export) && matches!(key, "up" | "down");
         if key == "tab" || arrows {
+            self.browse.cursor = None;
             if (key == "tab" && mods.shift) || key == "up" {
                 window.focus_prev(cx);
             } else {
@@ -435,14 +436,17 @@ impl Gallery {
                 self.change_panel(None, window, cx);
             } else {
                 self.toast = None;
+                if self.editor.is_some() {
+                    self.show_library(cx);
+                } else {
+                    self.browse.cursor = None;
+                }
                 window.focus(&self.focus, cx);
                 cx.notify();
             }
         } else if let Some(panel) = self.panel {
             match (key, panel) {
-                ("f5", Panel::Library) => self.scan(cx),
                 ("f5", Panel::Windows) => self.send(Command::Refresh, cx),
-                ("o", Panel::Library) if mods.control => self.open_folder(None, cx),
                 _ => return,
             }
         } else if mods.control {
@@ -451,7 +455,7 @@ impl Gallery {
             }
             match key {
                 "," => self.change_panel(Some(Panel::Recorder), window, cx),
-                "l" => self.change_panel(Some(Panel::Library), window, cx),
+                "l" => self.show_library(cx),
                 "o" => self.open_folder(None, cx),
                 "e" => self.export(mods.shift, cx),
                 "z" if mods.shift => self.edit(Edit::Redo, cx),
@@ -459,6 +463,11 @@ impl Gallery {
                 "y" => self.edit(Edit::Redo, cx),
                 _ => return,
             }
+        } else if self.editor.is_none()
+            && !self.clips.is_empty()
+            && self.browse_key(key, event.is_held, mods.shift, window, cx)
+        {
+            // The library consumed the key.
         } else {
             if event.is_held {
                 if key == "space" {
@@ -474,8 +483,8 @@ impl Gallery {
                     }
                 }
                 "f1" => self.change_panel(Some(Panel::Shortcuts), window, cx),
-                "f5" => self.scan(cx),
-                "space" => self.edit(Edit::Play, cx),
+                "f5" => self.refresh_clips(cx),
+                "space" if self.editor.is_some() => self.edit(Edit::Play, cx),
                 "i" => self.edit(Edit::Mark(Marker::In), cx),
                 "o" => self.edit(Edit::Mark(Marker::Out), cx),
                 "home" => self.edit(Edit::Start, cx),
@@ -507,7 +516,7 @@ impl Render for Gallery {
         }
         let mut content = column().relative().flex_1().min_h(px(0.));
         if let Some(message) = self.warning()
-            && (self.library_error.is_none() || self.editor.is_some())
+            && (self.library_error.is_none() || !self.clips.is_empty())
         {
             content = content.child(self.banner(message, cx));
         } else if let Some(release) = self.snapshot.update_reminder() {
@@ -515,7 +524,8 @@ impl Render for Gallery {
         }
         content = match &self.editor {
             Some(editor) => content.child(self.clips_view(editor, sidebar, compact, cx)),
-            None => content.child(self.empty(compact, cx)),
+            None if self.clips.is_empty() => content.child(self.empty(compact, cx)),
+            None => content.child(self.collection(width, cx)),
         };
         // Keep the active job reachable even if a rescan, a folder change
         // or a preview error removes the timeline.

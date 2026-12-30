@@ -2,7 +2,9 @@ use gpui::{
     Context, Div, ElementId, FontWeight, PathPromptOptions, Role, Toggled, div, prelude::*, px,
     relative, rgb, rgba, uniform_list,
 };
-use reclip_core::{Audio, Command, GameWindow, MAX_SECONDS, MIN_SECONDS, Quality, SaveKey, State};
+use reclip_core::{
+    Audio, Command, GameWindow, MAX_SECONDS, MIN_SECONDS, MicStatus, Quality, SaveKey, State,
+};
 
 use crate::{
     Gallery, Panel,
@@ -14,10 +16,15 @@ impl Gallery {
     pub fn quick_recorder(&self, compact: bool, cx: &mut Context<Self>) -> Button {
         let settings = &self.snapshot.settings;
         let (height, fps, _) = settings.quality.parameters();
-        let audio = match settings.audio {
-            Audio::Game => "Game only",
+        let source = match settings.audio {
+            Audio::Game => "Game",
             Audio::System => "All apps",
             Audio::Off => "Off",
+        };
+        let audio = match &self.snapshot.microphone {
+            _ if !settings.mic_enabled() => source.to_owned(),
+            MicStatus::Unavailable(_) => format!("{source} · mic unavailable"),
+            _ => format!("{source} + mic"),
         };
         column()
             .id("quick")
@@ -142,9 +149,8 @@ impl Gallery {
     }
 
     pub fn panel_view(&self, panel: Panel, height: f32, cx: &mut Context<Self>) -> Div {
-        let library = panel == Panel::Library;
         let compact = height < 622.;
-        let heading = if library { "Clip library" } else { "Settings" };
+        let heading = "Settings";
         let header = row()
             .flex_shrink_0()
             .gap(px(8.))
@@ -152,25 +158,14 @@ impl Gallery {
             .pr(px(14.))
             .h(px(if compact { 44. } else { 58. }))
             .child(title(heading).text_size(px(20.)))
-            .when(!library && panel != Panel::Updates, |r| {
+            .when(panel != Panel::Updates, |r| {
                 r.child(
                     muted(format!("v{}", reclip_core::VERSION))
                         .text_size(px(12.))
                         .mt(px(4.)),
                 )
             })
-            .when(library, |r| r.child(muted(self.clips.len().to_string())))
             .child(spacer())
-            .when(library, |r| {
-                r.child(
-                    small("open-library", "Open clips folder", Icon::Folder)
-                        .on_click(cx.listener(|app, _, _, cx| app.open_folder(None, cx))),
-                )
-                .child(
-                    small("rescan", "Refresh clips (F5)", Icon::Refresh)
-                        .on_click(cx.listener(|app, _, _, cx| app.scan(cx))),
-                )
-            })
             .child(
                 small("close-panel", "Close (Esc)", Icon::Close)
                     .on_click(cx.listener(|app, _, window, cx| app.change_panel(None, window, cx))),
@@ -217,7 +212,6 @@ impl Gallery {
             Panel::Updates => self.updates_panel(compact, cx).into_any_element(),
             Panel::Games => self.games(cx).into_any_element(),
             Panel::Windows => self.windows(cx).into_any_element(),
-            Panel::Library => self.library(cx).into_any_element(),
             Panel::Export => return self.export_menu(cx),
             Panel::Delete => return self.delete_dialog(cx),
         };
@@ -242,9 +236,10 @@ impl Gallery {
                     .role(Role::Dialog)
                     .aria_label(heading)
                     .occlude()
-                    .w(px(if library { 654. } else { 620. }))
-                    .h(px((height - if compact { 16. } else { 40. })
-                        .clamp(320., if library { 704. } else { 634. })))
+                    .w(px(620.))
+                    .h(px(
+                        (height - if compact { 16. } else { 40. }).clamp(320., 634.)
+                    ))
                     .rounded(px(10.))
                     .bg(rgb(PANEL))
                     .border_1()
@@ -252,7 +247,8 @@ impl Gallery {
                     .shadow_lg()
                     .overflow_hidden()
                     .child(header)
-                    .when(!library, |c| c.child(tabs).child(rule()))
+                    .child(tabs)
+                    .child(rule())
                     .child(body),
             )
     }
@@ -354,12 +350,12 @@ impl Gallery {
                             #[cfg(windows)]
                             ("Export and copy", "Ctrl+Shift+E"),
                             ("Delete clip", "Delete"),
-                            ("Clip library", "Ctrl+L"),
+                            ("Back to clips", "Ctrl+L"),
                             ("Clips folder", "Ctrl+O"),
                             ("Refresh list", "F5"),
                             ("Settings", "Ctrl+,"),
                             ("Shortcuts", "F1"),
-                            ("Close panel", "Esc"),
+                            ("Close panel or player", "Esc"),
                         ],
                     )),
             )
@@ -425,10 +421,10 @@ impl Gallery {
                 .id("audio")
                 .role(Role::RadioGroup)
                 .aria_label("Audio source")
-                .gap(px(22.))
+                .gap(px(if compact { 16. } else { 22. }))
                 .children(
                     [
-                        (Audio::Game, "Game only"),
+                        (Audio::Game, "Game"),
                         (Audio::System, "All apps"),
                         (Audio::Off, "Off"),
                     ]
@@ -478,17 +474,20 @@ impl Gallery {
         );
         #[cfg(windows)]
         let status = status.when(matches!(state.state, State::Idle | State::Paused), |r| {
+            let test = if settings.mic_enabled() { "Test with mic" } else { "Test recording" };
             r.child(
-                action("check-recording", "Test recording", false)
+                action("check-recording", test, false)
                     .h(px(30.))
                     .px(px(11.))
                     .child(if self.checking {
                         "Testing…"
                     } else {
-                        "Test recording"
+                        test
                     })
                     .tooltip(hint(if settings.audio == Audio::Off {
                         "Save a five-second clip of a test window without audio"
+                    } else if settings.mic_enabled() {
+                        "Save five seconds of your voice and a quiet tone. Close the test window to cancel."
                     } else {
                         "Save a five-second clip of a test window with a quiet tone"
                     }))
@@ -524,23 +523,35 @@ impl Gallery {
             matches!(state.state, State::Recording { .. }),
             |r| {
                 r.child(spacer()).child(
-                    muted("Save first. Changing quality or audio clears the replay.")
+                    muted("Changing quality or the audio source clears the replay.")
                         .text_size(px(12.))
                         .text_color(rgb(ALERT)),
                 )
             },
         );
+        let audio_controls = if compact {
+            row()
+                .gap(px(14.))
+                .child(title("Audio"))
+                .child(audio)
+                .child(divider())
+                .child(self.mic_control(true, cx))
+        } else {
+            column()
+                .gap(px(4.))
+                .child(title("Audio source"))
+                .child(audio)
+        };
         let audio_hint = match settings.audio {
             Audio::Game => "Includes the game and any apps it launches.",
             Audio::System => "Includes calls and notifications on your default audio output.",
-            Audio::Off => "Clips will be saved without sound.",
+            Audio::Off => "Clips will be silent. The microphone is also off.",
         };
         let warning = self.warning();
         let gap = match (compact, warning.is_some()) {
-            (true, true) => 3.,
-            (true, false) => 3.,
-            (false, true) => 13.,
-            (false, false) => 18.,
+            (true, _) => 3.,
+            (false, true) => 10.,
+            (false, false) => 14.,
         };
         column()
             .id("options")
@@ -574,9 +585,9 @@ impl Gallery {
                 column()
                     .gap(px(4.))
                     .flex_shrink_0()
-                    .child(title("Audio source"))
-                    .child(audio)
-                    .child(muted(audio_hint).text_size(px(12.))),
+                    .child(audio_controls)
+                    .child(muted(audio_hint).text_size(px(12.)))
+                    .when(!compact, |c| c.child(self.mic_control(false, cx))),
             )
             .when(cfg!(windows), |c| c.child(self.border_control(cx)))
             .child(rule())
@@ -590,6 +601,98 @@ impl Gallery {
                     muted("The gallery shows the new folder. Existing clips stay where they are.")
                         .text_size(px(12.)))
                     }),
+            )
+    }
+
+    pub(super) fn mic_hint(&self) -> &'static str {
+        let settings = &self.snapshot.settings;
+        match &self.snapshot.microphone {
+            _ if settings.audio == Audio::Off => {
+                "Audio is off. Choose Game or All apps in Settings to use your mic."
+            }
+            _ if !settings.microphone => {
+                "Record your Windows default microphone with game or app audio."
+            }
+            MicStatus::Inactive => {
+                "Your default mic will turn on when recording starts. Click to turn it off."
+            }
+            MicStatus::Unavailable(_) => {
+                "Check your Windows input and mic permissions. Reclip will retry automatically. Turning off the mic clears your voice from the unsaved replay."
+            }
+            MicStatus::Starting | MicStatus::Live => {
+                "Turn off your mic and clear its audio from the unsaved replay. Video and game audio stay in the buffer."
+            }
+        }
+    }
+
+    fn mic_control(&self, compact: bool, cx: &mut Context<Self>) -> Div {
+        let settings = &self.snapshot.settings;
+        let off = settings.audio == Audio::Off;
+        let enabled = settings.mic_enabled();
+        let description = self.mic_hint();
+        let (message, color) = match &self.snapshot.microphone {
+            _ if off => ("Choose Game or All apps to use your mic.", MUTED),
+            _ if !enabled => ("Mic off", MUTED),
+            MicStatus::Inactive => ("Uses your Windows default input while recording.", MUTED),
+            MicStatus::Starting => ("Connecting to your default input…", MUTED),
+            MicStatus::Live => ("Recording from your Windows default input.", TEXT),
+            MicStatus::Unavailable(_) => ("Mic unavailable. Check your default input.", ALERT),
+        };
+        row()
+            .flex_shrink_0()
+            .gap(px(12.))
+            .child(
+                checkbox("record-mic", "Record microphone", enabled)
+                    .h(px(28.))
+                    .aria_description(description)
+                    .tooltip(hint(description))
+                    .when(off, |b| {
+                        b.opacity(0.6)
+                            .tab_stop(false)
+                            .cursor(gpui::CursorStyle::Arrow)
+                    })
+                    .when(!off, |b| {
+                        b.hover(|s| s.text_color(rgb(MUTED))).on_click(cx.listener(
+                            move |app, _, _, cx| app.send(Command::SetMicrophone(!enabled), cx),
+                        ))
+                    }),
+            )
+            .when(!compact, |r| {
+                r.child(
+                    muted(message)
+                        .text_size(px(12.))
+                        .text_color(rgb(color))
+                        .min_w(px(0.))
+                        .truncate()
+                        .id("mic-status")
+                        .tooltip(hint(match &self.snapshot.microphone {
+                            MicStatus::Unavailable(reason) => reason.clone(),
+                            _ => description.to_owned(),
+                        })),
+                )
+            })
+            .when(
+                cfg!(windows)
+                    && enabled
+                    && matches!(self.snapshot.microphone, MicStatus::Unavailable(_)),
+                |r| {
+                    r.when(!compact, |r| r.child(spacer())).child(
+                        control("mic-settings", "Open Windows microphone permissions")
+                            .h(px(28.))
+                            .px(px(6.))
+                            .text_size(px(12.))
+                            .hover(|s| s.bg(rgb(HOVER)))
+                            .when(compact, |b| b.text_color(rgb(ALERT)))
+                            .child(if compact {
+                                "Mic unavailable"
+                            } else {
+                                "Mic permissions"
+                            })
+                            .tooltip(hint("Open Windows microphone permissions"))
+                            .child(icon(Icon::Reveal, 14.).text_color(rgb(MUTED)))
+                            .on_click(|_, _, cx| cx.open_url("ms-settings:privacy-microphone")),
+                    )
+                },
             )
     }
 
@@ -896,46 +999,6 @@ impl Gallery {
             });
         })
         .detach();
-    }
-
-    fn library(&self, cx: &mut Context<Self>) -> Div {
-        let path = self.snapshot.settings.folder.display().to_string();
-        column()
-            .flex_1()
-            .min_h(px(0.))
-            .pb(px(10.))
-            .child(
-                muted(path.clone())
-                    .px(px(24.))
-                    .pb(px(13.))
-                    .truncate()
-                    .text_ellipsis_middle()
-                    .flex_shrink_0()
-                    .id("library-path")
-                    .tooltip(hint(path)),
-            )
-            .child(rule())
-            .when_some(self.library_error.as_deref(), |c, msg| {
-                c.child(
-                    muted(msg.to_owned())
-                        .text_color(rgb(ALERT))
-                        .px(px(24.))
-                        .py(px(12.))
-                        .flex_shrink_0(),
-                )
-            })
-            .when(self.clips.is_empty() && self.library_error.is_none(), |c| {
-                c.child(
-                    muted(if self.scanning {
-                        "Reading clips…"
-                    } else {
-                        "No MP4 files in this folder yet."
-                    })
-                    .py(px(36.))
-                    .text_center(),
-                )
-            })
-            .child(self.clip_list(true, cx))
     }
 }
 
