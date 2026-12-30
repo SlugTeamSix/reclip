@@ -1,6 +1,6 @@
 # Known games
 
-Reclip includes [278 Windows executable names](../crates/core/src/games.rs) with 258 distinct display labels. Reclip keeps this list locally. It does not send your running processes or window titles to a game database.
+Reclip includes [279 Windows executable names](../crates/core/src/games.rs) with 259 distinct display labels. Reclip keeps this list locally. It does not send your running processes or window titles to a game database.
 
 If your old list contains exactly the 34 original entries, the upgrade expands it. An edited or empty list stays as you left it. **Settings → Known games → Add missing games** adds absent defaults, including any you previously removed, and keeps your custom entries.
 
@@ -14,7 +14,7 @@ Both `ReadyOrNot-Win64-Shipping.exe` and `ReadyOrNotSteam-Win64-Shipping.exe` no
 
 The recorder compares the entire filename, ignoring ASCII capitalization and folder location. Any window using the same executable name can match. For games running through a shared runtime such as `javaw.exe`, use **Record** each time. Adding that runtime would make unrelated Java apps eligible for automatic recording. Disable automatic detection or remove an entry in **Known games** if it captures the wrong window.
 
-FiveM is the exception. Its process name includes the game build, such as `FiveM_b3258_GTAProcess.exe`, so the `FiveM_GTAProcess.exe` entry covers every build.
+Some games put a build number in the filename. One `*` in an entry stands for any text there, so `FiveM_*GTAProcess.exe` covers `FiveM_b3258_GTAProcess.exe` and every later build. Use it with **Add .exe** too. An entry needs at least five other letters or numbers besides `.exe`.
 
 Different editions can share one label. For instance, the Steam versions of [Path of Exile](https://steamdb.info/app/238960/config/) and [Path of Exile 2](https://steamdb.info/app/2694490/config/) both list `PathOfExileSteam.exe`. Reclip uses the series name for that file. A game can also have several entries, as with the [two graphics modes of Civilization VI](https://steamdb.info/app/289070/config/).
 

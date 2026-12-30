@@ -30,7 +30,7 @@ The download is portable and unsigned. There is no installer or account, and you
 
 ### What gets recorded
 
-- **Known games** manages automatic detection. Reclip includes [278 executable names for 258 game labels](docs/games.md). **Add missing games** restores all absent defaults. Use **Add .exe** for another game. Avoid shared launchers and browsers.
+- **Known games** manages automatic detection. Reclip includes [279 executable names for 259 game labels](docs/games.md). **Add missing games** restores all absent defaults. Use **Add .exe** for another game. Avoid shared launchers and browsers.
 - **Window selection** follows the foreground game when several games are open. Alt-tabbing to another app keeps the same game window. A manual selection takes priority until you press **Stop**, close that window or quit Reclip. **Resume** checks that the window still belongs to the same process.
 - **Audio source** starts on **Game** and includes apps the game launches. **All apps** includes calls and notifications on the default output. A game audio failure never switches to system sound. **Off** disables all audio, including the microphone.
 - **Settings → Recorder → Hide capture border** asks Windows for permission to hide the yellow outline around the recorded window. The outline stays on by default. Changing this option keeps the replay. Use **Windows settings** beside the checkbox to inspect screenshot border permissions. [Another recorder](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.isborderrequired) or [workplace policy](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-privacy#letappsaccessgraphicscapturewithoutborder) may require the outline.

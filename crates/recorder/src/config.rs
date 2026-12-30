@@ -22,7 +22,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             paused: false,
-            catalog_version: 1,
+            catalog_version: reclip_core::CATALOG_VERSION,
             settings: Settings::default(),
         }
     }
@@ -63,7 +63,10 @@ pub fn load(path: &Path) -> Result<Preferences> {
     }
     if config.catalog_version == 0 {
         reclip_core::upgrade_default_games(&mut games);
-        config.catalog_version = 1;
+    }
+    if config.catalog_version < reclip_core::CATALOG_VERSION {
+        reclip_core::upgrade_catalog(&mut games);
+        config.catalog_version = reclip_core::CATALOG_VERSION;
     }
     settings.games = games;
     Ok(config)
@@ -103,10 +106,16 @@ pub fn executable(input: &str) -> Result<String> {
             && value.to_ascii_lowercase().ends_with(".exe")
             && !value
                 .chars()
-                .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
-            && !value.eq_ignore_ascii_case("reclip.exe")
-            && !value.eq_ignore_ascii_case("reclip-gallery.exe"),
+                .any(|c| c.is_control() || "<>:\"/\\|?".contains(c))
+            && !reclip_core::name_matches(value, "reclip.exe")
+            && !reclip_core::name_matches(value, "reclip-gallery.exe"),
         "Enter a game filename such as cs2.exe"
+    );
+    // A short pattern such as *.exe would record unrelated programs.
+    let letters = value.chars().filter(|c| c.is_alphanumeric()).count();
+    ensure!(
+        !value.contains('*') || (value.matches('*').count() == 1 && letters >= 8),
+        "Use one * with at least five other letters, such as MyGame_*.exe"
     );
     Ok(value.to_owned())
 }
@@ -139,7 +148,7 @@ mod tests {
     #[test]
     fn catalog_upgrades_only_apply_to_legacy_preferences() {
         let fresh = Preferences::default();
-        assert_eq!(fresh.catalog_version, 1);
+        assert_eq!(fresh.catalog_version, reclip_core::CATALOG_VERSION);
         let legacy: Preferences = serde_json::from_str(r#"{"games":[]}"#).unwrap();
         assert_eq!(legacy.catalog_version, 0);
         let dir = tempfile::tempdir().unwrap();
@@ -163,7 +172,7 @@ mod tests {
         .unwrap();
         let mut pref = load(&path).unwrap();
         assert_eq!(pref.settings.games, ["My Game.exe"]);
-        assert_eq!(pref.catalog_version, 1);
+        assert_eq!(pref.catalog_version, reclip_core::CATALOG_VERSION);
         assert_eq!(pref.settings.mix.game_level, 100);
         assert_eq!(pref.settings.mix.mic_level, 150);
         assert_eq!(pref.settings.mix.gate_db, Some(-70));
@@ -222,5 +231,9 @@ mod tests {
         ] {
             assert!(executable(name).is_err());
         }
+        for name in ["*game.exe", "My*Ga*me.exe", "Rec*lip.exe", "reclip*.exe"] {
+            assert!(executable(name).is_err(), "{name}");
+        }
+        assert_eq!(executable(" MyGame_*.exe ").unwrap(), "MyGame_*.exe");
     }
 }

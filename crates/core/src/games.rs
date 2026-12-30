@@ -108,7 +108,7 @@ pub const DEFAULT_GAMES: &[(&str, &str)] = &[
     ("ff7rebirth_.exe", "Final Fantasy VII Rebirth"),
     ("ff7remake_.exe", "Final Fantasy VII Remake"),
     ("ffxiv_dx11.exe", "Final Fantasy XIV"),
-    ("FiveM_GTAProcess.exe", "FiveM"),
+    ("FiveM_*GTAProcess.exe", "FiveM"),
     ("FlightSimulator.exe", "Microsoft Flight Simulator"),
     ("FlightSimulator2024.exe", "Microsoft Flight Simulator 2024"),
     ("FortniteClient-Win64-Shipping.exe", "Fortnite"),
@@ -219,6 +219,7 @@ pub const DEFAULT_GAMES: &[(&str, &str)] = &[
     ("re9.exe", "Resident Evil Requiem"),
     ("ReadyOrNot-Win64-Shipping.exe", "Ready or Not"),
     ("ReadyOrNotSteam-Win64-Shipping.exe", "Ready or Not"),
+    ("RedM_*GTAProcess.exe", "RedM"),
     ("RelicCardinal.exe", "Age of Empires IV"),
     ("RimWorldWin.exe", "RimWorld"),
     ("RimWorldWin64.exe", "RimWorld"),
@@ -356,25 +357,29 @@ fn compare(left: &str, right: &str) -> std::cmp::Ordering {
     folded(left).cmp(folded(right))
 }
 
-const FIVEM: &str = "FiveM_GTAProcess.exe";
+/// Bump when existing lists need a change. See [`upgrade_catalog`].
+pub const CATALOG_VERSION: u8 = 2;
 
-/// FiveM names its game process after the build a server asks for, such as
-/// FiveM_b3258_GTAProcess.exe, with cl2_ in front of that for a second client.
-/// Treat them all as the one catalog entry, since new builds keep appearing.
-fn is_fivem_build(exe: &str) -> bool {
-    let name = exe.to_ascii_lowercase();
-    let Some(middle) = name
-        .strip_prefix("fivem_")
-        .and_then(|rest| rest.strip_suffix("gtaprocess.exe"))
-    else {
-        return false;
+/// Move a saved list from an earlier catalog to the current one.
+pub fn upgrade_catalog(games: &mut [String]) {
+    // Up to 0.1.0 this entry missed every numbered FiveM build.
+    for game in games {
+        if game.eq_ignore_ascii_case("FiveM_GTAProcess.exe") {
+            *game = "FiveM_*GTAProcess.exe".to_owned();
+        }
+    }
+}
+
+/// Some games put a build number in their process name. One `*` in an entry
+/// stands for any text there, including none.
+pub fn name_matches(entry: &str, exe: &str) -> bool {
+    let Some((head, tail)) = entry.split_once('*') else {
+        return entry.eq_ignore_ascii_case(exe);
     };
-    let build = middle.strip_prefix("cl2_").unwrap_or(middle);
-    build.is_empty()
-        || build
-            .strip_prefix('b')
-            .and_then(|rest| rest.strip_suffix('_'))
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+    let (exe, head, tail) = (exe.as_bytes(), head.as_bytes(), tail.as_bytes());
+    exe.len() >= head.len() + tail.len()
+        && exe[..head.len()].eq_ignore_ascii_case(head)
+        && exe[exe.len() - tail.len()..].eq_ignore_ascii_case(tail)
 }
 
 /// Most lists are already in catalog order. Check once per desktop scan
@@ -386,14 +391,20 @@ pub fn game_lookup(games: &[String]) -> impl Fn(&str) -> bool + '_ {
         _ if sorted => games.binary_search_by(|file| compare(file, exe)).is_ok(),
         _ => games.iter().any(|game| game.eq_ignore_ascii_case(exe)),
     };
-    move |exe| listed(exe) || (is_fivem_build(exe) && listed(FIVEM))
+    let patterns: Vec<_> = games.iter().filter(|game| game.contains('*')).collect();
+    move |exe| listed(exe) || patterns.iter().any(|entry| name_matches(entry, exe))
 }
 
 /// Show the same title in game detection, live status and clip filenames.
 pub fn game_label(exe: &str) -> &str {
-    let exe = if is_fivem_build(exe) { FIVEM } else { exe };
     if let Ok(index) = DEFAULT_GAMES.binary_search_by(|(file, _)| compare(file, exe)) {
         return DEFAULT_GAMES[index].1;
+    }
+    if let Some((_, label)) = DEFAULT_GAMES
+        .iter()
+        .find(|(file, _)| file.contains('*') && name_matches(file, exe))
+    {
+        return label;
     }
     match exe.rsplit_once('.') {
         Some((name, extension)) if extension.eq_ignore_ascii_case("exe") => name,
@@ -414,7 +425,8 @@ mod tests {
             assert!(folded.ends_with(".exe") && folded.len() > 4);
             assert!(exe.is_ascii() && exe.len() <= 255);
             assert!(!label.is_empty() && label.chars().count() <= 64);
-            for value in [exe, label] {
+            assert!(exe.matches('*').count() <= 1);
+            for value in [exe.replace('*', ""), label.to_owned()] {
                 assert_eq!(value.trim_matches([' ', '.']), value);
                 assert!(
                     !value
@@ -447,33 +459,43 @@ mod tests {
     }
 
     #[test]
-    fn every_fivem_build_uses_the_one_catalog_entry() {
+    fn one_entry_covers_names_that_include_a_build() {
         let mut games = crate::Settings::default().games;
         let builds = [
             "FiveM_GTAProcess.exe",
             "FiveM_b3258_GTAProcess.exe",
             "fivem_B3889_gtaprocess.EXE",
-            "FiveM_cl2_GTAProcess.exe",
             "FiveM_cl2_b3258_GTAProcess.exe",
         ];
-        for exe in builds {
-            assert!(game_lookup(&games)(exe), "{exe}");
-            assert_eq!(game_label(exe), "FiveM");
+        for _ in 0..2 {
+            for exe in builds {
+                assert!(game_lookup(&games)(exe), "{exe}");
+                assert_eq!(game_label(exe), "FiveM");
+            }
+            for exe in ["FiveM.exe", "FiveM_ChromeBrowser.exe", "GTAProcess.exe"] {
+                assert!(!game_lookup(&games)(exe), "{exe}");
+            }
+            games.reverse();
         }
-        for exe in [
-            "FiveM.exe",
-            "FiveM_b_GTAProcess.exe",
-            "FiveM_b3258x_GTAProcess.exe",
-            "FiveM_b3258_DumpServer.exe",
-            "FiveM_ChromeBrowser.exe",
-        ] {
-            assert!(!game_lookup(&games)(exe), "{exe}");
-        }
-        // Removing the entry turns every build off. One exact build still works.
-        games.retain(|game| game != FIVEM);
+        assert!(game_lookup(&games)("RedM_b1491_GTAProcess.exe"));
+        assert_eq!(game_label("RedM_GTAProcess.exe"), "RedM");
+        games.retain(|game| !game.contains('*'));
         assert!(!builds.iter().any(|exe| game_lookup(&games)(exe)));
-        let one = [builds[1].to_owned()];
-        assert!(game_lookup(&one)(builds[1]) && !game_lookup(&one)(builds[0]));
+
+        let custom = ["My Game *.exe".to_owned()];
+        assert!(game_lookup(&custom)("my game 1.2.EXE"));
+        assert!(!game_lookup(&custom)("My Game.exe"));
+        assert_eq!(game_label("My Game 1.2.exe"), "My Game 1.2");
+        // The text on both sides must fit without sharing characters.
+        assert!(!name_matches("aba*aba.exe", "aba.exe"));
+        assert!(!name_matches("é*x.exe", "e"));
+    }
+
+    #[test]
+    fn older_lists_pick_up_every_fivem_build() {
+        let mut games = ["cs2.exe", "fivem_gtaprocess.exe"].map(String::from);
+        upgrade_catalog(&mut games);
+        assert_eq!(games, ["cs2.exe", "FiveM_*GTAProcess.exe"]);
     }
 
     #[test]

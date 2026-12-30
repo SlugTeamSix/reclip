@@ -89,7 +89,10 @@ impl Default for Settings {
 }
 
 mod games;
-pub use games::{DEFAULT_GAMES, game_label, game_lookup, upgrade_default_games};
+pub use games::{
+    CATALOG_VERSION, DEFAULT_GAMES, game_label, game_lookup, name_matches, upgrade_catalog,
+    upgrade_default_games,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Quality {

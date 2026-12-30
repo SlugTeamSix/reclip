@@ -161,7 +161,7 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
         Err(error) => (
             Preferences {
                 paused: true,
-                catalog_version: 1,
+                catalog_version: reclip_core::CATALOG_VERSION,
                 // An unreadable preference file may contain an opt-out.
                 settings: Settings {
                     update_reminders: false,
@@ -842,7 +842,7 @@ impl Controller {
     fn store_preferences(&mut self) {
         let pref = Preferences {
             paused: self.paused,
-            catalog_version: 1,
+            catalog_version: reclip_core::CATALOG_VERSION,
             settings: self.state.settings.clone(),
         };
         // A mute takes effect immediately even when preferences are locked.
