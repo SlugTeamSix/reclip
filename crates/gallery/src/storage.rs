@@ -165,7 +165,7 @@ impl Gallery {
                 .child(dot(color))
                 .child(muted(label))
                 .child(spacer())
-                .child(mono(file_size(bytes)))
+                .child(figures(file_size(bytes)))
         };
         let summary = if total == 1 {
             "1 clip".to_owned()
@@ -324,7 +324,7 @@ impl Gallery {
                                 .gap(px(9.))
                                 .child(label)
                                 .child(
-                                    mono(file_size(clip.bytes))
+                                    figures(file_size(clip.bytes))
                                         .mr(px(6.))
                                         .text_color(rgb(MUTED)),
                                 ),

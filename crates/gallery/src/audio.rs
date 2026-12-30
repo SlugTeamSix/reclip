@@ -144,7 +144,7 @@ fn reading(db: i8, live: bool) -> Div {
                 }),
         )
         .child(
-            mono(if live && db > -96 {
+            figures(if live && db > -96 {
                 format!("{db} dB")
             } else {
                 "— dB".into()
@@ -238,7 +238,7 @@ impl Gallery {
                     .flex_1()
                     .min_w(px(0.)),
             )
-            .child(mono(text).w(px(54.)).text_right())
+            .child(figures(text).w(px(54.)).text_right())
     }
 
     /// One recorded sound: what it is, how loud it is saved and what it is
@@ -262,7 +262,7 @@ impl Gallery {
                     .flex_1()
                     .min_w(px(130.)),
             )
-            .child(mono(format!("{value}%")).w(px(40.)).text_right())
+            .child(figures(format!("{value}%")).w(px(40.)).text_right())
             .child(
                 meter
                     .flex_grow(0.)
@@ -428,7 +428,7 @@ impl Gallery {
                     .px(px(12.))
                     .hover(|s| s.bg(rgb(HOVER)))
                     .child(div().flex_1().truncate().child(name))
-                    .child(mono(exe.clone()).text_color(rgb(MUTED)))
+                    .child(figures(exe.clone()).text_color(rgb(MUTED)))
                     .on_click(cx.listener(move |app, _, _, cx| {
                         app.send(Command::AddApp(exe.clone()), cx);
                         app.audio.choosing = None;
@@ -968,7 +968,7 @@ impl Gallery {
                     .absolute()
                     .inset_0()
                     .occlude()
-                    .bg(rgba(0x000000ae))
+                    .bg(rgba(SCRIM))
                     .on_click(cx.listener(|app, _, window, cx| app.change_panel(None, window, cx))),
             )
             .child(dialog)

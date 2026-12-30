@@ -8,6 +8,9 @@ use crate::{
 };
 use gpui::{Context, Div, FontWeight, ObjectFit, img, prelude::*, px, rgb, rgba, uniform_list};
 
+/// From the edge of a row to its thumbnail.
+pub(super) const ROW_INSET: f32 = 15.;
+
 impl Gallery {
     pub(super) fn sidebar(&self, width: f32, cx: &mut Context<Self>) -> Div {
         let folder = self.snapshot.settings.folder.display().to_string();
@@ -87,7 +90,11 @@ impl Gallery {
         let image = self.previews.card(clip);
         let (name, stamp) = caption(&self.clips.catalog, clip);
         let size = file_size(clip.bytes);
-        let details = stamp.map_or_else(|| size.clone(), |day| format!("{day}  ·  {size}"));
+        // The list has a heading for each day. The sidebar doesn't.
+        let details = match stamp {
+            Some(day) if !expanded => format!("{day}  ·  {size}"),
+            _ => size,
+        };
         let thumb = row()
             .relative()
             .flex_shrink_0()
@@ -108,7 +115,7 @@ impl Gallery {
                         .rounded(px(3.)),
                 )
                 .child(
-                    mono(clock(duration))
+                    figures(clock(duration))
                         .absolute()
                         .right(px(3.))
                         .bottom(px(3.))
@@ -125,7 +132,7 @@ impl Gallery {
             .h_full()
             .flex_1()
             .min_w(px(0.))
-            .px(px(13.))
+            .px(px(ROW_INSET - 2.))
             .gap(px(12.))
             .rounded(px(0.))
             .when(!expanded, |b| {
@@ -144,7 +151,7 @@ impl Gallery {
                     .child(
                         row()
                             .gap(px(5.))
-                            .when(!expanded && self.starred(clip), |r| {
+                            .when(self.starred(clip), |r| {
                                 r.child(icon(Icon::StarFilled, 12.).text_color(rgb(ALERT)))
                             })
                             .children(self.clips.game(index).map(|g| self.game_icon(g, 15.)))
@@ -183,13 +190,19 @@ impl Gallery {
             .when(!selected, |r| r.hover(|s| s.bg(rgb(HOVER))))
             .child(entry);
         if expanded {
-            let r = Self::track_hover(r, clip, cx)
+            // Keep the buttons out of the way until the row is in use.
+            let tools = row()
+                .flex_shrink_0()
+                .pr(px(ROW_INSET))
+                .when(!selected, |t| {
+                    t.invisible().group_hover("file-row", |s| s.visible())
+                })
                 .child(self.favorite_button(clip, true, cx))
                 .child(self.rename_button(clip, true, cx));
             #[cfg(windows)]
-            let r = {
+            let tools = {
                 let file = path.clone();
-                r.child(
+                tools.child(
                     small(
                         clip_id("copy", &path),
                         "Copy the original MP4 with all audio tracks",
@@ -198,17 +211,19 @@ impl Gallery {
                     .on_click(cx.listener(move |app, _, _, cx| app.copy_file(file.clone(), cx))),
                 )
             };
-            r.child(
-                small(
-                    clip_id("reveal-file", &path),
-                    "Show in folder",
-                    Icon::Reveal,
+            let tools = tools
+                .child(
+                    small(
+                        clip_id("reveal-file", &path),
+                        "Show in folder",
+                        Icon::Reveal,
+                    )
+                    .on_click(
+                        cx.listener(move |app, _, _, cx| app.open_folder(Some(path.clone()), cx)),
+                    ),
                 )
-                .on_click(
-                    cx.listener(move |app, _, _, cx| app.open_folder(Some(path.clone()), cx)),
-                ),
-            )
-            .child(self.delete_button(clip, true, cx).mr(px(10.)))
+                .child(self.delete_button(clip, true, cx));
+            Self::track_hover(r.group("file-row"), clip, cx).child(tools)
         } else {
             r
         }

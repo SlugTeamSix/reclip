@@ -384,7 +384,7 @@ impl Gallery {
                         .gap(px(5.))
                         .child(muted(label))
                         .child(spacer())
-                        .child(mono(binding))
+                        .child(figures(binding))
                 }))
         };
         column()

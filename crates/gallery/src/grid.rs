@@ -2,8 +2,9 @@
 //! height so thousands of files build only one screen of thumbnails.
 use crate::{
     Gallery, Library,
+    clips::ROW_INSET,
     collection::caption,
-    days::{self, DAY, Kind, Layout, scroll_to, scroll_top},
+    days::{self, Kind, Layout, scroll_to, scroll_top},
     sliders::scrollbar,
     theme::*,
     timeline::{clock, file_size},
@@ -48,10 +49,6 @@ impl Grid {
             height: (width * 9. / 16.).round(),
         }
     }
-
-    fn span(self, tiles: usize) -> f32 {
-        self.width * tiles as f32 + self.gap * tiles.saturating_sub(1) as f32
-    }
 }
 
 impl Gallery {
@@ -79,7 +76,7 @@ impl Gallery {
         let columns = if list { 1 } else { grid.columns };
         let row_height = if list { 72. } else { grid.height + 78. };
         let dates = (0..self.clips.len()).map(|i| self.clips.day(i));
-        let layout = Rc::new(Layout::new(dates, columns, row_height, list));
+        let layout = Rc::new(Layout::new(dates, columns, row_height));
         let scroll = self.library.scroll.clone();
         // The collection reaches the bottom of the window. Its top is known
         // once it has been on screen.
@@ -198,16 +195,16 @@ impl Gallery {
         // banner can grow it before its new bounds are known.
         let top = layout.clamp(scroll_top(&scroll), height);
         let bands = layout.visible(top, scroll_top(&scroll).max(top) + height);
-        let inset = if list { 15. } else { grid.inset };
         let bands = bands.iter().map(|band| {
             let content = match &band.kind {
                 Kind::Month(first) => self.month_heading(*first),
                 Kind::Day(first) => self.day_heading(*first),
-                Kind::Clips { clips, headed } => self.clip_band(clips.clone(), *headed, grid, cx),
+                Kind::Clips(clips) => self.clip_band(clips.clone(), grid, cx),
             };
             let inset = match &band.kind {
-                Kind::Clips { .. } if list => 0.,
-                _ => inset,
+                // Highlighted rows reach past the thumbnails they line up.
+                Kind::Clips(_) if list => grid.inset - ROW_INSET,
+                _ => grid.inset,
             };
             div()
                 .absolute()
@@ -270,43 +267,20 @@ impl Gallery {
         .size_full()
     }
 
-    fn clip_band(
-        &self,
-        clips: Range<usize>,
-        headed: bool,
-        grid: Grid,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn clip_band(&self, clips: Range<usize>, grid: Grid, cx: &mut Context<Self>) -> Div {
         if self.browse.list {
             return column().child(self.clip_row(clips.start, true, cx));
         }
-        let day = |i| self.clips.day(i);
-        let starts = |i: usize| i == 0 || day(i - 1) != day(i);
-        column()
-            .when(headed, |c| {
-                c.child(row().h(px(DAY)).gap(px(grid.gap)).children(
-                    days::runs(clips.clone(), day).into_iter().map(|run| {
-                        div()
-                            .w(px(grid.span(run.len())))
-                            .flex_shrink_0()
-                            .when(starts(run.start), |d| d.child(self.day_heading(run.start)))
-                    }),
-                ))
-            })
-            .child(
-                row()
-                    .items_start()
-                    .gap(px(grid.gap))
-                    .children(clips.map(|i| self.tile(i, grid, cx))),
-            )
+        row()
+            .items_start()
+            .gap(px(grid.gap))
+            .children(clips.map(|i| self.tile(i, grid, cx)))
     }
 
     fn tile(&self, index: usize, grid: Grid, cx: &mut Context<Self>) -> Div {
         let clip = &self.clips[index];
         let selected = self.browse.cursor == Some(index);
-        let (name, stamp) = caption(&self.clips.catalog, clip);
-        let size = file_size(clip.bytes);
-        let details = stamp.map_or_else(|| size.clone(), |stamp| format!("{stamp}  ·  {size}"));
+        let (name, _) = caption(&self.clips.catalog, clip);
         let thumb = row()
             .w_full()
             .h(px(grid.height))
@@ -327,7 +301,7 @@ impl Gallery {
                         .rounded(px(7.)),
                 )
                 .child(
-                    mono(clock(duration))
+                    figures(clock(duration))
                         .absolute()
                         .bottom(px(9.))
                         .right(px(9.))
@@ -391,7 +365,7 @@ impl Gallery {
                     ),
             )
             .child(
-                muted(details)
+                muted(file_size(clip.bytes))
                     .mt(px(2.))
                     .w_full()
                     .font_weight(FontWeight::NORMAL)
@@ -536,7 +510,7 @@ mod tests {
         for (viewport, columns) in [(740., 2), (1160., 3), (1400., 4), (1920., 5)] {
             let grid = Grid::new(viewport);
             assert_eq!(grid.columns, columns);
-            let occupied = 2. * grid.inset + grid.span(columns);
+            let occupied = 2. * grid.inset + (grid.width + grid.gap) * columns as f32 - grid.gap;
             assert!((occupied - viewport).abs() < 0.01);
             assert!((grid.height - grid.width * 9. / 16.).abs() <= 0.5);
         }
@@ -547,7 +521,7 @@ mod tests {
         // Twelve clips one day and the last on another, in the same month.
         let layout = |count, columns| {
             let day = move |i| NaiveDate::from_ymd_opt(2026, 12, 29 - (i / 12) as u32).unwrap();
-            Layout::new((0..count).map(day), columns, 250., false)
+            Layout::new((0..count).map(day), columns, 250.)
         };
         let small = layout(13, 3);
         let go = |key, index| next_tile(key, index, 6..13, &small, 13);

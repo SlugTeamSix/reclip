@@ -572,10 +572,10 @@ impl Gallery {
                 row()
                     .flex_1()
                     .gap(px(8.))
-                    .child(mono(precise(trim.position)).text_size(px(13.)))
-                    .child(mono("/").text_color(rgb(GUIDES)))
+                    .child(figures(precise(trim.position)).text_size(px(13.)))
+                    .child(figures("/").text_color(rgb(GUIDES)))
                     .child(
-                        mono(precise(trim.duration))
+                        figures(precise(trim.duration))
                             .text_color(rgb(MUTED))
                             .text_size(px(13.)),
                     )
@@ -648,7 +648,7 @@ impl Gallery {
                 .hover(|s| s.bg(rgb(HOVER)))
                 .child(icon(glyph, 16.).text_color(rgb(MUTED)))
                 .when(!compact, |b| b.child(muted(id).text_size(px(12.))))
-                .child(mono(precise(pos)))
+                .child(figures(precise(pos)))
                 .on_click(cx.listener(move |app, _, _, cx| app.edit(Edit::Mark(point), cx)))
         };
         let output = self.export_options.estimate(info, trim.start, trim.end);
@@ -857,7 +857,7 @@ fn ruler(trim: Timeline, compact: bool) -> Div {
     let labels = (0..=intervals).map(|i| {
         let ms = i * step;
         let x = trim.fraction(ms);
-        mono(tick_label(ms, step))
+        figures(tick_label(ms, step))
             .text_size(px(11.))
             .line_height(px(14.))
             .text_color(rgb(MUTED))

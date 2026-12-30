@@ -116,7 +116,7 @@ impl Gallery {
                     .child(self.search.clone())
                     .when(self.filter.query.is_empty() && wide, |r| {
                         r.child(
-                            mono("Ctrl+F")
+                            figures("Ctrl+F")
                                 .text_color(rgb(GUIDES))
                                 .mr(px(6.))
                                 .text_size(px(11.)),
@@ -148,7 +148,7 @@ impl Gallery {
                         MUTED
                     })))
                     .when(wide, |r| r.child("Filters"))
-                    .when(count > 0, |r| r.child(mono(count.to_string())))
+                    .when(count > 0, |r| r.child(figures(count.to_string())))
                     .on_click(
                         cx.listener(|app, _, w, cx| app.change_panel(Some(Panel::Filters), w, cx)),
                     ),
@@ -383,7 +383,7 @@ impl Gallery {
                     .absolute()
                     .inset_0()
                     .occlude()
-                    .bg(rgba(0x000000ae))
+                    .bg(rgba(SCRIM))
                     .on_click(cx.listener(|app, _, w, cx| app.change_panel(None, w, cx))),
             )
             .child(

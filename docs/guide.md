@@ -83,12 +83,12 @@ In the editor, click **Adjust audio → Game only → Apply and play**. You can 
 
 ## Browse your clips
 
-The gallery shows local MP4s, newest first, under a heading for each month and day. Hover over a clip for up to five seconds of silent playback. Move away to stop it. The same controls work in the grid and list. **F5** picks up files added outside Reclip and retries missing previews.
+The gallery shows local MP4s, newest first, under a heading for each month and day. Each day starts on a new row. Hover over a clip for up to five seconds of silent playback. Move away to stop it. The same controls work in the grid and list. **F5** picks up files added outside Reclip and retries missing previews.
 
 - Press **Ctrl+F** to search filenames and games. Words can match in any order. **Enter** opens the first match. **Esc** in the search box clears the query.
 - Open [**Filters**](filters.png) to combine one game with a specific date or choose **Today**, **Yesterday**, **Last 7 days** or **Last 30 days**. Reclip uses the original recording date where available and the file's modified date for other MP4s. Click **Newest first** to reverse the order.
 - Each game shows its own icon after Reclip has recorded it once. Until then you see a controller. Reclip copies the icon from the game's window to `%LOCALAPPDATA%\Reclip\icons` and downloads nothing.
-- Click a star or press **Ctrl+D** on the selected clip. Choose **Favorites** to show only starred clips. The filters still apply.
+- Point at a clip to see its buttons. Click the star or press **Ctrl+D** on the selected clip. Choose **Favorites** to show only starred clips. The filters still apply.
 - Click the pencil or press **F2** to [rename the MP4](rename.png). The game, recording date and favorite stay with the clip. You can rename in the editor without losing the current trim. Reclip won't overwrite another file.
 
 Click a thumbnail or use the arrow keys and **Enter**. The player opens with the timeline and export controls. Wide windows also show a sidebar for switching clips. Use **← Clips**, **Esc** or **Ctrl+L** to return to the collection.
@@ -149,7 +149,7 @@ Use a local NTFS folder without links or junctions. Reclip keeps favorites, game
 
 ## Change the color
 
-**Settings → Appearance** sets the primary color for the main buttons, checkboxes, sliders and whatever is selected. Pick a ready-made color, drag **Hue**, **Saturation** and **Brightness**, or type a code such as `#5B9DFF`. **White** is the default.
+[**Settings → Appearance**](appearance.png) sets the primary color for the main buttons, checkboxes, sliders and whatever is selected. Pick a ready-made color, drag **Hue**, **Saturation** and **Brightness**, or type a code such as `#5B9DFF`. **White** is the default.
 
 The change applies right away and keeps the replay. Text on the buttons switches between dark and light to stay readable. If a color is too dark to see on the dark background, Reclip shows a lighter version of it.
 

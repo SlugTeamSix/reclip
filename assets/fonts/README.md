@@ -4,7 +4,7 @@ Reclip bundles subsets of [Inter](https://github.com/rsms/inter) so it looks the
 
 ## Interface
 
-`ReclipInter-Regular`, `-Medium`, `-SemiBold` and `-Bold` are static subsets at weights 400, 500, 600 and 700 and optical size 14. The gallery embeds them under the family name **Reclip Inter** in [theme.rs](../../crates/gallery/src/theme.rs). They cover Latin, Greek and Cyrillic, plus common punctuation, arrows and symbols. Windows supplies its own font for other scripts in filenames. Numbers that line up, such as timestamps, use Consolas.
+`ReclipInter-Regular`, `-Medium`, `-SemiBold` and `-Bold` are static subsets at weights 400, 500, 600 and 700 and optical size 14. The gallery embeds them under the family name **Reclip Inter** in [theme.rs](../../crates/gallery/src/theme.rs). They cover Latin, Greek and Cyrillic, plus common punctuation, arrows and symbols. Windows supplies its own font for other scripts in filenames. `figures()` turns on digits of equal width for times, levels and sizes.
 
 ```sh
 python interface.py "Inter[opsz,wght].ttf"

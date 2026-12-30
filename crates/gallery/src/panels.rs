@@ -131,7 +131,7 @@ impl Gallery {
                             )),
                     )
                     .child(spacer())
-                    .child(mono(format!("{seconds} s")).text_size(px(14.))),
+                    .child(figures(format!("{seconds} s")).text_size(px(14.))),
             )
             .child(self.slider(Track::Buffer, fraction(seconds), cx).w_full())
             .child(div().relative().h(px(23.)).mx(px(10.)).children(
@@ -518,7 +518,7 @@ impl Gallery {
                             .min_w(px(0.)),
                     )
                     .child(
-                        mono(format!("{} Mbps", current.mbps))
+                        figures(format!("{} Mbps", current.mbps))
                             .w(px(60.))
                             .text_right(),
                     ),
@@ -978,7 +978,7 @@ fn game_row(exe: &str, cx: &mut Context<Gallery>) -> Div {
                 .child(reclip_core::game_label(exe).to_owned()),
         )
         .child(
-            mono(game.clone())
+            figures(game.clone())
                 .text_color(rgb(MUTED))
                 .max_w(px(276.))
                 .truncate()

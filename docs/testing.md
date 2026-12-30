@@ -100,7 +100,7 @@ If the game fails to record, check whether the built-in test works, whether Wind
 
 ## Check the gallery
 
-1. Open a folder with enough clips to scroll. Confirm the grid starts newest first with no active player, that each month starts a new row and that every day has one heading. Try mouse wheel, scrollbar, arrows, **Enter**, **Home**, **End**, list view and reversed sort. Open a clip near the end. Resize from four columns to two while in the player. Press **Esc** or **Ctrl+L** and check the same file remains visible.
+1. Open a folder with enough clips to scroll. Confirm the grid starts newest first with no active player, that each month and day starts a new row under its own heading. Try mouse wheel, scrollbar, arrows, **Enter**, **Home**, **End**, list view and reversed sort. Open a clip near the end. Resize from four columns to two while in the player. Press **Esc** or **Ctrl+L** and check the same file remains visible.
 2. Drag both handles, then click the ruler just outside the selection. Press **I** or **O** to extend the cut. **Space** should play only the selection. Switch clips and return to the original after a new save. Its trim, loop state, playhead and undo history should return paused. Start an export and go back to Clips. Confirm the progress row and Cancel stay available, and that the original file is unchanged.
 3. In **Settings → Recorder**, drag the replay slider to 120 seconds and press the left arrow once. Check for 119 seconds. Try the 20-second preset and confirm all controls remain reachable at minimum window size.
 4. Disable automatic detection and select a window manually. Pause and resume with that window open. Pause again and close the window. Resuming should leave Reclip idle. Restore automatic detection if desired.

@@ -3,12 +3,15 @@
 //! and actionable messages use others.
 use std::{
     borrow::Cow,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
 use gpui::{
-    Context, Div, ElementId, FontWeight, Role, SharedString, Stateful, Svg, Window, div,
-    prelude::*, px, rgb, svg,
+    Context, Div, ElementId, FontFeatures, FontWeight, Role, SharedString, Stateful, Svg, Window,
+    div, prelude::*, px, rgb, svg,
 };
 
 pub const CANVAS: u32 = 0x101010;
@@ -20,6 +23,8 @@ pub const TINT: u32 = 0x333333;
 pub const TEXT: u32 = 0xf4f4f4;
 pub const ACCENT: u32 = 0xeaeaea;
 pub const MUTED: u32 = 0xaaaaaa;
+/// Behind dialogs, with transparency.
+pub const SCRIM: u32 = 0x000000ae;
 pub const GUIDES: u32 = 0x8f8f8f;
 pub const PLAYHEAD: u32 = 0xff8547;
 pub const RECORDING: u32 = 0xff5858;
@@ -100,13 +105,14 @@ fn visible(color: u32) -> u32 {
         .unwrap_or(TEXT)
 }
 
-pub fn mono(value: impl Into<SharedString>) -> Div {
+/// Digits of equal width, so times and levels don't shift as they change.
+pub fn even_digits() -> FontFeatures {
+    FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
+}
+
+pub fn figures(value: impl Into<SharedString>) -> Div {
     div()
-        .font_family(if cfg!(windows) {
-            "Consolas"
-        } else {
-            "DejaVu Sans Mono"
-        })
+        .font_features(even_digits())
         .text_size(px(12.))
         .whitespace_nowrap()
         .child(value.into())

@@ -147,7 +147,7 @@ impl Gallery {
                     .absolute()
                     .inset_0()
                     .occlude()
-                    .bg(rgba(0x000000ae))
+                    .bg(rgba(SCRIM))
                     .when(!busy, |b| {
                         b.on_click(cx.listener(|app, _, w, cx| app.change_panel(None, w, cx)))
                     }),

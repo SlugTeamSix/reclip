@@ -109,8 +109,8 @@ impl Gallery {
                     .min_w(px(0.)),
             )
             .child(spacer())
-            .when_some(percent, |r, p| r.child(mono(format!("{p}%"))))
-            .child(mono(format!("{elapsed} elapsed")).text_color(rgb(MUTED)));
+            .when_some(percent, |r, p| r.child(figures(format!("{p}%"))))
+            .child(figures(format!("{elapsed} elapsed")).text_color(rgb(MUTED)));
         let progress = column()
             .id("export-progress")
             .role(Role::ProgressIndicator)

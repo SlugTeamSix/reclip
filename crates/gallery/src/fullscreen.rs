@@ -262,9 +262,9 @@ impl Gallery {
             .border_color(rgba(0xffffff29))
             .rounded(px(9.))
             .child(self.play_button(editor.playing, cx))
-            .child(mono(precise(trim.position)))
+            .child(figures(precise(trim.position)))
             .child(seekbar(self.track(Track::Seek, cx), trim))
-            .child(mono(precise(trim.duration)).text_color(rgb(0xcccccc)))
+            .child(figures(precise(trim.duration)).text_color(rgb(0xcccccc)))
             .child(divider().mx(px(4.)))
             .when(has_audio, |r| {
                 r.child(self.mute_button(cx)).child(

@@ -14,10 +14,10 @@ pub(super) const DAY: f32 = 30.;
 pub(super) enum Kind {
     /// The first clip of the month.
     Month(usize),
-    /// A day's own line in the list view.
+    /// The first clip of the day.
     Day(usize),
-    /// Clips side by side. `headed` leaves room above for a new day's label.
-    Clips { clips: Range<usize>, headed: bool },
+    /// Clips side by side, all from one day.
+    Clips(Range<usize>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -34,49 +34,34 @@ pub(super) struct Layout {
 }
 
 impl Layout {
-    /// Grid rows carry the day above its first tile. The single-column list
-    /// gives each day a line instead.
-    pub fn new(
-        dates: impl Iterator<Item = NaiveDate>,
-        columns: usize,
-        row: f32,
-        list: bool,
-    ) -> Self {
+    /// Every day starts a new row, so a heading covers all clips below it.
+    pub fn new(dates: impl Iterator<Item = NaiveDate>, columns: usize, row: f32) -> Self {
         let mut layout = Self::default();
         let mut previous: Option<NaiveDate> = None;
-        let mut current: Option<(Range<usize>, bool)> = None;
         for (i, date) in dates.enumerate() {
             let new_day = previous != Some(date);
             let new_month =
                 previous.is_none_or(|p| (p.year(), p.month()) != (date.year(), date.month()));
             previous = Some(date);
-            if let Some((clips, headed)) = &mut current
-                && !new_month
+            if let Some(Band {
+                kind: Kind::Clips(clips),
+                ..
+            }) = layout.bands.last_mut()
+                && !new_day
                 && clips.len() < columns
-                && !list
             {
                 clips.end = i + 1;
-                *headed |= new_day;
                 continue;
             }
-            layout.close(current.take(), row);
             if new_month {
                 layout.push(Kind::Month(i), MONTH);
             }
-            if new_day && list {
+            if new_day {
                 layout.push(Kind::Day(i), DAY);
             }
-            current = Some((i..i + 1, new_day && !list));
+            layout.push(Kind::Clips(i..i + 1), row);
         }
-        layout.close(current, row);
         layout
-    }
-
-    fn close(&mut self, row: Option<(Range<usize>, bool)>, height: f32) {
-        if let Some((clips, headed)) = row {
-            let height = height + if headed { DAY } else { 0. };
-            self.push(Kind::Clips { clips, headed }, height);
-        }
     }
 
     fn push(&mut self, kind: Kind, height: f32) {
@@ -97,7 +82,7 @@ impl Layout {
     fn band(&self, clip: usize) -> Option<usize> {
         let at = self.bands.partition_point(|band| match &band.kind {
             Kind::Month(i) | Kind::Day(i) => *i <= clip,
-            Kind::Clips { clips, .. } => clips.start <= clip,
+            Kind::Clips(clips) => clips.start <= clip,
         });
         at.checked_sub(1)
     }
@@ -106,7 +91,7 @@ impl Layout {
     fn extent(&self, clip: usize) -> Option<(f32, f32)> {
         let at = self.band(clip)?;
         let mut first = at;
-        while first > 0 && !matches!(self.bands[first - 1].kind, Kind::Clips { .. }) {
+        while first > 0 && !matches!(self.bands[first - 1].kind, Kind::Clips(_)) {
             first -= 1;
         }
         let band = &self.bands[at];
@@ -135,7 +120,7 @@ impl Layout {
     /// How many rows these clips take up.
     pub fn rows(&self, clips: &Range<usize>) -> usize {
         let starts = |band: &&Band| match &band.kind {
-            Kind::Clips { clips: row, .. } => clips.contains(&row.start),
+            Kind::Clips(row) => clips.contains(&row.start),
             _ => false,
         };
         self.bands.iter().filter(starts).count()
@@ -143,9 +128,9 @@ impl Layout {
 
     /// Move by whole rows, keeping the column where the new row is long enough.
     pub fn step(&self, clip: usize, rows: isize) -> usize {
-        let is_row = |band: &&Band| matches!(band.kind, Kind::Clips { .. });
+        let is_row = |band: &&Band| matches!(band.kind, Kind::Clips(_));
         let range = |band: &Band| match &band.kind {
-            Kind::Clips { clips, .. } => clips.clone(),
+            Kind::Clips(clips) => clips.clone(),
             _ => unreachable!("only rows are kept"),
         };
         let Some(at) = self.band(clip) else {
@@ -177,7 +162,7 @@ impl Layout {
 /// Clips and full rows inside the viewport.
 pub(super) fn clips(bands: &[Band]) -> Range<usize> {
     let mut rows = bands.iter().filter_map(|band| match &band.kind {
-        Kind::Clips { clips, .. } => Some(clips),
+        Kind::Clips(clips) => Some(clips),
         _ => None,
     });
     let Some(first) = rows.next() else {
@@ -192,18 +177,6 @@ pub(super) fn scroll_top(handle: &ScrollHandle) -> f32 {
 
 pub(super) fn scroll_to(handle: &ScrollHandle, top: f32) {
     handle.set_offset(point(px(0.), px(-top)));
-}
-
-/// Consecutive clips recorded on the same day within a row.
-pub(super) fn runs(clips: Range<usize>, day: impl Fn(usize) -> NaiveDate) -> Vec<Range<usize>> {
-    let mut runs: Vec<Range<usize>> = vec![];
-    for i in clips {
-        match runs.last_mut() {
-            Some(run) if day(run.start) == day(i) => run.end = i + 1,
-            _ => runs.push(i..i + 1),
-        }
-    }
-    runs
 }
 
 /// Distinct games on the day that starts at `first`, in the order shown.
@@ -298,9 +271,9 @@ mod tests {
         NaiveDate::from_ymd_opt(2026, month, day).unwrap()
     }
 
-    fn rows(layout: &Layout) -> Vec<(Range<usize>, bool)> {
+    fn rows(layout: &Layout) -> Vec<Range<usize>> {
         let rows = layout.bands.iter().filter_map(|band| match &band.kind {
-            Kind::Clips { clips, headed } => Some((clips.clone(), *headed)),
+            Kind::Clips(clips) => Some(clips.clone()),
             _ => None,
         });
         rows.collect()
@@ -322,28 +295,26 @@ mod tests {
     }
 
     #[test]
-    fn days_share_rows_and_months_start_new_ones() {
-        let layout = Layout::new(dates().into_iter(), 3, 200., false);
-        assert_eq!(rows(&layout), [(0..3, true), (3..5, true), (5..7, true)]);
-        let months: Vec<_> = layout
+    fn every_day_and_month_starts_a_new_row() {
+        let layout = Layout::new(dates().into_iter(), 3, 200.);
+        assert_eq!(rows(&layout), [0..3, 3..4, 4..5, 5..6, 6..7]);
+        let headings: Vec<_> = layout
             .bands
             .iter()
-            .filter(|b| matches!(b.kind, Kind::Month(_)))
-            .map(|b| b.top)
+            .filter(|b| !matches!(b.kind, Kind::Clips(_)))
+            .map(|b| b.kind.clone())
             .collect();
-        let row = 200. + DAY;
-        assert_eq!(months, [0., MONTH + 2. * row]);
-        assert_eq!(layout.height, 2. * MONTH + 3. * row);
-        // A row that only continues a day needs no space for a label.
-        let layout = Layout::new(dates().into_iter().take(4), 2, 200., false);
-        assert_eq!(rows(&layout), [(0..2, true), (2..4, false)]);
-        assert_eq!(layout.height, MONTH + DAY + 400.);
-        assert_eq!(runs(3..5, |i| dates()[i]), [3..4, 4..5]);
+        use Kind::{Day, Month};
+        assert_eq!(
+            headings,
+            [Month(0), Day(0), Day(4), Month(5), Day(5), Day(6)]
+        );
+        assert_eq!(layout.height, 2. * MONTH + 4. * DAY + 5. * 200.);
 
-        let list = Layout::new(dates().into_iter(), 1, 72., true);
+        let list = Layout::new(dates().into_iter(), 1, 72.);
         assert_eq!(rows(&list).len(), 7);
         assert_eq!(list.height, 2. * MONTH + 4. * DAY + 7. * 72.);
-        let empty = Layout::new(std::iter::empty(), 3, 200., false);
+        let empty = Layout::new(std::iter::empty(), 3, 200.);
         assert!(empty.bands.is_empty() && empty.visible(0., 900.).is_empty());
         assert_eq!(empty.reveal(0, 0., 900., false), 0.);
     }
@@ -351,19 +322,19 @@ mod tests {
     #[test]
     fn a_long_history_builds_one_screen_and_covers_every_clip() {
         let days = (0..12_000).map(|i| date(12, 31) - chrono::Days::new(i / 7));
-        let layout = Layout::new(days, 4, 250., false);
+        let layout = Layout::new(days, 4, 250.);
         let mut seen = 0;
         for pair in layout.bands.windows(2) {
             assert_eq!(pair[0].top + pair[0].height, pair[1].top);
         }
-        for (clips, _) in rows(&layout) {
+        for clips in rows(&layout) {
             assert!(clips.start == seen && (1..=4).contains(&clips.len()));
             seen = clips.end;
         }
         assert_eq!(seen, 12_000);
         for top in [0., 1234.5, layout.height / 2., layout.height - 900.] {
             let bands = layout.visible(top, top + 900.);
-            assert!((3..=10).contains(&bands.len()));
+            assert!((3..=12).contains(&bands.len()));
             assert!(bands[0].top <= top);
             let last = bands.last().unwrap();
             assert!(last.top + last.height >= (top + 900.).min(layout.height) - 1.);
@@ -372,13 +343,13 @@ mod tests {
 
     #[test]
     fn revealing_a_clip_includes_its_headings_and_stays_in_range() {
-        let layout = Layout::new(dates().into_iter(), 3, 200., false);
+        let layout = Layout::new(dates().into_iter(), 3, 200.);
         assert_eq!(layout.reveal(2, 100., 400., false), 0.);
         // The last month's heading comes along with its first row.
-        let month = MONTH + 2. * (200. + DAY);
+        let month = MONTH + 2. * DAY + 3. * 200.;
         assert_eq!(layout.reveal(6, 0., 400., false), layout.height - 400.);
         assert_eq!(layout.reveal(5, layout.height, 250., false), month);
-        assert_eq!(layout.reveal(4, 0., 300., true), MONTH + 200. + DAY);
+        assert_eq!(layout.reveal(4, 0., 300., true), month - 200. - DAY);
         // An already visible clip stays put.
         assert_eq!(layout.reveal(3, 120., 600., false), 120.);
         assert_eq!(layout.clamp(9_999., 400.), layout.height - 400.);
@@ -387,14 +358,18 @@ mod tests {
 
     #[test]
     fn stepping_keeps_the_column_across_uneven_rows() {
-        let layout = Layout::new(dates().into_iter(), 3, 200., false);
-        assert_eq!(layout.step(2, 1), 4);
-        assert_eq!(layout.step(1, 1), 4);
-        assert_eq!(layout.step(4, 1), 6);
-        assert_eq!(layout.step(6, -1), 4);
-        assert_eq!(layout.step(5, -2), 0);
+        let layout = Layout::new(dates().into_iter(), 3, 200.);
+        assert_eq!(layout.step(2, 1), 3);
+        assert_eq!(layout.step(3, 1), 4);
+        assert_eq!(layout.step(3, -1), 0);
+        assert_eq!(layout.step(6, -1), 5);
         assert_eq!(layout.step(6, 1), 6);
         assert_eq!(layout.step(1, -1), 1);
-        assert_eq!(layout.step(0, 99), 5);
+        assert_eq!(layout.step(0, 99), 6);
+        // Eight clips on one day fill rows of three.
+        let layout = Layout::new((0..8).map(|_| date(12, 1)), 3, 200.);
+        assert_eq!(layout.step(1, 1), 4);
+        assert_eq!(layout.step(5, 1), 7);
+        assert_eq!(layout.step(7, -2), 1);
     }
 }

@@ -79,6 +79,9 @@ impl Gallery {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Button {
+        let dimmed = self
+            .panel
+            .is_some_and(|p| !p.is_settings() && p != Panel::Export);
         let maximized = window.is_maximized();
         let (max_label, max_icon) = if maximized {
             ("Restore", Icon::Restore)
@@ -89,11 +92,12 @@ impl Gallery {
             .id("title-bar")
             .role(Role::TitleBar)
             .aria_label("Reclip")
+            .relative()
             .h(px(HEIGHT))
             .flex_shrink_0()
             .bg(rgb(0x202020))
             .border_b_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(if dimmed { WELL } else { BORDER }))
             .child(self.toolbar(sidebar, width, cx).relative().when(
                 self.panel.is_some() && !self.in_settings(),
                 |r| {
@@ -102,7 +106,6 @@ impl Gallery {
                             .absolute()
                             .inset_0()
                             .occlude()
-                            .bg(rgba(0x00000070))
                             .when(CUSTOM, |d| d.window_control_area(WindowControlArea::Drag)),
                     )
                 },
@@ -127,6 +130,11 @@ impl Gallery {
                         Icon::Close,
                         cx,
                     ))
+            })
+            // Dim the whole bar behind a dialog. This takes no clicks, so the
+            // window can still be moved, minimized or closed.
+            .when(dimmed, |r| {
+                r.child(div().absolute().inset_0().bg(rgba(SCRIM)))
             })
     }
 
@@ -283,6 +291,15 @@ impl Gallery {
                                 .id("clip-name")
                                 .tooltip(hint(clip.name.clone())),
                         )
+                        // Buttons would otherwise drag the window.
+                        .child(
+                            row()
+                                .occlude()
+                                .flex_shrink_0()
+                                .ml(px(-4.))
+                                .child(self.favorite_button(clip, false, cx))
+                                .child(self.rename_button(clip, false, cx)),
+                        )
                     })
                     .when(wide && width - sidebar >= 856., |r| {
                         r.when_some(video, |r, v| {
@@ -301,10 +318,6 @@ impl Gallery {
                         })
                     }),
             )
-            .when_some(clip, |r, c| {
-                r.child(self.favorite_button(c, false, cx))
-                    .child(self.rename_button(c, false, cx))
-            })
             .child(
                 control("status", status.clone())
                     .h(px(32.))
@@ -312,6 +325,7 @@ impl Gallery {
                     .mr(px(2.))
                     .max_w(px(if width - sidebar >= 920. { 200. } else { 154. }))
                     .text_color(rgb(MUTED))
+                    .font_features(even_digits())
                     .hover(|s| s.bg(rgb(HOVER)))
                     .tooltip(hint(format!("{status} · Recording settings")))
                     .child(dot(color))
@@ -349,7 +363,7 @@ impl Gallery {
                     .child(save_label)
                     .when_some(self.snapshot.visible_key(), |b, key| {
                         b.child(
-                            mono(key)
+                            figures(key)
                                 .text_size(px(11.))
                                 .line_height(px(17.))
                                 .px(px(4.))

@@ -1,6 +1,6 @@
 # Working on Reclip
 
-Reclip is a lightweight, local Windows 11 x64 game recorder and clip editor. The owner cares about game frame times, idle resource use and quick sharing with friends. Keep capture independent of the UI. The interface is native Rust with GPUI, a dark neutral palette, a custom title bar, the bundled [Inter font](assets/fonts/README.md) and one primary color that the user picks (white by default). Draw highlights with `primary()` and text on them with `on_primary()`, never a fixed white. Match the [gallery](docs/gallery.png), [editor](docs/editor.png) and [fullscreen player](docs/fullscreen.png).
+Reclip is a lightweight, local Windows 11 x64 game recorder and clip editor. The owner cares about game frame times, idle resource use and quick sharing with friends. Keep capture independent of the UI. The interface is native Rust with GPUI, a dark neutral palette, a custom title bar, the bundled [Inter font](assets/fonts/README.md) and one primary color that the user picks (white by default). Draw highlights with `primary()` and text on them with `on_primary()`, never a fixed white. Use `figures()` for numbers that change or line up. Match the [gallery](docs/gallery.png), [editor](docs/editor.png) and [fullscreen player](docs/fullscreen.png).
 
 Start with [README.md](README.md) for an overview, [docs/guide.md](docs/guide.md) for user behavior and [docs/testing.md](docs/testing.md) for setup and manual checks. Read the relevant module and its tests before changing it. Use `git status -sb` and preserve unrelated local work.
 
