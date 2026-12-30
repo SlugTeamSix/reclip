@@ -1,5 +1,7 @@
 //! Types shared across Reclip's two processes. Only the gallery needs a renderer.
+mod audio;
 pub mod library;
+pub use audio::{AudioLevels, InputList, MicrophoneDevice, RecordingMix, SaveFeedback};
 pub mod updates;
 
 use std::path::PathBuf;
@@ -25,6 +27,9 @@ pub struct Settings {
     pub quality: Quality,
     pub audio: Audio,
     pub microphone: bool,
+    pub microphone_device: Option<MicrophoneDevice>,
+    pub mix: RecordingMix,
+    pub save_feedback: SaveFeedback,
     pub save_key: SaveKey,
     pub hide_capture_border: bool,
     pub update_reminders: bool,
@@ -72,6 +77,9 @@ impl Default for Settings {
             quality: Quality::Balanced,
             audio: Audio::Game,
             microphone: true,
+            microphone_device: None,
+            mix: RecordingMix::default(),
+            save_feedback: SaveFeedback::default(),
             save_key: SaveKey::F8,
             hide_capture_border: false,
             update_reminders: true,
@@ -79,57 +87,8 @@ impl Default for Settings {
     }
 }
 
-// Exact process image names. Avoid launchers, browsers and shared runtimes.
-pub const DEFAULT_GAMES: &[(&str, &str)] = &[
-    ("bg3.exe", "Baldur's Gate 3"),
-    ("bg3_dx11.exe", "Baldur's Gate 3"),
-    ("BlackOps3.exe", "Black Ops III"),
-    ("BlackOpsColdWar.exe", "Black Ops Cold War"),
-    ("cod.exe", "Call of Duty"),
-    ("cs2.exe", "Counter-Strike 2"),
-    ("Cyberpunk2077.exe", "Cyberpunk 2077"),
-    ("DeadByDaylight-Win64-Shipping.exe", "Dead by Daylight"),
-    ("Destiny2.exe", "Destiny 2"),
-    ("dota2.exe", "Dota 2"),
-    ("eldenring.exe", "Elden Ring"),
-    ("EscapeFromTarkov.exe", "Escape from Tarkov"),
-    ("FortniteClient-Win64-Shipping.exe", "Fortnite"),
-    ("GTA5.exe", "GTA V"),
-    ("GTA5_Enhanced.exe", "GTA V Enhanced"),
-    ("helldivers2.exe", "Helldivers 2"),
-    ("League of Legends.exe", "League of Legends"),
-    ("Marvel-Win64-Shipping.exe", "Marvel Rivals"),
-    ("Minecraft.Windows.exe", "Minecraft"),
-    ("Overwatch.exe", "Overwatch"),
-    ("r5apex.exe", "Apex Legends"),
-    ("r5apex_dx12.exe", "Apex Legends"),
-    ("RainbowSix.exe", "Rainbow Six Siege"),
-    ("RDR2.exe", "Red Dead Redemption 2"),
-    ("RobloxPlayerBeta.exe", "Roblox"),
-    ("RocketLeague.exe", "Rocket League"),
-    ("RustClient.exe", "Rust"),
-    ("SoTGame.exe", "Sea of Thieves"),
-    ("Stardew Valley.exe", "Stardew Valley"),
-    ("Terraria.exe", "Terraria"),
-    ("TslGame.exe", "PUBG"),
-    ("VALORANT-Win64-Shipping.exe", "VALORANT"),
-    ("Warframe.x64.exe", "Warframe"),
-    ("Wow.exe", "World of Warcraft"),
-];
-
-/// Show the same title in game detection, live status and clip filenames.
-pub fn game_label(exe: &str) -> &str {
-    if let Some((_, title)) = DEFAULT_GAMES
-        .iter()
-        .find(|(file, _)| file.eq_ignore_ascii_case(exe))
-    {
-        return title;
-    }
-    match exe.rsplit_once('.') {
-        Some((name, extension)) if extension.eq_ignore_ascii_case("exe") => name,
-        _ => exe,
-    }
-}
+mod games;
+pub use games::{DEFAULT_GAMES, game_label, game_lookup, upgrade_default_games};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Quality {
@@ -252,6 +211,12 @@ pub struct Snapshot {
     #[serde(default)]
     pub microphone: MicStatus,
     #[serde(default)]
+    pub inputs: InputList,
+    #[serde(default)]
+    pub testing_input: bool,
+    #[serde(default)]
+    pub start_on_login: bool,
+    #[serde(default)]
     pub updates: updates::UpdateInfo,
     #[serde(default)]
     pub border: BorderStatus,
@@ -300,6 +265,14 @@ pub enum Command {
     SetBuffer(u32),
     SetAudio(Audio),
     SetMicrophone(bool),
+    SelectMicrophone(Option<MicrophoneDevice>),
+    SetMix(RecordingMix),
+    WatchAudio(bool),
+    RefreshInputs,
+    TestInput(bool),
+    SetStartOnLogin(bool),
+    SetSaveFeedback(SaveFeedback),
+    AddMissingGames,
     SetSaveKey(SaveKey),
     SetHideCaptureBorder(bool),
     SetUpdateReminders(bool),

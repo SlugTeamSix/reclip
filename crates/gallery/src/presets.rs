@@ -241,7 +241,7 @@ impl Gallery {
             }))
     }
 
-    // Only imported clips can contain several tracks. A byte-for-byte copy
+    // For imported clips with unknown track roles, a byte-for-byte copy
     // preserves even the ones the player didn't select for preview.
     pub(super) fn track_notice(
         &self,

@@ -137,9 +137,28 @@ The [allocation measurements](measurements/save-heap.csv) exclude the replay and
 
 The default microphone adds 96,000 bytes of PCM per second of continuous input at 48 kHz, 16 bits and one channel. That works out to 2.88 MB for 30 seconds and 11.52 MB for 120 seconds, before packet overhead and keyframe alignment. The recorder skips long packets of digital silence. Muting discards the live microphone queue. Saves already in progress keep their own references.
 
-The [save measurements](measurements/microphone-save.csv) compare stereo playback alone with the same input plus microphone. The median extra writer CPU time was **6.45 ms per 30-second save** and **24.21 ms per 120-second save**. Timing includes aligning the samples, mixing, AAC encoding and writing the MP4 to a local temporary file. It excludes capture, video encoding, full-size video I/O and the final disk sync.
+The [Preview 6 save measurements](measurements/microphone-save.csv) compare stereo playback alone with the same input plus microphone. The median extra writer CPU time was **6.45 ms per 30-second save** and **24.21 ms per 120-second save**. Timing includes aligning the samples, mixing, AAC encoding and writing the MP4 to a local temporary file. It excludes capture, video encoding, full-size video I/O and the final disk sync.
 
 Each duration used one warm-up pair (trial 0) and eight alternating pairs on a shared Linux VM. The inputs were synthetic 10 ms audio packets and minimal H.264 sample headers. The figures above are medians of the paired differences in thread CPU time. Individual differences ranged from −6.50 to +15.66 ms at 30 seconds and from −103.17 to +80.34 ms at 120 seconds. Use these figures to gauge the amount of work in the writer. They cannot predict frame times in a Windows game.
+
+### Fan noise and editable audio
+
+[Noise suppression and the gate](../crates/recorder/src/mic_filter.rs) run only on save. The suppressor tracks the noise floor in four frequency bands. The optional gate works on the filtered level before the volume slider and holds for 160 ms before fading over 85 ms. The original input meters run only with Audio open. The gallery receives level readings up to ten times a second, without any audio samples.
+
+In [filter-only measurements](measurements/microphone-filter.csv), suppression required a median 14.45 ms of thread CPU time for 30 seconds of mono audio. With the gate at −45 dBFS it took 16.20 ms, or 64.82 ms for two minutes. This includes filter initialization and 1,024-sample blocks of synthetic speech and fan noise. We rotated the order over nine timed trials after warm-up on a shared Linux x64 VM with Rust 1.101.0. The filter used 96 bytes of state and a fixed 4 KiB band array on the stack.
+
+We decoded the saved AAC from a ten-second fixture. A fan-only interval went from −42.1 to −56.3 dBFS with suppression. The spoken phrase went from −24.0 to −24.7 dBFS. Adding the gate silenced the fan-only intervals. A quieter synthetic speaker lost some soft sounds at this threshold, so the gate starts off. A real fan can remain audible during speech.
+
+| Save profile | CPU for 30 s | Writer heap for 30 s | CPU for 120 s | Writer heap for 120 s |
+| --- | ---: | ---: | ---: | ---: |
+| Both filters off | 287 ms | 0.54 MB | 1,176 ms | 0.59 MB |
+| Suppression, the default | 294 ms | 0.54 MB | 1,271 ms | 0.59 MB |
+| Suppression and gate | 298 ms | 0.54 MB | 1,280 ms | 0.59 MB |
+| Both filters and separate tracks | 703 ms | 0.79 MB | 3,022 ms | 0.93 MB |
+
+The [save tests](measurements/preview7-save.csv) used six timed runs per profile and length after one warm-up, rotating the order. They measured the entire release-mode save call, including AAC encoding, file staging and publication on a local disk. The input combined deterministic 48 kHz stereo game audio and a mono microphone signal with minimal 60 fps H.264 sample headers. The table gives median thread CPU time and median peak additional live bytes requested from the Rust allocator. It excludes the replay itself, stack and graphics allocations, full-size video I/O and the cost of playing a game. Shared host load affected elapsed times, especially during the 120-second runs.
+
+**Keep separate audio tracks** uses the same buffered samples and a single filtering pass. It adds two AAC encodes and about 0.92 MB to a 30-second file in this test. The extra CPU work happens on the writer thread. Playback defaults to the combined mix. Before exposing per-source controls the gallery [verifies the track headers](../crates/media/src/split.rs), including the two stereo labels and their order.
 
 ### Rolling replay tests
 

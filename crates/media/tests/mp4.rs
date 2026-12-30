@@ -695,3 +695,258 @@ fn preview_seeks_steps_loops_and_pauses_at_selection_end() -> Result<()> {
     assert!(changes.is_closed());
     Ok(())
 }
+
+// The first track intentionally carries a third frequency. This distinguishes
+// the saved mix from accidental fallback to it when a voice should be absent.
+fn three_track_fixture(dir: &Path) -> Result<PathBuf> {
+    let path = dir.join("three tracks.mp4");
+    let mut ffmpeg = Command::new("ffmpeg");
+    ffmpeg.args(["-v", "error", "-nostdin"]);
+    for source in [
+        "color=c=blue:s=320x180:r=30:d=2",
+        "sine=frequency=440:sample_rate=48000:duration=2",
+        "sine=frequency=1000:sample_rate=48000:duration=2",
+        "sine=frequency=500:sample_rate=48000:duration=0.7,adelay=1000,apad=whole_dur=2",
+    ] {
+        ffmpeg.args(["-f", "lavfi", "-i", source]);
+    }
+    let status = ffmpeg
+        .args([
+            "-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:a", "-ac:a:0", "2", "-ac:a:1",
+            "2", "-ac:a:2", "1", "-c:a", "aac", "-threads", "1", "-c:v", "libx264", "-pix_fmt",
+            "yuv420p", "-bf", "0", "-g", "120",
+        ])
+        .args([
+            "-metadata:s:a:0",
+            "handler_name=Reclip Mix",
+            "-metadata:s:a:1",
+            "handler_name=Game",
+            "-metadata:s:a:2",
+            "handler_name=Microphone",
+            "-disposition:a:0",
+            "default",
+            "-disposition:a:1",
+            "0",
+            "-disposition:a:2",
+            "0",
+        ])
+        .arg(&path)
+        .status()?;
+    ensure!(status.success(), "Could not generate separate-track sample");
+    Ok(path)
+}
+
+fn append_audio_marker(path: &Path) -> Result<()> {
+    use std::io::Write;
+    fs::OpenOptions::new()
+        .append(true)
+        .open(path)?
+        .write_all(b"\0\0\0\x10freeRCL7MIX1")?;
+    Ok(())
+}
+
+// Decode the share independently of the platform used to render it.
+fn mono(path: &Path) -> Result<Vec<f32>> {
+    let output = Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(path)
+        .args([
+            "-map", "0:a:0", "-f", "f32le", "-ac", "1", "-ar", "48000", "pipe:1",
+        ])
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "Couldn't decode the exported audio"
+    );
+    Ok(output
+        .stdout
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| f32::from_le_bytes(*bytes))
+        .collect())
+}
+
+fn level(pcm: &[f32], ms: usize, hz: f32) -> f32 {
+    let samples = &pcm[ms * 48..(ms + 100) * 48];
+    let mut x = 0.;
+    let mut y = 0.;
+    for (i, &sample) in samples.iter().enumerate() {
+        let (s, c) = (std::f32::consts::TAU * hz * i as f32 / 48000.).sin_cos();
+        x += sample * s;
+        y += sample * c;
+    }
+    x.hypot(y) * 2.0 / samples.len() as f32
+}
+
+#[test]
+#[ignore = "needs FFmpeg with libx264 for three-track fixture generation"]
+fn only_marked_recordings_allow_remix_and_missing_stems_cannot_be_substituted() -> Result<()> {
+    use reclip_media::TrackMix;
+    let dir = tempfile::tempdir()?;
+    let imported = three_track_fixture(dir.path())?;
+    let info = probe(&imported)?;
+    assert_eq!(info.audio_tracks, 3);
+    assert!(!info.split_audio);
+    let request = ExportOptions {
+        mix: Some(TrackMix { game: 100, mic: 0 }),
+        ..Quality::Source.into()
+    };
+    assert!(export(&imported, dir.path(), 0, u64::MAX, request, |_| {}).is_err());
+    let player = Player::open_with_mix(imported.clone(), 160, request.mix);
+    player.notifications().recv_blocking()?;
+    assert!(player.poll().error.is_some());
+    drop(player);
+    let copy = export(&imported, dir.path(), 0, u64::MAX, Quality::Source, |_| {})?;
+    assert!(fs::read(copy)? == fs::read(&imported)?);
+    // A matching footer and track count cannot compensate for a swapped
+    // microphone and game track.
+    let swapped = dir.path().join("swapped.mp4");
+    let status = Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(&imported)
+        .args([
+            "-map", "0:v", "-map", "0:a:0", "-map", "0:a:2", "-map", "0:a:1", "-c", "copy",
+        ])
+        .arg(&swapped)
+        .status()?;
+    ensure!(status.success(), "Could not rearrange fixture audio");
+    append_audio_marker(&swapped)?;
+    assert!(probe(&swapped).is_err());
+    assert!(export(&swapped, dir.path(), 0, u64::MAX, request, |_| {}).is_err());
+    let invalid = fixture(dir.path(), Audio::TwoTracks)?;
+    append_audio_marker(&invalid)?;
+    assert!(probe(&invalid).is_err());
+    assert!(export(&invalid, dir.path(), 0, u64::MAX, Quality::Source, |_| {}).is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs FFmpeg with libx264 for three-track fixture generation"]
+fn game_only_rejects_swapped_stereo_tracks_and_changed_audio_labels() -> Result<()> {
+    use reclip_media::TrackMix;
+    let dir = tempfile::tempdir()?;
+    let path = three_track_fixture(dir.path())?;
+    append_audio_marker(&path)?;
+    assert!(probe(&path)?.split_audio);
+    let original = fs::read(&path)?;
+    // This fixture has a final moov with four contiguous trak boxes.
+    // Swap only the stereo boxes, preserving even the original track IDs.
+    let tracks: Vec<_> = original
+        .windows(8)
+        .enumerate()
+        .filter_map(|(i, bytes)| (&bytes[4..] == b"trak").then_some(i))
+        .collect();
+    let [_, mix, game, mic] = tracks[..] else {
+        panic!("Unexpected fixture tracks")
+    };
+    let mut swapped = original.clone();
+    swapped[mix..mic].rotate_left(game - mix);
+    let mut renamed = original.clone();
+    let label = original[game..mic]
+        .windows(5)
+        .position(|b| b == b"Game\0")
+        .unwrap();
+    renamed[game + label] = b'N';
+    let request = ExportOptions {
+        mix: Some(TrackMix { game: 100, mic: 0 }),
+        ..Quality::Source.into()
+    };
+    for (name, data) in [("stereo.mp4", swapped), ("name.mp4", renamed)] {
+        let edited = dir.path().join(name);
+        fs::write(&edited, data)?;
+        let error = probe(&edited).unwrap_err();
+        assert!(format!("{error:#}").contains("Reclip mix, game and microphone"));
+        assert!(export(&edited, dir.path(), 0, u64::MAX, request, |_| {}).is_err());
+        let preview = Player::open_with_mix(edited, 160, request.mix);
+        preview.notifications().recv_blocking()?;
+        let state = preview.poll();
+        assert!(state.error.is_some() && state.info.is_none() && state.frame.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs FFmpeg with libx264 and ffprobe to verify track separation"]
+fn split_exports_render_only_the_selected_sound_and_trim_both_stems() -> Result<()> {
+    use reclip_media::TrackMix;
+    let dir = tempfile::tempdir()?;
+    let path = three_track_fixture(dir.path())?;
+    append_audio_marker(&path)?;
+    let original = fs::read(&path)?;
+    let info = probe(&path)?;
+    assert!(info.split_audio && info.audio_tracks == 3);
+    let preview = Player::open_with_mix(path.clone(), 160, Some(TrackMix { game: 40, mic: 30 }));
+    preview.set_muted(true);
+    preview.seek(1_200);
+    let at_cut = wait_for(&preview, |s| s.position_ms == 1_200 && s.frame.is_some())?;
+    assert!(at_cut.info.is_some_and(|source| source.split_audio));
+    assert!(!at_cut.playing);
+    drop(preview);
+    let share =
+        |quality: Quality, mix: Option<TrackMix>, remove_audio, start, end| -> Result<PathBuf> {
+            let options = ExportOptions {
+                mix,
+                remove_audio,
+                ..quality.into()
+            };
+            let estimate = options.estimate(&info, start, end).unwrap();
+            assert!(!estimate.direct_copy);
+            let output = export(&path, dir.path(), start, end, options, |_| {})?;
+            let saved = probe(&output)?;
+            assert!(!saved.split_audio);
+            let silent = remove_audio || mix.is_some_and(TrackMix::silent);
+            assert_eq!(saved.audio_tracks, u32::from(!silent));
+            assert!(saved.duration_ms.abs_diff(end - start) <= 40);
+            Ok(output)
+        };
+    for (quality, mix) in [
+        (Quality::Source, None),
+        (Quality::Fit10, Some(TrackMix::default())),
+    ] {
+        let pcm = mono(&share(quality, mix, false, 0, 2000)?)?;
+        assert!(level(&pcm, 1200, 440.) > 0.04);
+        assert!(level(&pcm, 1200, 500.) < 0.002 && level(&pcm, 1200, 1000.) < 0.002);
+    }
+    let cut = |game, mic| {
+        mono(&share(
+            Quality::Compact,
+            Some(TrackMix { game, mic }),
+            false,
+            400,
+            1600,
+        )?)
+    };
+    let game = cut(100, 0)?;
+    let voice = cut(0, 100)?;
+    let both = cut(40, 30)?;
+    for pcm in [&game, &voice, &both] {
+        assert!(level(pcm, 850, 440.) < 0.002);
+        assert!(level(pcm, 200, 500.) < 0.002);
+    }
+    assert!(level(&game, 850, 500.) < 0.002 && level(&voice, 850, 1000.) < 0.002);
+    let game_level = level(&game, 850, 1000.);
+    let mic_level = level(&voice, 850, 500.);
+    assert!(game_level > 0.04 && mic_level > 0.04);
+    assert!((level(&both, 850, 1000.) / game_level - 0.40).abs() < 0.08);
+    assert!((level(&both, 850, 500.) / mic_level - 0.30).abs() < 0.08);
+    assert!((level(&both, 200, 1000.) / game_level - 0.40).abs() < 0.08);
+    let marker = voice.iter().position(|sample| sample.abs() > 0.02).unwrap() / 48;
+    assert!(marker.abs_diff(600) < 35, "voice starts at {marker}ms");
+    share(
+        Quality::Fit20,
+        Some(TrackMix { game: 0, mic: 0 }),
+        false,
+        0,
+        2000,
+    )?;
+    share(
+        Quality::Source,
+        Some(TrackMix { game: 50, mic: 60 }),
+        true,
+        400,
+        1600,
+    )?;
+    assert!(fs::read(&path)? == original);
+    Ok(())
+}

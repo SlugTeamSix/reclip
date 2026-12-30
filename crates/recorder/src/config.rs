@@ -8,12 +8,24 @@ use directories::BaseDirs;
 use reclip_core::{MAX_SECONDS, MIN_SECONDS, Settings};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub paused: bool,
+    #[serde(default)]
+    pub catalog_version: u8,
     #[serde(flatten)]
     pub settings: Settings,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            paused: false,
+            catalog_version: 1,
+            settings: Settings::default(),
+        }
+    }
 }
 
 pub fn location() -> Result<PathBuf> {
@@ -31,6 +43,13 @@ pub fn load(path: &Path) -> Result<Preferences> {
         serde_json::from_slice(&bytes).context("Invalid Reclip settings")?;
     let settings = &mut config.settings;
     settings.buffer_seconds = settings.buffer_seconds.clamp(MIN_SECONDS, MAX_SECONDS);
+    settings.mix = settings.mix.clamped();
+    if let Some(device) = &settings.microphone_device {
+        ensure!(
+            !device.id.trim().is_empty() && !device.id.contains('\0') && device.id.len() <= 4096,
+            "Invalid microphone ID"
+        );
+    }
     ensure!(
         settings.folder.is_absolute(),
         "The clips folder must be an absolute path"
@@ -41,6 +60,10 @@ pub fn load(path: &Path) -> Result<Preferences> {
         if !games.iter().any(|g| g.eq_ignore_ascii_case(&name)) {
             games.push(name);
         }
+    }
+    if config.catalog_version == 0 {
+        reclip_core::upgrade_default_games(&mut games);
+        config.catalog_version = 1;
     }
     settings.games = games;
     Ok(config)
@@ -111,6 +134,55 @@ mod tests {
         store(&path, &pref).unwrap();
         assert_eq!(load(&path).unwrap(), pref);
         assert_eq!(fs::read(&clip).unwrap(), b"old clip");
+    }
+
+    #[test]
+    fn catalog_upgrades_only_apply_to_legacy_preferences() {
+        let fresh = Preferences::default();
+        assert_eq!(fresh.catalog_version, 1);
+        let legacy: Preferences = serde_json::from_str(r#"{"games":[]}"#).unwrap();
+        assert_eq!(legacy.catalog_version, 0);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, b"{\"games\":[]}").unwrap();
+        let old = load(&path).unwrap();
+        assert!(old.settings.games.is_empty());
+        assert_eq!(old.catalog_version, fresh.catalog_version);
+        store(&path, &old).unwrap();
+        assert_eq!(load(&path).unwrap(), old);
+    }
+
+    #[test]
+    fn audio_preferences_and_custom_game_lists_survive_an_upgrade() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"games":["My Game.exe"],"audio":"Off","mix":{"mic_level":211,"gate_db":-95}}"#,
+        )
+        .unwrap();
+        let mut pref = load(&path).unwrap();
+        assert_eq!(pref.settings.games, ["My Game.exe"]);
+        assert_eq!(pref.catalog_version, 1);
+        assert_eq!(pref.settings.mix.game_level, 100);
+        assert_eq!(pref.settings.mix.mic_level, 150);
+        assert_eq!(pref.settings.mix.gate_db, Some(-70));
+        assert!(pref.settings.mix.suppression);
+        assert!(!pref.settings.mic_enabled());
+        pref.settings.microphone_device = Some(reclip_core::MicrophoneDevice {
+            id: "{stable-id}".into(),
+            name: "Headset microphone".into(),
+        });
+        pref.settings.mix.separate_tracks = true;
+        pref.settings.save_feedback = reclip_core::SaveFeedback::Both;
+        store(&path, &pref).unwrap();
+        assert_eq!(load(&path).unwrap(), pref);
+        fs::write(
+            &path,
+            r#"{"microphone_device":{"id":"a\u0000b","name":"Desk"}}"#,
+        )
+        .unwrap();
+        assert!(load(&path).is_err());
     }
 
     #[test]

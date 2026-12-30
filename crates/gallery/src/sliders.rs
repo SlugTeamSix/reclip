@@ -20,6 +20,7 @@ pub enum Track {
     Trim,
     Volume,
     Buffer,
+    Audio(crate::audio::Knob),
 }
 
 pub enum Drag {
@@ -168,6 +169,7 @@ impl Gallery {
             ),
             Track::Volume => ("volume", "Preview volume"),
             Track::Buffer => ("buffer", "Replay length in seconds"),
+            Track::Audio(knob) => knob.label(),
         };
         div()
             .id(id)
@@ -231,8 +233,11 @@ impl Gallery {
         let large = track == Track::Buffer;
         let radius = if large { 6. } else { 5. };
         let bar = if large { 4. } else { 3. };
-        let min = if large { MIN_SECONDS as f64 } else { 0. };
-        let max = if large { MAX_SECONDS as f64 } else { 100. };
+        let (min, max) = match track {
+            Track::Buffer => (MIN_SECONDS as f64, MAX_SECONDS as f64),
+            Track::Audio(knob) => knob.bounds(),
+            _ => (0., 100.),
+        };
         self.track(track, cx)
             .h(px(26.))
             .px(px(10.))
@@ -246,7 +251,9 @@ impl Gallery {
                         "right" | "up" => 1,
                         _ => return,
                     };
-                    if large {
+                    if let Track::Audio(knob) = track {
+                        app.nudge_audio(knob, step, cx);
+                    } else if large {
                         let value = (app.snapshot.settings.buffer_seconds as i32 + step)
                             .clamp(MIN_SECONDS as i32, MAX_SECONDS as i32);
                         app.send(Command::SetBuffer(value as u32), cx);
@@ -312,6 +319,7 @@ impl Gallery {
                         }
                     }
                     Track::Volume => self.set_volume(fraction),
+                    Track::Audio(knob) => self.drag_audio(*knob, fraction),
                     Track::Buffer => self.buffer_preview = Some(buffer_seconds(fraction)),
                 }
             }
@@ -329,6 +337,7 @@ impl Gallery {
         {
             editor.history.record(before, editor.trim);
         }
+        self.commit_audio(cx);
         if let Some(value) = self.buffer_preview.take()
             && value != self.snapshot.settings.buffer_seconds
         {

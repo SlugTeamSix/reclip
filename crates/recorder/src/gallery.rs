@@ -3,7 +3,7 @@
 use crate::{Input, platform};
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
-use reclip_core::Snapshot;
+use reclip_core::{AudioLevels, Snapshot};
 use std::{
     io::{BufRead, BufReader, Write},
     process::{Child, Command, Stdio},
@@ -14,9 +14,15 @@ use std::{
     thread,
 };
 
+#[derive(Default)]
+struct Pending {
+    state: Option<Snapshot>,
+    levels: Option<AudioLevels>,
+}
+
 pub struct Gallery {
     child: Child,
-    latest: Arc<Mutex<Option<Snapshot>>>,
+    latest: Arc<Mutex<Pending>>,
     wake: SyncSender<()>,
 }
 
@@ -61,20 +67,31 @@ impl Gallery {
                 let _ = tx.send(Input::Closed(pid));
             })?;
 
-        let latest = Arc::new(Mutex::new(None));
+        let latest = Arc::new(Mutex::new(Pending::default()));
         let shared = latest.clone();
         let (wake, receiver) = sync_channel(1);
         thread::Builder::new()
             .name("gallery-state".into())
             .spawn(move || {
                 while receiver.recv().is_ok() {
-                    let Some(state) = shared.lock().take() else {
+                    let update = std::mem::take(&mut *shared.lock());
+                    let mut line = Vec::new();
+                    if let Some(state) = update.state {
+                        if serde_json::to_writer(&mut line, &state).is_err() {
+                            continue;
+                        }
+                        line.push(b'\n');
+                    }
+                    if let Some(levels) = update.levels {
+                        line.push(b'@');
+                        if serde_json::to_writer(&mut line, &levels).is_err() {
+                            continue;
+                        }
+                        line.push(b'\n');
+                    }
+                    if line.is_empty() {
                         continue;
-                    };
-                    let Ok(mut line) = serde_json::to_vec(&state) else {
-                        continue;
-                    };
-                    line.push(b'\n');
+                    }
                     if output
                         .write_all(&line)
                         .and_then(|_| output.flush())
@@ -92,9 +109,14 @@ impl Gallery {
     }
 
     pub fn send(&self, state: &Snapshot) {
-        *self.latest.lock() = Some(state.clone());
+        self.latest.lock().state = Some(state.clone());
         let _ = self.wake.try_send(());
     }
+    pub fn meters(&self, levels: AudioLevels) {
+        self.latest.lock().levels = Some(levels);
+        let _ = self.wake.try_send(());
+    }
+
     pub fn pid(&self) -> u32 {
         self.child.id()
     }

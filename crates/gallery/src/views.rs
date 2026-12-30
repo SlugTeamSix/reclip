@@ -432,7 +432,11 @@ impl Gallery {
                 window.focus_next(cx);
             }
         } else if key == "escape" {
-            if self.panel.is_some() {
+            if self.panel == Some(Panel::Audio) && self.audio.choosing {
+                self.audio.choosing = false;
+                window.focus(&self.panel_focus, cx);
+                cx.notify();
+            } else if self.panel.is_some() {
                 self.change_panel(None, window, cx);
             } else {
                 self.toast = None;
@@ -447,6 +451,7 @@ impl Gallery {
         } else if let Some(panel) = self.panel {
             match (key, panel) {
                 ("f5", Panel::Windows) => self.send(Command::Refresh, cx),
+                ("f5", Panel::Audio) => self.send(Command::RefreshInputs, cx),
                 _ => return,
             }
         } else if mods.control {

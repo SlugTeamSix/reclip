@@ -305,7 +305,7 @@ impl Gallery {
             tools.child(
                 small(
                     clip_id("grid-copy", &file),
-                    "Copy original MP4",
+                    "Copy original MP4 with all audio tracks",
                     Icon::CopyFile,
                 )
                 .on_click(cx.listener(move |app, _, _, cx| app.copy_file(file.clone(), cx))),

@@ -1,5 +1,8 @@
 //! Event-driven WASAPI. Process loopback includes the target’s children
 //! only. Failure never broadens the capture scope to system audio.
+mod inputs;
+pub use inputs::devices;
+
 use anyhow::{Context, Result, ensure};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -13,12 +16,20 @@ use windows_sys::Win32::System::{
 };
 
 use super::{
-    audio_clock::{Packet, deliver, take_pcm},
+    audio_clock::{Packet, PacketClock, take_pcm},
     audio_route::{self, AudioSource, Device, Route},
 };
 use crate::replay::{MIC_FRAME, PCM_FRAME, SAMPLE_RATE, SECOND, Sound};
 
 struct Apartment;
+
+impl Apartment {
+    fn enter() -> Result<Self> {
+        let result = unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) };
+        ensure!(result >= 0, "Cannot initialize audio COM (0x{result:08X})");
+        Ok(Self)
+    }
+}
 
 impl Drop for Apartment {
     fn drop(&mut self) {
@@ -40,8 +51,8 @@ fn direction(device: Device) -> Direction {
     }
 }
 
-fn start_stream(route: Route, stop: &AtomicBool, format: &WaveFormat) -> Result<Option<Stream>> {
-    let mut client = match route {
+fn automatic_client(route: Route) -> Result<AudioClient> {
+    Ok(match route {
         Route::Game(pid) => AudioClient::new_application_loopback_client(pid, true)
             .join()
             .context("Game audio requires a Windows version with process loopback")?,
@@ -52,7 +63,14 @@ fn start_stream(route: Route, stop: &AtomicBool, format: &WaveFormat) -> Result<
         Route::FixedDefault(device) => DeviceEnumerator::new()?
             .get_default_device(direction(device))?
             .get_iaudioclient()?,
-    };
+    })
+}
+
+fn start_stream(
+    mut client: AudioClient,
+    stop: &AtomicBool,
+    format: &WaveFormat,
+) -> Result<Option<Stream>> {
     if stop.load(Ordering::Acquire) {
         return Ok(None);
     }
@@ -76,6 +94,7 @@ fn start_stream(route: Route, stop: &AtomicBool, format: &WaveFormat) -> Result<
 
 pub fn capture_audio(
     source: AudioSource,
+    device: Option<&str>,
     stop: &AtomicBool,
     ready: impl FnOnce(),
     mut push: impl FnMut(Sound),
@@ -83,9 +102,7 @@ pub fn capture_audio(
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
-    let result = unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) };
-    ensure!(result >= 0, "Cannot initialize audio COM (0x{result:08X})");
-    let _apartment = Apartment;
+    let _apartment = Apartment::enter()?;
     let mut frequency = 0i64;
     ensure!(
         unsafe { QueryPerformanceFrequency(&mut frequency) } != 0 && frequency > 0,
@@ -106,13 +123,21 @@ pub fn capture_audio(
         frame / 2,
         mask,
     );
-    let Some(stream) =
-        audio_route::start(source, stop, |route| start_stream(route, stop, &format))?
-    else {
+    let open = |client| start_stream(client, stop, &format);
+    let stream = match (source, device) {
+        // A chosen input must never switch to another microphone on failure.
+        (AudioSource::Microphone, Some(id)) => {
+            let input = inputs::selected(id).context("Selected microphone unavailable")?;
+            open(input.get_iaudioclient()?)?
+        }
+        _ => audio_route::start(source, stop, |route| open(automatic_client(route)?))?,
+    };
+    let Some(stream) = stream else {
         return Ok(());
     };
     ready();
     let mut last_packet = Instant::now();
+    let mut clock = PacketClock::default();
     let mut batch = Vec::with_capacity(8);
     let mut pcm = Vec::new();
     while !stop.load(Ordering::Acquire) {
@@ -133,6 +158,8 @@ pub fn capture_audio(
             }
             pcm.truncate(read as usize * frame);
             batch.push(Packet {
+                position: info.index,
+                discontinuity: info.flags.data_discontinuity,
                 timestamp: (!info.flags.timestamp_error).then_some(info.timestamp),
                 frames: read,
                 pcm: take_pcm(&mut pcm, info.flags.silent, read as usize),
@@ -147,7 +174,7 @@ pub fn capture_audio(
                 "Audio clock stopped"
             );
             let tick = (i128::from(now) * i128::from(SECOND) / i128::from(frequency)) as u64;
-            deliver(&mut batch, tick, &mut push);
+            clock.deliver(&mut batch, tick, &mut push);
         } else if source == AudioSource::Microphone
             && last_packet.elapsed() >= Duration::from_secs(3)
         {

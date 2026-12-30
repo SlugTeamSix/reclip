@@ -7,12 +7,17 @@ pub use audio_route::AudioSource;
 #[cfg(windows)]
 mod desktop;
 #[cfg(windows)]
+mod feedback;
+#[cfg(windows)]
 mod tray;
 
 #[cfg(windows)]
+pub(crate) use feedback::play_tone;
+#[cfg(windows)]
 pub use {
-    audio::capture_audio,
+    audio::{capture_audio, devices},
     desktop::{desktop, focus_gallery, unchanged},
+    feedback::{save_sound, set_start_on_login, start_on_login},
     tray::{Tray, show_error},
 };
 
@@ -111,6 +116,7 @@ mod development {
     pub fn focus_gallery(_: u32) {}
     pub fn capture_audio(
         _: super::AudioSource,
+        _: Option<&str>,
         _: &AtomicBool,
         _: impl FnOnce(),
         _: impl FnMut(Sound),
@@ -123,6 +129,16 @@ mod development {
     pub fn desktop(_: Option<&[String]>) -> std::io::Result<Desktop> {
         Ok(Desktop::default())
     }
+    pub fn devices() -> anyhow::Result<Vec<reclip_core::MicrophoneDevice>> {
+        Ok(Vec::new())
+    }
+    pub fn start_on_login() -> bool {
+        false
+    }
+    pub fn set_start_on_login(_: bool) -> anyhow::Result<()> {
+        anyhow::bail!("Startup registration requires Windows")
+    }
+    pub fn save_sound() {}
     pub fn writer_priority() {}
     pub fn show_error(error: &str) {
         eprintln!("Reclip: {error}");

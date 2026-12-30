@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use tempfile::{Builder, TempPath};
 
-use super::{Info, backend, open, open_expected};
+use super::{Info, TrackMix, backend, open, open_expected};
 
 const MIN_VIDEO_BPS: u64 = 350_000;
 const HD_VIDEO_BPS: u64 = 1_600_000;
@@ -16,7 +16,8 @@ const SHARE_AUDIO_BPS: u64 = 96_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quality {
-    /// Keep source dimensions. An untrimmed clip is copied without re-encoding.
+    /// Keep source dimensions. A full clip with no audio edits or separate
+    /// Reclip tracks can be copied without re-encoding.
     Source,
     /// Cap resolution, frame rate and bitrate for smaller uploads.
     Compact,
@@ -113,6 +114,9 @@ impl Quality {
 pub struct ExportOptions {
     pub quality: Quality,
     pub remove_audio: bool,
+    /// Applied only to a recognized Reclip split recording. A share never
+    /// includes its isolated microphone or game tracks.
+    pub mix: Option<TrackMix>,
     /// For a size limit that can sustain either 720p60 or 1080p30, spend
     /// the budget on larger frames. Other tiers and direct copies are unchanged.
     pub prefer_detail: bool,
@@ -123,6 +127,7 @@ impl From<Quality> for ExportOptions {
         Self {
             quality,
             remove_audio: false,
+            mix: None,
             prefer_detail: false,
         }
     }
@@ -139,6 +144,10 @@ pub struct Estimate {
 }
 
 impl ExportOptions {
+    fn silent(self) -> bool {
+        self.remove_audio || self.mix.is_some_and(TrackMix::silent)
+    }
+
     /// Estimate the same plan used at export. A selection that cannot fit
     /// the chosen budget has no valid estimate.
     pub fn estimate(self, info: &Info, start_ms: u64, end_ms: u64) -> Option<Estimate> {
@@ -187,7 +196,7 @@ impl ExportOptions {
         if current.direct_copy || (current.width >= width && current.height >= height) {
             return None;
         }
-        let audio = if info.has_audio() && !self.remove_audio {
+        let audio = if info.has_audio() && !self.silent() {
             SHARE_AUDIO_BPS
         } else {
             0
@@ -198,8 +207,10 @@ impl ExportOptions {
 
     fn plan(self, info: &Info, duration: u64) -> Result<Plan> {
         ensure!(duration > 0, "Select part of the clip before exporting");
+        let mix = info.checked_mix(self.mix)?;
         let limit = self.quality.limit();
-        if !self.remove_audio
+        if !self.silent()
+            && !info.split_audio
             && duration == info.duration_ms
             && (self.quality == Quality::Source || limit.is_some_and(|cap| info.bytes <= cap))
         {
@@ -217,7 +228,7 @@ impl ExportOptions {
         } else {
             128_000
         };
-        let audio_bps = if self.remove_audio { 0 } else { source_audio };
+        let audio_bps = if self.silent() { 0 } else { source_audio };
         let source_bps = info.bytes.saturating_mul(8_000) / info.duration_ms;
         let mut video_bps = source_bps
             .saturating_sub(source_audio)
@@ -263,6 +274,7 @@ impl ExportOptions {
             fps,
             video_bps: video_bps as u32,
             audio_bps: audio_bps as u32,
+            mix: mix.filter(|_| audio_bps > 0),
         }))
     }
 }
@@ -286,6 +298,7 @@ pub(super) struct Encoding {
     pub fps: f64,
     pub video_bps: u32,
     pub audio_bps: u32,
+    pub mix: Option<TrackMix>,
 }
 
 /// Make the recorder's exceptional long-GOP cut in a private staging folder.
@@ -496,7 +509,9 @@ impl ExportControl {
                                 let (current, source) = open(path)?;
                                 ensure!(
                                     current.bytes == info.bytes
-                                        && current.duration_ms == info.duration_ms,
+                                        && current.duration_ms == info.duration_ms
+                                        && current.split_audio == info.split_audio
+                                        && current.audio_tracks == info.audio_tracks,
                                     "The original clip changed during export"
                                 );
                                 source
@@ -576,6 +591,13 @@ impl ExportControl {
             }
         }
         ensure!(copied == size, "The original clip changed during export");
+        // A same-size replacement between probing and opening the file
+        // must never turn an ordinary copy into a share of private stems.
+        drop(writer);
+        ensure!(
+            !super::marked_split(output, copied)?,
+            "Separate audio tracks detected during copy. Refresh the library."
+        );
         Ok(())
     }
 }
@@ -702,7 +724,81 @@ mod tests {
             duration_ms: 30_000,
             bytes: 36_000_000,
             audio_tracks: 1,
+            split_audio: false,
         }
+    }
+
+    #[test]
+    fn a_staged_copy_cannot_publish_an_unexpected_split_recording() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("clip.mp4");
+        let output = staged_mp4(dir.path())?;
+        let plain = b"\0\0\0\x10free12345678";
+        fs::write(&path, plain)?;
+        let result =
+            ExportControl::default().copy_original(&path, &output, plain.len() as u64, |step| {
+                if step == ExportProgress::Copying(0) {
+                    fs::write(&path, b"\0\0\0\x10freeRCL7MIX1").unwrap();
+                }
+            });
+        assert!(result.unwrap_err().to_string().contains("Reclip"));
+        Ok(())
+    }
+
+    #[test]
+    fn split_sources_never_copy_the_original_and_reject_invalid_balances() -> Result<()> {
+        let mut src = Info {
+            bytes: 5_000_000,
+            audio_tracks: 3,
+            split_audio: true,
+            ..info()
+        };
+        for quality in [
+            Quality::Source,
+            Quality::Fit10,
+            Quality::Fit20,
+            Quality::Compact,
+            Quality::Hevc,
+            Quality::Av1,
+        ] {
+            for mix in [
+                None,
+                Some(TrackMix::default()),
+                Some(TrackMix { game: 75, mic: 30 }),
+                Some(TrackMix { game: 100, mic: 0 }),
+                Some(TrackMix { game: 0, mic: 0 }),
+            ] {
+                let mut options = ExportOptions {
+                    mix,
+                    ..quality.into()
+                };
+                let Plan::Render(profile) = options.plan(&src, src.duration_ms)? else {
+                    panic!("a share must not include the isolated tracks");
+                };
+                assert_eq!(profile.audio_bps == 0, mix.is_some_and(TrackMix::silent));
+                assert_eq!(
+                    profile.mix,
+                    mix.filter(|m| *m != TrackMix::default() && !m.silent())
+                );
+                options.remove_audio = true;
+                let Plan::Render(silent) = options.plan(&src, src.duration_ms)? else {
+                    panic!("a silent share must not copy the original");
+                };
+                assert_eq!(silent.audio_bps, 0);
+                assert_eq!(silent.mix, None);
+            }
+        }
+        let mut request = ExportOptions {
+            mix: Some(TrackMix { game: 101, mic: 0 }),
+            ..Quality::Source.into()
+        };
+        assert!(request.plan(&src, src.duration_ms).is_err());
+        request.mix = Some(TrackMix { game: 100, mic: 0 });
+        src.split_audio = false;
+        assert!(request.plan(&src, src.duration_ms).is_err());
+        request.mix = None;
+        assert!(matches!(request.plan(&src, src.duration_ms)?, Plan::Copy));
+        Ok(())
     }
 
     #[test]

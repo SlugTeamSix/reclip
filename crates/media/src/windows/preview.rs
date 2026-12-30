@@ -3,7 +3,6 @@
 //! GPU surface, read back the latest frame, and sleep indefinitely when paused.
 
 use std::{
-    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU8, Ordering},
@@ -21,16 +20,18 @@ use windows::{
     },
     Media::{
         Core::MediaSource,
+        Editing::{MediaClip, MediaComposition},
         Playback::{MediaPlayer, MediaPlayerFailedEventArgs},
         VideoFrame,
     },
+    Storage::StorageFile,
     Win32::System::WinRT::IMemoryBufferByteAccess,
     core::{IInspectable, Interface, RuntimeType},
 };
 
-use super::{Apartment, file, millis, timespan};
+use super::{Source, millis, timespan};
 use crate::{
-    Frame, Info,
+    Frame, Info, TrackMix,
     player::{Playback, Worker},
 };
 
@@ -193,11 +194,56 @@ impl Surfaces {
     }
 }
 
-pub(crate) fn play(path: &Path, info: &Info, size: (u32, u32), worker: &Worker) -> Result<()> {
-    let _apartment = Apartment::enter()?;
+fn poster(
+    file: &StorageFile,
+    composition: Option<&MediaComposition>,
+    position: u64,
+    size: (u32, u32),
+) -> Result<Frame> {
+    if let Some(composition) = composition {
+        return super::thumbnail(composition, position, size, false);
+    }
+    // Ordinary file playback needs a separate composition only when the
+    // paused frame server fails to provide a poster.
+    let composition = MediaComposition::new()?;
+    let clip = MediaClip::CreateFromFileAsync(file)?.join()?;
+    composition.Clips()?.Append(&clip)?;
+    super::thumbnail(&composition, position, size, false)
+}
+
+pub(crate) fn play(
+    source: Source,
+    info: &Info,
+    size: (u32, u32),
+    mix: Option<TrackMix>,
+    worker: &Worker,
+) -> Result<()> {
+    // Reuse the validated clip and its apartment. The composition owns the
+    // clip for custom mixes. Ordinary previews can release the clip now.
+    let composition = mix
+        .map(|levels| {
+            super::compose(
+                &source.clip,
+                0..info.duration_ms,
+                Some(levels),
+                levels.silent(),
+            )
+        })
+        .transpose()
+        .context("Can't prepare audio preview")?;
+    drop(source.clip);
     let preview = Preview {
         player: MediaPlayer::new()?,
-        source: MediaSource::CreateFromStorageFile(&file(path)?)?,
+        source: match &composition {
+            Some(composition) => {
+                // Bound compositor output too, before D3D readback. A custom
+                // audio mix does not need a second full-resolution video.
+                let stream =
+                    composition.GeneratePreviewMediaStreamSource(size.0 as i32, size.1 as i32)?;
+                MediaSource::CreateFromMediaStreamSource(&stream)?
+            }
+            None => MediaSource::CreateFromStorageFile(&source.file)?,
+        },
     };
     let player = &preview.player;
     player.SetAutoPlay(false)?;
@@ -337,9 +383,13 @@ pub(crate) fn play(path: &Path, info: &Info, size: (u32, u32), worker: &Worker) 
             // Still extraction is best-effort. Some containers have no
             // thumbnail for the final sample even though playback works.
             // Retain the current image and keep accepting play and seek.
-            frame = crate::thumbnails(path, &[cursor.position], size.0)
-                .ok()
-                .and_then(|mut frames| frames.pop());
+            frame = poster(
+                &source.file,
+                composition.as_ref(),
+                cursor.position.min(info.duration_ms - 1),
+                size,
+            )
+            .ok();
             poster_at = None;
         }
         if frame.is_some()

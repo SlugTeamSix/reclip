@@ -1,5 +1,7 @@
 use crate::{
-    Input, platform,
+    Input,
+    audio_panel::Meter,
+    platform,
     platform::AudioSource,
     replay::{Picture, Replay},
     selection,
@@ -28,6 +30,10 @@ pub struct Session {
     stop: Arc<AtomicBool>,
     video: Option<JoinHandle<()>>,
     mic_stop: Option<Arc<AtomicBool>>,
+    game_meter: Arc<Meter>,
+    mic_meter: Arc<Meter>,
+    meter_enabled: bool,
+    mic_device: Option<String>,
 }
 
 impl Session {
@@ -58,6 +64,8 @@ impl Session {
         let scope = settings.audio;
         let stop = Arc::new(AtomicBool::new(false));
         let replay = Arc::new(Mutex::new(Replay::new(settings.buffer_seconds)));
+        let game_meter = Arc::new(Meter::default());
+        let meter = game_meter.clone();
         let ring = replay.clone();
         let flag = stop.clone();
 
@@ -99,6 +107,8 @@ impl Session {
                                 if let Err(e) = start_audio(
                                     id,
                                     source,
+                                    None,
+                                    meter.clone(),
                                     cancelled.clone(),
                                     Arc::downgrade(&ring),
                                     control.clone(),
@@ -138,7 +148,32 @@ impl Session {
             stop,
             video: Some(video),
             mic_stop: None,
+            game_meter,
+            mic_meter: Arc::new(Meter::default()),
+            meter_enabled: false,
+            mic_device: settings.microphone_device.as_ref().map(|d| d.id.clone()),
         })
+    }
+
+    pub fn enable_meters(&mut self, enabled: bool) {
+        self.meter_enabled = enabled;
+        self.game_meter.enable(enabled);
+        self.mic_meter.enable(enabled);
+    }
+
+    pub fn read_meters(&self) -> reclip_core::AudioLevels {
+        reclip_core::AudioLevels {
+            game_db: self.game_meter.read(),
+            mic_db: self.mic_meter.read(),
+        }
+    }
+
+    pub fn select_microphone(&mut self, id: Option<String>, tx: &Sender<Input>) {
+        if id != self.mic_device {
+            // No samples from the previously selected endpoint in a new save.
+            self.set_microphone(false, tx);
+            self.mic_device = id;
+        }
     }
 
     // Only called after the video session starts. Repeated Started events
@@ -148,6 +183,9 @@ impl Session {
             if let Some(stop) = self.mic_stop.take() {
                 stop.store(true, Ordering::Release);
                 self.replay.lock().clear_mic();
+                // A late callback from the old device cannot reach the new meter.
+                self.mic_meter = Arc::new(Meter::default());
+                self.mic_meter.enable(self.meter_enabled);
             }
             return Some(MicStatus::Inactive);
         }
@@ -158,6 +196,8 @@ impl Session {
         let result = start_audio(
             self.id,
             AudioSource::Microphone,
+            self.mic_device.clone(),
+            self.mic_meter.clone(),
             stop.clone(),
             Arc::downgrade(&self.replay),
             tx.clone(),
@@ -203,6 +243,8 @@ impl Drop for Session {
 fn start_audio(
     id: u64,
     source: AudioSource,
+    device: Option<String>,
+    meter: Arc<Meter>,
     stop: Arc<AtomicBool>,
     replay: Weak<Mutex<Replay>>,
     tx: Sender<Input>,
@@ -227,6 +269,7 @@ fn start_audio(
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     platform::capture_audio(
                         source,
+                        device.as_deref(),
                         &stop,
                         || report(None),
                         |sound| {
@@ -236,6 +279,7 @@ fn start_audio(
                                 return;
                             };
                             failures = 0;
+                            meter.observe(&sound.pcm);
                             // Serialize the final cancellation check with clear_mic.
                             // Even a pending callback cannot restore muted audio.
                             let mut replay = replay.lock();

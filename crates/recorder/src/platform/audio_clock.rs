@@ -3,6 +3,8 @@
 use crate::replay::{AUDIO_JITTER_FRAMES, SAMPLE_RATE, SECOND, Sound};
 
 pub struct Packet {
+    pub position: u64,
+    pub discontinuity: bool,
     pub timestamp: Option<u64>,
     pub frames: u32,
     pub pcm: Vec<u8>,
@@ -26,20 +28,63 @@ pub fn take_pcm(pcm: &mut Vec<u8>, silent: bool, frames: usize) -> Vec<u8> {
     }
 }
 
-pub fn deliver(batch: &mut Vec<Packet>, now: u64, push: &mut impl FnMut(Sound)) {
-    let mut remaining: u64 = batch.iter().map(|p| u64::from(p.frames)).sum();
-    for packet in batch.drain(..) {
-        let pts = packet
+/// Some drivers supply a reliable frame counter even when QPC timestamps
+/// are unusable. Avoid repeatedly splicing audio at scheduler wake times.
+#[derive(Default)]
+pub struct PacketClock {
+    anchor: Option<Anchor>,
+}
+
+struct Anchor {
+    position: u64,
+    pts: u64,
+    next: u64,
+}
+
+impl PacketClock {
+    fn timestamp(&mut self, packet: &Packet, now: u64, remaining: u64) -> u64 {
+        let real = packet
             .timestamp
-            .filter(|&time| time > 0 && now.abs_diff(time) <= SECOND)
-            .unwrap_or_else(|| now.saturating_sub(remaining * SECOND / u64::from(SAMPLE_RATE)));
-        remaining -= u64::from(packet.frames);
-        // Silent packets count towards timing but need no storage.
-        if !packet.pcm.is_empty() {
-            push(Sound {
-                pts,
-                pcm: packet.pcm,
-            });
+            .filter(|&t| t > 0 && now.abs_diff(t) <= SECOND);
+        let next = packet.position.saturating_add(u64::from(packet.frames));
+        let pts =
+            real.unwrap_or_else(|| now.saturating_sub(remaining * SECOND / u64::from(SAMPLE_RATE)));
+        if real.is_none()
+            && !packet.discontinuity
+            && let Some(a) = self.anchor.as_mut()
+            && a.next == packet.position
+        {
+            // Map the absolute frame distance once, so fractional packet
+            // durations never accumulate rounding errors. Re-anchor after a
+            // pause or if the device drifts more than 20 ms from wall time.
+            let elapsed =
+                (packet.position - a.position).saturating_mul(SECOND) / u64::from(SAMPLE_RATE);
+            let predicted = a.pts.saturating_add(elapsed);
+            if predicted.abs_diff(pts) <= SECOND / 50 {
+                a.next = next;
+                return predicted;
+            }
+        }
+        self.anchor = Some(Anchor {
+            position: packet.position,
+            pts,
+            next,
+        });
+        pts
+    }
+
+    pub fn deliver(&mut self, batch: &mut Vec<Packet>, now: u64, push: &mut impl FnMut(Sound)) {
+        let mut remaining: u64 = batch.iter().map(|p| u64::from(p.frames)).sum();
+        for packet in batch.drain(..) {
+            let pts = self.timestamp(&packet, now, remaining);
+            remaining -= u64::from(packet.frames);
+            // Silent packets count towards timing but need no storage.
+            if !packet.pcm.is_empty() {
+                push(Sound {
+                    pts,
+                    pcm: packet.pcm,
+                });
+            }
         }
     }
 }
@@ -87,14 +132,17 @@ mod tests {
     fn zero_pcm_advances_the_fallback_clock_without_storing_sound() {
         let mut batch = [1, 0, 1, 0]
             .into_iter()
-            .map(|level| Packet {
+            .enumerate()
+            .map(|(i, level)| Packet {
+                position: i as u64 * 480,
+                discontinuity: false,
                 timestamp: None,
                 frames: 480,
                 pcm: take_pcm(&mut vec![level; 480 * 4], false, 480),
             })
             .collect();
         let mut times = Vec::new();
-        deliver(&mut batch, SECOND, &mut |sound| {
+        PacketClock::default().deliver(&mut batch, SECOND, &mut |sound| {
             times.push(SECOND - sound.pts)
         });
         assert_eq!(times, [400_000, 200_000]);
@@ -105,7 +153,10 @@ mod tests {
         let now = SECOND * 60;
         let mut batch = vec![None, Some(0), Some(7), None, Some(now - 90_000)]
             .into_iter()
-            .map(|timestamp| Packet {
+            .enumerate()
+            .map(|(i, timestamp)| Packet {
+                position: i as u64 * 480,
+                discontinuity: false,
                 timestamp,
                 frames: 480,
                 pcm: vec![1; 4],
@@ -113,8 +164,73 @@ mod tests {
             .collect::<Vec<_>>();
         batch[1].pcm.clear();
         let mut times = Vec::new();
-        deliver(&mut batch, now, &mut |sound| times.push(now - sound.pts));
+        PacketClock::default().deliver(&mut batch, now, &mut |sound| times.push(now - sound.pts));
         assert_eq!(times, [500_000, 300_000, 200_000, 90_000]);
         assert!(batch.is_empty());
+    }
+
+    #[test]
+    fn fallback_tracks_frames_through_jitter_but_honors_gaps_and_real_time() {
+        let mut clock = PacketClock::default();
+        let mut read = |step: u64, end: u64, discontinuity, timestamp| {
+            let p = Packet {
+                position: step * 480u64,
+                discontinuity,
+                timestamp,
+                frames: 480,
+                pcm: vec![],
+            };
+            clock.timestamp(&p, end, 480)
+        };
+        let t = SECOND * 100;
+        assert_eq!(read(0, t + 100_000, false, None), t);
+        assert_eq!(read(1, t + 280_000, false, Some(0)), t + 100_000);
+        assert_eq!(read(2, t + 315_000, false, Some(7)), t + 200_000);
+        // Missing frames, flagged discontinuities, a long device pause
+        // with no index change, and repeated unknown positions all reset.
+        assert_eq!(read(4, t + 500_000, false, None), t + 400_000);
+        assert_eq!(read(5, t + 695_000, true, None), t + 595_000);
+        assert_eq!(
+            read(6, t + 2 * SECOND, false, None),
+            t + 2 * SECOND - 100_000
+        );
+        assert_eq!(
+            read(6, t + 2 * SECOND + 81_000, false, None),
+            t + 2 * SECOND - 19_000
+        );
+        assert_eq!(
+            read(
+                7,
+                t + 2 * SECOND + 190_000,
+                false,
+                Some(t + 2 * SECOND + 75_000)
+            ),
+            t + 2 * SECOND + 75_000
+        );
+    }
+
+    #[test]
+    fn fallback_bounds_drift_with_unusual_packet_sizes_and_device_rates() {
+        for ppm in [999_500, 1_000_000, 1_000_500] {
+            let mut clock = PacketClock::default();
+            let mut p = Packet {
+                position: 0,
+                discontinuity: false,
+                timestamp: None,
+                frames: 479,
+                pcm: vec![],
+            };
+            for _ in 0..120_000 {
+                let ideal = p.position * SECOND / u64::from(SAMPLE_RATE);
+                let adjusted = ideal * ppm / 1_000_000;
+                let end = SECOND + adjusted + u64::from(p.frames) * SECOND / u64::from(SAMPLE_RATE);
+                let pts = clock.timestamp(&p, end, u64::from(p.frames));
+                assert!(pts.abs_diff(SECOND + adjusted) <= SECOND / 50);
+                if ppm == 1_000_000 {
+                    assert_eq!(pts, SECOND + ideal);
+                }
+                p.position += u64::from(p.frames);
+            }
+        }
     }
 }

@@ -2,6 +2,29 @@ use super::*;
 use crate::replay::Replay;
 use std::{io::Cursor, process::Command};
 
+fn raw() -> RecordingMix {
+    RecordingMix {
+        suppression: false,
+        ..RecordingMix::default()
+    }
+}
+
+fn save(clip: Clip, folder: &Path, game: &str, when: DateTime<Local>) -> Result<PathBuf> {
+    save_with_mix(clip, folder, game, when, raw())
+}
+
+fn mux(clip: &Clip, stream: &mut (impl Write + Seek)) -> Result<()> {
+    mux_with_mix(clip, stream, raw())
+}
+
+impl Pcm<'_> {
+    fn planar(&mut self, offset: i64, end: i64, block: &mut [f32; 2 * BLOCK]) {
+        let mut mono = [0.; BLOCK];
+        self.read(offset, end, block, &mut mono);
+        add_voice(block, &mono);
+    }
+}
+
 fn pcm_packet(pts: u64, count: usize, amplitude: i16) -> Sound {
     let mut pcm = Vec::with_capacity(count * PCM_FRAME);
     for _ in 0..count {
@@ -48,7 +71,7 @@ fn fractional_qpc_ticks_do_not_pull_in_the_previous_mic_sample() {
             .collect(),
     })];
     let mut block = [0.0; BLOCK * 2];
-    Pcm::new(&clip, base).planar(0, 3, &mut block);
+    Pcm::new(&clip, base, raw()).planar(0, 3, &mut block);
     assert_eq!(&block[..3], &[0.125, 0.25, 0.0]);
     assert_eq!(&block[BLOCK..BLOCK + 3], &[0.125, -0.25, 0.0]);
 }
@@ -69,7 +92,7 @@ fn microphone_follows_its_own_clock_without_doubling_overlaps() {
         Arc::new(mic_packet(base + 17 * ms, 480, 16384)),
         Arc::new(mic_packet(base + 30 * ms, 480, 4096)),
     ];
-    let mut pcm = Pcm::new(&clip, base);
+    let mut pcm = Pcm::new(&clip, base, raw());
     let mut block = [0.0; BLOCK * 2];
     for offset in [0, BLOCK] {
         pcm.planar(offset as i64, 1536, &mut block);
@@ -117,7 +140,7 @@ fn sync_handles_leading_audio_jitter_and_silence() {
         pictures: vec![],
         sounds,
     };
-    let mut stream = Pcm::new(&clip, base);
+    let mut stream = Pcm::new(&clip, base, raw());
     let mut block = [0.0; BLOCK * 2];
     stream.planar(0, i64::MAX, &mut block);
     assert!(block[..120].iter().all(|&s| s == 0.25));
@@ -146,7 +169,7 @@ fn a_packet_spanning_three_blocks_preserves_the_next_jitter_correction() {
             Arc::new(pcm_packet(base + 48 * SECOND / 1000, 48, 4096)),
         ],
     };
-    let mut pcm = Pcm::new(&clip, base);
+    let mut pcm = Pcm::new(&clip, base, raw());
     let mut block = [0.0; 2 * BLOCK];
     for offset in [0, BLOCK] {
         pcm.planar(offset as i64, i64::MAX, &mut block);
@@ -193,6 +216,63 @@ fn timed_clip(end: u64) -> Clip {
         pictures,
         sounds,
     }
+}
+
+#[test]
+fn independently_scaled_pcm_is_also_the_source_of_each_solo_track() {
+    let mut clip = timed_clip(48000);
+    clip.mic = vec![Arc::new(mic_packet(0, 48000, 16384))];
+    let mut stereo = [0.; BLOCK * 2];
+    let mut mono = [0.; BLOCK];
+    for (game_level, mic_level) in [(50, 25), (0, 100), (100, 0), (150, 150), (0, 0)] {
+        let opt = RecordingMix {
+            game_level,
+            mic_level,
+            ..raw()
+        };
+        let mut pcm = Pcm::new(&clip, 0, opt);
+        pcm.read(0, 48000, &mut stereo, &mut mono);
+        let game = f32::from(game_level) * 0.25 / 100.;
+        let voice = f32::from(mic_level) * 0.5 / 100.;
+        assert!(stereo[..BLOCK].iter().all(|&s| s == game));
+        assert!(stereo[BLOCK..].iter().all(|&s| s == -game));
+        assert!(mono.iter().all(|&s| s == voice));
+        add_voice(&mut stereo, &mono);
+        assert_eq!(stereo[0], mix(game, voice));
+        assert_eq!(stereo[BLOCK], mix(-game, voice));
+    }
+}
+
+#[test]
+fn mic_diagnostic_only_counts_audible_samples_in_the_selection() {
+    let mut clip = timed_clip(48000);
+    assert!(!voice_after_filter(&clip, raw()));
+    clip.mic = vec![Arc::new(mic_packet(0, 24000, 128))];
+    assert!(voice_after_filter(&clip, raw()));
+    assert!(!voice_after_filter(
+        &clip,
+        RecordingMix {
+            gate_db: Some(-30),
+            ..raw()
+        }
+    ));
+    assert!(!voice_after_filter(
+        &clip,
+        RecordingMix {
+            mic_level: 0,
+            ..raw()
+        }
+    ));
+    clip.trim_lead_ms = 500;
+    assert!(!voice_after_filter(&clip, raw()));
+    clip.mic.push(Arc::new(tone(SECOND / 2, 500., 1)));
+    assert!(voice_after_filter(
+        &clip,
+        RecordingMix {
+            gate_db: Some(-45),
+            ..RecordingMix::default()
+        }
+    ));
 }
 
 #[test]
@@ -525,6 +605,7 @@ fn sparse_replay_strips_the_long_gop_lead_and_keeps_audio_in_sync() {
     let clip = replay.snapshot().unwrap();
     assert!((4016..=4017).contains(&clip.trim_lead_ms));
     let temp = tempfile::tempdir().unwrap();
+    let mut editable = clip.clone();
     let path = save(clip, temp.path(), "sparse", Local::now()).unwrap();
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
     let info = reclip_media::probe(&path).unwrap();
@@ -576,6 +657,65 @@ fn sparse_replay_strips_the_long_gop_lead_and_keeps_audio_in_sync() {
         decoded.stdout[decoded.stdout.len() - 2] > 200,
         "lost final green frame"
     );
+
+    // Repeat with editable tracks. A mic marker entirely before the trim
+    // must never be attached, including to the isolated microphone stream.
+    for second in [3, 6, 33] {
+        for n in 0..50 {
+            editable.mic.push(Arc::new(tone(
+                base + second * SECOND + n * SECOND / 100,
+                500.,
+                1,
+            )));
+        }
+    }
+    let path = save_with_mix(
+        editable,
+        temp.path(),
+        "editable",
+        Local::now(),
+        RecordingMix {
+            separate_tracks: true,
+            ..raw()
+        },
+    )
+    .unwrap();
+    use reclip_media::{ExportOptions, Quality, TrackMix, export, probe};
+    let info = probe(&path).unwrap();
+    assert!(info.split_audio);
+    assert_eq!(info.audio_tracks, 3);
+    assert!(info.duration_ms.abs_diff(30_000) <= 80);
+    assert_tones(
+        &path,
+        &[
+            (100, false, false),
+            (1100, false, true),
+            (2100, true, false),
+            (29100, true, true),
+        ],
+    );
+    for (game, mic) in [(100, 0), (0, 100), (0, 0)] {
+        let options = ExportOptions {
+            mix: Some(TrackMix { game, mic }),
+            ..Quality::Source.into()
+        };
+        let out = export(&path, temp.path(), 50, 3000, options, |_| {}).unwrap();
+        let result = probe(&out).unwrap();
+        assert!(!result.split_audio);
+        if game == 0 && mic == 0 {
+            assert!(!result.has_audio());
+        } else {
+            assert_eq!(result.audio_tracks, 1);
+            assert_tones(
+                &out,
+                &[
+                    (50, false, false),
+                    (1100, false, game == 100),
+                    (2100, mic == 100, false),
+                ],
+            );
+        }
+    }
 }
 
 // Run with cargo test --release -p reclip-recorder -- --ignored --nocapture

@@ -15,7 +15,9 @@ struct Inventory {
     minimized: Vec<u64>,
 }
 
-fn process_names() -> io::Result<HashMap<u32, String>> {
+fn process_names(filter: Option<&[String]>) -> io::Result<HashMap<u32, String>> {
+    // Only the open window picker needs unrelated application titles.
+    let matches = filter.map(reclip_core::game_lookup);
     // A single snapshot avoids opening process handles to games.
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -39,7 +41,9 @@ fn process_names() -> io::Result<HashMap<u32, String>> {
                 .position(|&c| c == 0)
                 .unwrap_or(entry.szExeFile.len());
             let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-            names.insert(entry.th32ProcessID, name);
+            if matches.as_ref().is_none_or(|accepts| accepts(&name)) {
+                names.insert(entry.th32ProcessID, name);
+            }
             if Process32NextW(snapshot, &mut entry) == 0 {
                 break;
             }
@@ -105,18 +109,14 @@ unsafe extern "system" fn collect(hwnd: HWND, context: LPARAM) -> i32 {
 }
 
 pub fn desktop(filter: Option<&[String]>) -> io::Result<Desktop> {
-    let mut processes = process_names()?;
-    if let Some(games) = filter {
-        // Only the open window picker needs unrelated application titles.
-        processes.retain(|_, image| games.iter().any(|game| game.eq_ignore_ascii_case(image)));
-        if processes.is_empty() {
-            // The controller still needs the foreground for its cheap change
-            // check, but no window can match this set of executables.
-            return Ok(Desktop {
-                foreground: unsafe { GetForegroundWindow() as u64 },
-                ..Default::default()
-            });
-        }
+    let processes = process_names(filter)?;
+    if filter.is_some() && processes.is_empty() {
+        // The controller still needs the foreground for its cheap change
+        // check, but no window can match this set of executables.
+        return Ok(Desktop {
+            foreground: unsafe { GetForegroundWindow() as u64 },
+            ..Default::default()
+        });
     }
     let mut inventory = Inventory {
         processes,

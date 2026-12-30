@@ -19,7 +19,10 @@ use windows::{
     },
     Media::{
         Core::{CodecCategory, CodecKind, CodecQuery},
-        Editing::{MediaClip, MediaComposition, MediaTrimmingPreference, VideoFramePrecision},
+        Editing::{
+            BackgroundAudioTrack, MediaClip, MediaComposition, MediaTrimmingPreference,
+            VideoFramePrecision,
+        },
         MediaProperties::{AudioEncodingProperties, MediaEncodingProfile, VideoEncodingQuality},
         Transcoding::TranscodeFailureReason,
     },
@@ -31,7 +34,7 @@ use windows_collections::IIterable;
 use windows_future::{AsyncOperationProgressHandler, AsyncOperationWithProgressCompletedHandler};
 
 use super::{
-    Frame, Info,
+    Frame, Info, TrackMix,
     export::{Codec, Encoding},
 };
 
@@ -70,24 +73,52 @@ fn file(path: &Path) -> Result<StorageFile> {
         .with_context(|| format!("Can't open {}", path.display()))
 }
 
-fn clip(path: &Path) -> Result<MediaClip> {
-    MediaClip::CreateFromFileAsync(&file(path)?)?
-        .join()
-        .context("Can't load the MP4")
-}
-
 pub(super) struct Source {
     clip: MediaClip,
-    // Drop the clip before closing this worker's apartment.
+    file: StorageFile,
+    // Drop both WinRT objects before closing this worker's apartment.
     _apartment: Apartment,
 }
 
-pub(super) fn open(path: &Path, expected: Option<Codec>) -> Result<(Info, Source)> {
+fn check_split(source: &MediaClip) -> Result<()> {
+    let tracks = source.EmbeddedAudioTracks()?;
+    ensure!(
+        tracks.Size()? == 3,
+        "Windows did not expose all three Reclip audio tracks"
+    );
+    for (index, channels) in [2, 2, 1].into_iter().enumerate() {
+        let format = tracks.GetAt(index as u32)?.GetAudioEncodingProperties()?;
+        // WinRT can return the AAC subtype name or the equivalent Media
+        // Foundation GUID (MFAudioFormat_AAC or MEDIASUBTYPE_RAW_AAC1).
+        let subtype = format.Subtype()?.to_string_lossy().to_ascii_lowercase();
+        let aac = matches!(
+            subtype.trim_matches(['{', '}']),
+            "aac" | "00001610-0000-0010-8000-00aa00389b71" | "000000ff-0000-0010-8000-00aa00389b71"
+        );
+        ensure!(
+            aac && format.SampleRate()? == 48_000 && format.ChannelCount()? == channels,
+            "Unexpected Reclip audio layout. Can't identify the microphone track."
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn open(
+    path: &Path,
+    expected: Option<Codec>,
+    split_audio: bool,
+) -> Result<(Info, Source)> {
     let _apartment = Apartment::enter()?;
-    let source = clip(path)?;
+    let file = file(path)?;
+    let source = MediaClip::CreateFromFileAsync(&file)?
+        .join()
+        .context("Can't load the MP4")?;
     let properties = source.GetVideoEncodingProperties()?;
     if let Some(codec) = expected {
         codec.verify(&properties.Subtype()?.to_string_lossy())?;
+    }
+    if split_audio {
+        check_split(&source)?;
     }
     let rate = properties.FrameRate()?;
     Ok((
@@ -98,9 +129,11 @@ pub(super) fn open(path: &Path, expected: Option<Codec>) -> Result<(Info, Source
             fps: f64::from(rate.Numerator()?) / f64::from(rate.Denominator()?),
             bytes: 0,
             audio_tracks: source.EmbeddedAudioTracks()?.Size()?,
+            split_audio,
         },
         Source {
             clip: source,
+            file,
             _apartment,
         },
     ))
@@ -131,6 +164,23 @@ fn decode_image(stream: &ImageStream) -> Result<Frame> {
     })
 }
 
+fn thumbnail(
+    composition: &MediaComposition,
+    ms: u64,
+    (width, height): (u32, u32),
+    keyframe: bool,
+) -> Result<Frame> {
+    let precision = if keyframe {
+        VideoFramePrecision::NearestKeyFrame
+    } else {
+        VideoFramePrecision::NearestFrame
+    };
+    let image = composition
+        .GetThumbnailAsync(timespan(ms), width as i32, height as i32, precision)?
+        .join()?;
+    decode_image(&image)
+}
+
 pub(super) fn thumbnails(
     source: &Source,
     times: &[u64],
@@ -142,15 +192,12 @@ pub(super) fn thumbnails(
     composition.Clips()?.Append(&source.clip)?;
 
     if let [ms] = times {
-        let precision = if keyframe {
-            VideoFramePrecision::NearestKeyFrame
-        } else {
-            VideoFramePrecision::NearestFrame
-        };
-        let image = composition
-            .GetThumbnailAsync(timespan(*ms), width as i32, height as i32, precision)?
-            .join()?;
-        return Ok(vec![decode_image(&image)?]);
+        return Ok(vec![thumbnail(
+            &composition,
+            *ms,
+            (width, height),
+            keyframe,
+        )?]);
     }
 
     // Request the entire filmstrip from a single decoder session.
@@ -251,6 +298,66 @@ fn profile(settings: &Encoding) -> Result<MediaEncodingProfile> {
     Ok(profile)
 }
 
+// Use the same track selection, volume and sample boundaries for playback and
+// export. Never attach the original mix to a custom balance.
+fn compose(
+    source: &MediaClip,
+    range: Range<u64>,
+    mix: Option<TrackMix>,
+    silent: bool,
+) -> Result<MediaComposition> {
+    let composition = MediaComposition::new()?;
+    let audio_tracks = source.EmbeddedAudioTracks()?.Size()?;
+    if silent && audio_tracks > 0 {
+        // Defense in depth for an explicit silent export. The profile also
+        // omits audio and we reject any sound track in the staged result.
+        source.SetVolume(0.0)?;
+    } else if let Some(mix) = mix {
+        // A solo stem needs no background decoder. For two stems the video
+        // plays game audio and a single independent track adds the voice.
+        let (index, level) = if mix.game == 0 {
+            (2, mix.mic)
+        } else {
+            (1, mix.game)
+        };
+        source.SetSelectedEmbeddedAudioTrackIndex(index)?;
+        ensure!(
+            source.SelectedEmbeddedAudioTrackIndex()? == index,
+            "Windows could not select the requested audio track"
+        );
+        source.SetVolume(f64::from(level) / 100.0)?;
+        if mix.game > 0 && mix.mic > 0 {
+            // Extract before setting either trim so the absolute range is
+            // applied once, even if the AAC and video ends differ slightly.
+            let mic = BackgroundAudioTrack::CreateFromEmbeddedAudioTrack(
+                &source.EmbeddedAudioTracks()?.GetAt(2)?,
+            )?;
+            let duration = mic.OriginalDuration()?;
+            mic.SetTrimTimeFromStart(timespan(range.start))?;
+            if range.end < millis(duration) {
+                mic.SetTrimTimeFromEnd(TimeSpan {
+                    Duration: duration.Duration - timespan(range.end).Duration,
+                })?;
+            }
+            mic.SetVolume(f64::from(mix.mic) / 100.0)?;
+            composition.BackgroundAudioTracks()?.Append(&mic)?;
+        }
+    } else if audio_tracks > 1 {
+        // Match the export notice and the FFmpeg backend, even when an
+        // imported file marks a different track as the player's default.
+        source.SetSelectedEmbeddedAudioTrackIndex(0)?;
+    }
+    let duration = source.OriginalDuration()?;
+    source.SetTrimTimeFromStart(timespan(range.start))?;
+    if range.end < millis(duration) {
+        source.SetTrimTimeFromEnd(TimeSpan {
+            Duration: duration.Duration - timespan(range.end).Duration,
+        })?;
+    }
+    composition.Clips()?.Append(source)?;
+    Ok(composition)
+}
+
 pub(super) fn render(
     source: &Source,
     output: &Path,
@@ -259,26 +366,7 @@ pub(super) fn render(
     control: &super::ExportControl,
     mut progress: impl FnMut(u8),
 ) -> Result<()> {
-    let source = &source.clip;
-    let duration = source.OriginalDuration()?;
-    source.SetTrimTimeFromStart(timespan(range.start))?;
-    if range.end < millis(duration) {
-        source.SetTrimTimeFromEnd(TimeSpan {
-            Duration: duration.Duration - timespan(range.end).Duration,
-        })?;
-    }
-    let audio_tracks = source.EmbeddedAudioTracks()?.Size()?;
-    if settings.audio_bps == 0 && audio_tracks > 0 {
-        // Defense in depth for an explicit silent export. The profile also
-        // omits audio and we reject any sound track in the staged result.
-        source.SetVolume(0.0)?;
-    } else if audio_tracks > 1 {
-        // Match the export notice and the FFmpeg backend, even when an
-        // imported file marks a different track as the player's default.
-        source.SetSelectedEmbeddedAudioTrackIndex(0)?;
-    }
-    let composition = MediaComposition::new()?;
-    composition.Clips()?.Append(source)?;
+    let composition = compose(&source.clip, range, settings.mix, settings.audio_bps == 0)?;
     // Precise re-encodes cut boundaries between keyframes and trims embedded audio.
     control.check()?;
     let operation = composition.RenderToFileWithProfileAsync(

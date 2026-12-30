@@ -174,11 +174,12 @@ impl Gallery {
             .id("tabs")
             .role(Role::TabList)
             .px(px(24.))
-            .gap(px(24.))
+            .gap(px(20.))
             .flex_shrink_0()
             .children(
                 [
                     (Panel::Recorder, "Recorder"),
+                    (Panel::Audio, "Audio"),
                     (Panel::Games, "Known games"),
                     (Panel::Windows, "Open windows"),
                     (Panel::Shortcuts, "Shortcuts"),
@@ -208,6 +209,8 @@ impl Gallery {
             );
         let body = match panel {
             Panel::Recorder => self.recorder(compact, cx).into_any_element(),
+            Panel::Audio => self.audio_settings(compact, cx).into_any_element(),
+            Panel::Balance => return self.balance_dialog(cx),
             Panel::Shortcuts => self.shortcuts(compact, cx).into_any_element(),
             Panel::Updates => self.updates_panel(compact, cx).into_any_element(),
             Panel::Games => self.games(cx).into_any_element(),
@@ -236,9 +239,9 @@ impl Gallery {
                     .role(Role::Dialog)
                     .aria_label(heading)
                     .occlude()
-                    .w(px(620.))
+                    .w(px(652.))
                     .h(px(
-                        (height - if compact { 16. } else { 40. }).clamp(320., 634.)
+                        (height - if compact { 16. } else { 40. }).clamp(320., 658.)
                     ))
                     .rounded(px(10.))
                     .bg(rgb(PANEL))
@@ -361,6 +364,55 @@ impl Gallery {
             )
     }
 
+    pub(super) fn audio_source(&self, compact: bool, cx: &mut Context<Self>) -> Button {
+        let settings = &self.snapshot.settings;
+
+        row()
+            .id("audio")
+            .role(Role::RadioGroup)
+            .aria_label("Audio source")
+            .gap(px(if compact { 16. } else { 22. }))
+            .children(
+                [
+                    (Audio::Game, "Game"),
+                    (Audio::System, "All apps"),
+                    (Audio::Off, "Off"),
+                ]
+                .into_iter()
+                .map(|(value, label)| {
+                    let selected = settings.audio == value;
+                    control(label, label)
+                        .role(Role::RadioButton)
+                        .aria_toggled(if selected {
+                            Toggled::True
+                        } else {
+                            Toggled::False
+                        })
+                        .h(px(28.))
+                        .gap(px(8.))
+                        .text_color(rgb(if selected { TEXT } else { MUTED }))
+                        .hover(|s| s.text_color(rgb(TEXT)))
+                        .child(
+                            row()
+                                .size(px(14.))
+                                .border_1()
+                                .border_color(rgb(if selected { TEXT } else { GUIDES }))
+                                .rounded_full()
+                                .justify_center()
+                                .when(selected, |r| {
+                                    r.child(div().size(px(8.)).rounded_full().bg(rgb(TEXT)))
+                                }),
+                        )
+                        .child(label)
+                        .on_click(
+                            cx.listener(move |app, _, _, cx| {
+                                app.send(Command::SetAudio(value), cx)
+                            }),
+                        )
+                }),
+            )
+    }
+
     fn recorder(&self, compact: bool, cx: &mut Context<Self>) -> Button {
         let state = &self.snapshot;
         let settings = &state.settings;
@@ -416,49 +468,7 @@ impl Gallery {
                         }))
                 }),
             );
-        let audio =
-            row()
-                .id("audio")
-                .role(Role::RadioGroup)
-                .aria_label("Audio source")
-                .gap(px(if compact { 16. } else { 22. }))
-                .children(
-                    [
-                        (Audio::Game, "Game"),
-                        (Audio::System, "All apps"),
-                        (Audio::Off, "Off"),
-                    ]
-                    .into_iter()
-                    .map(|(value, label)| {
-                        let selected = settings.audio == value;
-                        control(label, label)
-                            .role(Role::RadioButton)
-                            .aria_toggled(if selected {
-                                Toggled::True
-                            } else {
-                                Toggled::False
-                            })
-                            .h(px(28.))
-                            .gap(px(8.))
-                            .text_color(rgb(if selected { TEXT } else { MUTED }))
-                            .hover(|s| s.text_color(rgb(TEXT)))
-                            .child(
-                                row()
-                                    .size(px(14.))
-                                    .border_1()
-                                    .border_color(rgb(if selected { TEXT } else { GUIDES }))
-                                    .rounded_full()
-                                    .justify_center()
-                                    .when(selected, |r| {
-                                        r.child(div().size(px(8.)).rounded_full().bg(rgb(TEXT)))
-                                    }),
-                            )
-                            .child(label)
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                app.send(Command::SetAudio(value), cx)
-                            }))
-                    }),
-                );
+        let audio = self.audio_source(compact, cx);
         let status = row().flex_shrink_0().gap(px(10.)).child(dot(color)).child(
             column()
                 .gap(px(4.))
@@ -529,29 +539,17 @@ impl Gallery {
                 )
             },
         );
-        let audio_controls = if compact {
-            row()
-                .gap(px(14.))
-                .child(title("Audio"))
-                .child(audio)
-                .child(divider())
-                .child(self.mic_control(true, cx))
-        } else {
-            column()
-                .gap(px(4.))
-                .child(title("Audio source"))
-                .child(audio)
-        };
-        let audio_hint = match settings.audio {
-            Audio::Game => "Includes the game and any apps it launches.",
-            Audio::System => "Includes calls and notifications on your default audio output.",
-            Audio::Off => "Clips will be silent. The microphone is also off.",
-        };
+        let audio_controls = row()
+            .gap(px(16.))
+            .child(title("Audio"))
+            .child(audio)
+            .child(divider())
+            .child(self.mic_control(true, cx));
         let warning = self.warning();
         let gap = match (compact, warning.is_some()) {
             (true, _) => 3.,
             (false, true) => 10.,
-            (false, false) => 14.,
+            (false, false) => 12.,
         };
         column()
             .id("options")
@@ -586,9 +584,34 @@ impl Gallery {
                     .gap(px(4.))
                     .flex_shrink_0()
                     .child(audio_controls)
-                    .child(muted(audio_hint).text_size(px(12.)))
-                    .when(!compact, |c| c.child(self.mic_control(false, cx))),
+                    .child(
+                        row()
+                            .gap(px(10.))
+                            .child(
+                                muted(match settings.audio {
+                                    Audio::Off => "Clips will be silent, including your mic.",
+                                    Audio::Game => "Includes the game and apps it launches.",
+                                    Audio::System => {
+                                        "Includes calls and notifications on the default output."
+                                    }
+                                })
+                                .text_size(px(12.)),
+                            )
+                            .child(spacer())
+                            .child(
+                                control("mix-settings", "Audio settings")
+                                    .h(px(20.))
+                                    .text_size(px(12.))
+                                    .hover(|s| s.text_color(rgb(MUTED)))
+                                    .child("Audio settings")
+                                    .child(icon(Icon::Reveal, 13.))
+                                    .on_click(cx.listener(|app, _, w, cx| {
+                                        app.change_panel(Some(Panel::Audio), w, cx)
+                                    })),
+                            ),
+                    ),
             )
+            .child(self.feedback_controls(compact, cx))
             .when(cfg!(windows), |c| c.child(self.border_control(cx)))
             .child(rule())
             .child(
@@ -610,11 +633,9 @@ impl Gallery {
             _ if settings.audio == Audio::Off => {
                 "Audio is off. Choose Game or All apps in Settings to use your mic."
             }
-            _ if !settings.microphone => {
-                "Record your Windows default microphone with game or app audio."
-            }
+            _ if !settings.microphone => "Record the selected microphone with game or app audio.",
             MicStatus::Inactive => {
-                "Your default mic will turn on when recording starts. Click to turn it off."
+                "The selected mic will turn on when recording starts. Click to turn it off."
             }
             MicStatus::Unavailable(_) => {
                 "Check your Windows input and mic permissions. Reclip will retry automatically. Turning off the mic clears your voice from the unsaved replay."
@@ -625,7 +646,7 @@ impl Gallery {
         }
     }
 
-    fn mic_control(&self, compact: bool, cx: &mut Context<Self>) -> Div {
+    pub(super) fn mic_control(&self, compact: bool, cx: &mut Context<Self>) -> Div {
         let settings = &self.snapshot.settings;
         let off = settings.audio == Audio::Off;
         let enabled = settings.mic_enabled();
@@ -633,10 +654,10 @@ impl Gallery {
         let (message, color) = match &self.snapshot.microphone {
             _ if off => ("Choose Game or All apps to use your mic.", MUTED),
             _ if !enabled => ("Mic off", MUTED),
-            MicStatus::Inactive => ("Uses your Windows default input while recording.", MUTED),
-            MicStatus::Starting => ("Connecting to your default input…", MUTED),
-            MicStatus::Live => ("Recording from your Windows default input.", TEXT),
-            MicStatus::Unavailable(_) => ("Mic unavailable. Check your default input.", ALERT),
+            MicStatus::Inactive => ("Uses the selected input while recording.", MUTED),
+            MicStatus::Starting => ("Connecting to your mic…", MUTED),
+            MicStatus::Live => ("Recording from the selected input.", TEXT),
+            MicStatus::Unavailable(_) => ("Mic unavailable. Check the selected input.", ALERT),
         };
         row()
             .flex_shrink_0()
@@ -820,6 +841,12 @@ impl Gallery {
                     .child(title("Known games"))
                     .child(muted(settings.games.len().to_string()))
                     .child(spacer())
+                    .when(self.missing_games, |r| r.child(
+                        action("add-defaults", "Add missing games", false)
+                            .child("Add missing games")
+                            .tooltip(hint("Add all built-in game names, including any you previously removed. Keep custom entries."))
+                            .on_click(cx.listener(|app,_,_,cx|app.send(Command::AddMissingGames,cx))),
+                    ))
                     .child(
                         action("running", "Choose from open windows", false)
                             .child("Open windows")

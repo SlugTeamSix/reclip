@@ -1,0 +1,200 @@
+//! Per-user Windows startup and the optional save confirmation.
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    ffi::OsString,
+    io,
+    mem::size_of_val,
+    os::windows::ffi::OsStrExt,
+    path::Path,
+    ptr::null_mut,
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+};
+use windows_sys::{
+    Win32::{
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS},
+        Media::Audio::{PlaySoundW, SND_MEMORY, SND_NODEFAULT, SND_NOSTOP, SND_SYNC},
+        System::Registry::{
+            HKEY_CURRENT_USER, REG_SZ, RRF_NOEXPAND, RRF_RT_ANY, RegDeleteKeyValueW, RegGetValueW,
+            RegSetKeyValueW,
+        },
+    },
+    core::{PCWSTR, w},
+};
+
+const RUN: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+const ENTRY: PCWSTR = w!("Reclip");
+const COMMAND_LIMIT: usize = 260;
+
+fn command(exe: &Path) -> Result<Vec<u16>> {
+    let mut line = OsString::from("\"");
+    line.push(exe);
+    line.push("\" --tray");
+    let mut units: Vec<_> = line.encode_wide().collect();
+    ensure!(
+        units.len() <= COMMAND_LIMIT,
+        "Windows startup commands are limited to 260 characters. Move Reclip to a shorter path."
+    );
+    units.push(0);
+    Ok(units)
+}
+
+fn current_command() -> Result<Vec<u16>> {
+    command(&std::env::current_exe().context("Can't locate reclip.exe")?)
+}
+
+fn registered(command: &[u16]) -> Result<bool> {
+    // Compare the entire command, including the terminator, before changing
+    // anything. A previous portable installation might own the same name.
+    let mut value = [0_u16; COMMAND_LIMIT + 1];
+    let mut bytes = size_of_val(&value) as u32;
+    let mut kind = 0;
+    // SAFETY: All strings are static and terminated. The output buffer is
+    // writable for exactly the byte count passed in.
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            RUN,
+            ENTRY,
+            RRF_RT_ANY | RRF_NOEXPAND,
+            &mut kind,
+            value.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    match result {
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(false),
+        ERROR_SUCCESS
+            if kind == REG_SZ
+                && bytes as usize == size_of_val(command)
+                && value.starts_with(command) =>
+        {
+            Ok(true)
+        }
+        ERROR_SUCCESS | ERROR_MORE_DATA => bail!(
+            "Another startup entry uses the name Reclip. Turn off startup in the old copy first."
+        ),
+        code => Err(io::Error::from_raw_os_error(code as i32))
+            .context("Can't read the Windows startup entry"),
+    }
+}
+
+pub fn start_on_login() -> bool {
+    current_command()
+        .and_then(|cmd| registered(&cmd))
+        .unwrap_or(false)
+}
+
+pub fn set_start_on_login(enabled: bool) -> Result<()> {
+    let cmd = current_command()?;
+    if registered(&cmd)? == enabled {
+        return Ok(());
+    }
+    // SAFETY: The REG_SZ data is quoted, NUL terminated and valid for
+    // this synchronous call. Only our named value in the current user hive
+    // is ever created or removed.
+    let result = unsafe {
+        if enabled {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                RUN,
+                ENTRY,
+                REG_SZ,
+                cmd.as_ptr().cast(),
+                size_of_val(cmd.as_slice()) as u32,
+            )
+        } else {
+            RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, ENTRY)
+        }
+    };
+    if result != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(result as i32))
+            .context("Can't change the Windows startup entry");
+    }
+    Ok(())
+}
+
+// A single quiet 100 ms chirp, with a 4 ms attack and a soft tail.
+fn confirmation() -> impl ExactSizeIterator<Item = i16> {
+    (0..4800).map(|i| {
+        let t = i as f32 / 4799.;
+        let envelope = (i as f32 / 192.).min(1.) * (1. - t).powi(2);
+        let phase = std::f32::consts::TAU * i as f32 / 48000. * (700. + 300. * t);
+        (phase.sin() * envelope * 4200.) as i16
+    })
+}
+
+pub fn save_sound() {
+    // Opening an output device can block. Keep it off the recorder thread
+    // and skip overlapping requests, even if a driver stops responding.
+    static PLAYING: AtomicBool = AtomicBool::new(false);
+    if PLAYING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let worker = thread::Builder::new().name("save-sound".into()).spawn(|| {
+        play_tone(confirmation());
+        PLAYING.store(false, Ordering::Relaxed);
+    });
+    if worker.is_err() {
+        PLAYING.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Play a short 48 kHz mono sound on the calling worker.
+pub(crate) fn play_tone(samples: impl ExactSizeIterator<Item = i16>) -> bool {
+    if !(1..=48000).contains(&samples.len()) {
+        return false;
+    }
+    let length = samples.len() as u32 * 2;
+    let mut wave = Vec::with_capacity(44 + length as usize);
+    wave.extend_from_slice(b"RIFF");
+    wave.extend_from_slice(&(36 + length).to_le_bytes());
+    wave.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    wave.extend_from_slice(&48000u32.to_le_bytes());
+    wave.extend_from_slice(&96000u32.to_le_bytes());
+    wave.extend_from_slice(b"\x02\0\x10\0data");
+    wave.extend_from_slice(&length.to_le_bytes());
+    for sample in samples {
+        wave.extend_from_slice(&sample.to_le_bytes());
+    }
+    // An iterator's length hint alone cannot establish the bounds of
+    // the buffer passed to the Win32 API.
+    if wave.len() != 44 + length as usize {
+        return false;
+    }
+    // SAFETY: SND_SYNC keeps the WAV allocation alive throughout playback.
+    unsafe {
+        PlaySoundW(
+            wave.as_ptr().cast(),
+            null_mut(),
+            SND_SYNC | SND_MEMORY | SND_NODEFAULT | SND_NOSTOP,
+        ) != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_command_quotes_the_path_and_limits_utf16_units() {
+        let cmd = command(Path::new(r"C:\Test 🎙\reclip.exe")).unwrap();
+        assert_eq!(
+            String::from_utf16(&cmd).unwrap(),
+            "\"C:\\Test 🎙\\reclip.exe\" --tray\0"
+        );
+        let path = format!(r"C:\{}\reclip.exe", "a".repeat(237));
+        assert_eq!(command(Path::new(&path)).unwrap().len(), 261);
+        assert!(command(Path::new(&path.replace('a', "🎙"))).is_err());
+    }
+
+    #[test]
+    fn confirmation_is_short_and_fades_at_both_ends() {
+        let samples: Vec<_> = confirmation().collect();
+        assert_eq!(samples.len(), 4800);
+        assert_eq!(samples.first(), Some(&0));
+        assert_eq!(samples.last(), Some(&0));
+        let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap();
+        assert!((3500..=4200).contains(&peak));
+    }
+}

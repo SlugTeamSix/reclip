@@ -12,7 +12,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
 use super::{
-    Frame, Info,
+    Frame, Info, TrackMix,
     export::{Codec, Encoding},
 };
 
@@ -68,7 +68,11 @@ fn codec_listing_requires_decode_and_the_exact_software_encoder() {
     }
 }
 
-pub(super) fn open(path: &Path, expected: Option<Codec>) -> Result<(Info, Source)> {
+pub(super) fn open(
+    path: &Path,
+    expected: Option<Codec>,
+    split_audio: bool,
+) -> Result<(Info, Source)> {
     let path = std::path::absolute(path)?;
     let output = Command::new("ffprobe")
         .args([
@@ -116,6 +120,22 @@ pub(super) fn open(path: &Path, expected: Option<Codec>) -> Result<(Info, Source
         .and_then(|s| s.split_once('/'))
         .and_then(|(n, d)| Some(n.parse::<f64>().ok()? / d.parse::<f64>().ok()?))
         .unwrap_or(30.0);
+    let audio = streams.iter().filter(|s| s["codec_type"] == "audio");
+    if split_audio {
+        ensure!(
+            audio
+                .clone()
+                .map(|stream| {
+                    if stream["codec_name"] == "aac" && stream["sample_rate"] == "48000" {
+                        stream["channels"].as_u64().unwrap_or_default()
+                    } else {
+                        0
+                    }
+                })
+                .eq([2, 2, 1]),
+            "Unexpected Reclip audio layout. Can't identify the microphone track."
+        );
+    }
     Ok((
         Info {
             duration_ms: (duration * 1000.0).round() as u64,
@@ -123,11 +143,8 @@ pub(super) fn open(path: &Path, expected: Option<Codec>) -> Result<(Info, Source
             height: video["height"].as_u64().unwrap_or(0) as u32,
             fps,
             bytes: 0,
-            audio_tracks: streams
-                .iter()
-                .filter(|s| s["codec_type"] == "audio")
-                .count()
-                .try_into()?,
+            audio_tracks: audio.count().try_into()?,
+            split_audio,
         },
         path,
     ))
@@ -205,6 +222,31 @@ pub(super) fn thumbnails(
         .collect()
 }
 
+/// Select only the requested stems. Pan a mono mic to the center at its
+/// recorded level. Remove any seek preroll independently on both inputs.
+fn remix(cmd: &mut Command, mix: TrackMix) {
+    let game = format!("[0:a:1]atrim=start=0,volume={}/100", mix.game);
+    let mic = format!(
+        "[0:a:2]atrim=start=0,pan=stereo|c0=c0|c1=c0,volume={}/100",
+        mix.mic
+    );
+    let filter = if mix.mic == 0 {
+        format!("{game}[out]")
+    } else if mix.game == 0 {
+        format!("{mic}[out]")
+    } else {
+        format!("{game}[game];{mic}[mic];[game][mic]amix=inputs=2:normalize=0[out]")
+    };
+    cmd.args([
+        "-filter_complex_threads",
+        "1",
+        "-filter_complex",
+        &filter,
+        "-map",
+        "[out]",
+    ]);
+}
+
 pub(super) fn render(
     path: &Path,
     output: &Path,
@@ -235,8 +277,6 @@ pub(super) fn render(
         &seconds(ms),
         "-map",
         "0:v:0",
-        "-map",
-        "0:a:0?",
         "-map_metadata",
         "-1",
         // Drop excess frames before scaling on 60 -> 30 fps exports.
@@ -282,10 +322,15 @@ pub(super) fn render(
         "yuv420p",
     ]);
     if encoding.audio_bps > 0 {
+        if let Some(mix) = encoding.mix {
+            remix(&mut cmd, mix);
+        } else {
+            cmd.args(["-map", "0:a:0?"]);
+        }
         if encoding.codec.is_some() {
             cmd.args(["-ac", "2"]);
         }
-        if range.start > 0 {
+        if range.start > 0 && encoding.mix.is_none() {
             cmd.args(["-af", "atrim=start=0"]);
         }
         cmd.args([
@@ -345,18 +390,33 @@ impl Drop for Process {
 
 struct Running {
     video: Process,
-    audio: Option<Process>,
+    audio: Option<PreviewAudio>,
     start: Instant,
     offset: u64,
     next: u64,
 }
 
-fn audio(path: &Path, info: &Info, cursor: &Playback) -> Option<Process> {
-    if !info.has_audio() || cursor.muted || cursor.volume == 0.0 {
-        return None;
+struct PreviewAudio {
+    _player: Process,
+    _mixer: Option<Process>,
+}
+
+fn audio(
+    path: &Path,
+    info: &Info,
+    mix: Option<TrackMix>,
+    cursor: &Playback,
+) -> Result<Option<PreviewAudio>> {
+    if !info.has_audio()
+        || cursor.muted
+        || cursor.volume == 0.0
+        || mix.is_some_and(TrackMix::silent)
+    {
+        return Ok(None);
     }
     // ffplay is optional in a headless development environment.
-    Command::new("ffplay")
+    let mut player = Command::new("ffplay");
+    player
         .args([
             "-nostats",
             "-loglevel",
@@ -364,19 +424,39 @@ fn audio(path: &Path, info: &Info, cursor: &Playback) -> Option<Process> {
             "-nodisp",
             "-vn",
             "-autoexit",
-            "-ss",
-            &seconds(cursor.position),
-            "-t",
-            &seconds(cursor.end.saturating_sub(cursor.position)),
             "-volume",
             &(cursor.volume * 100.0).round().to_string(),
         ])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .spawn()
-        .ok()
-        .map(Process)
+        .stdout(Stdio::null());
+    let at = seconds(cursor.position);
+    let duration = seconds(cursor.end.saturating_sub(cursor.position));
+    let mixer = if let Some(balance) = mix {
+        // Only a custom mix needs a separate FFmpeg process. PCM crosses a
+        // bounded pipe and both processes stop on seek, pause or clip switch.
+        let mut cmd = ffmpeg();
+        cmd.args(["-ss", &at, "-i"]).arg(path);
+        remix(&mut cmd, balance);
+        let mut mixer = Process(
+            cmd.args(["-t", &duration, "-f", "wav", "pipe:1"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .context("Can't preview the audio mix")?,
+        );
+        player
+            .arg("pipe:0")
+            .stdin(mixer.0.stdout.take().expect("piped audio"));
+        Some(mixer)
+    } else {
+        player
+            .args(["-ss", &at, "-t", &duration])
+            .arg(path)
+            .stdin(Stdio::null());
+        None
+    };
+    Ok(player.spawn().ok().map(|child| PreviewAudio {
+        _player: Process(child),
+        _mixer: mixer,
+    }))
 }
 
 fn read_frame(child: &mut Process, (width, height): (u32, u32)) -> Result<Option<Frame>> {
@@ -393,8 +473,13 @@ fn read_frame(child: &mut Process, (width, height): (u32, u32)) -> Result<Option
     }
 }
 
-pub(super) fn play(path: &Path, info: &Info, size: (u32, u32), worker: &Worker) -> Result<()> {
-    let path = std::path::absolute(path)?;
+pub(super) fn play(
+    path: Source,
+    info: &Info,
+    size: (u32, u32),
+    mix: Option<TrackMix>,
+    worker: &Worker,
+) -> Result<()> {
     let mut cursor = Playback::new(info.duration_ms);
     let mut running: Option<Running> = None;
     let mut size = size;
@@ -440,7 +525,7 @@ pub(super) fn play(path: &Path, info: &Info, size: (u32, u32), worker: &Worker) 
             let frame = read_frame(&mut video, size)?.context("No video frame at this position")?;
             running = Some(Running {
                 video,
-                audio: audio(&path, info, &cursor),
+                audio: audio(&path, info, mix, &cursor)?,
                 start: Instant::now(),
                 offset: cursor.position,
                 next: 1,
@@ -449,7 +534,7 @@ pub(super) fn play(path: &Path, info: &Info, size: (u32, u32), worker: &Worker) 
             continue;
         };
         if old.muted != cursor.muted || old.volume != cursor.volume || old.end != cursor.end {
-            run.audio = audio(&path, info, &cursor);
+            run.audio = audio(&path, info, mix, &cursor)?;
         }
         let frame_ms = (run.next as f64 * 1000.0 / fps).round() as u64;
         let position = (run.offset + frame_ms).min(cursor.end);

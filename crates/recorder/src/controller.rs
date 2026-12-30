@@ -18,6 +18,7 @@ use reclip_video::{BorderAccess, CaptureBorder};
 
 use crate::{
     Input,
+    audio_panel::AudioPanel,
     config::{self, Preferences},
     gallery::Gallery,
     mux,
@@ -28,12 +29,32 @@ use crate::{
     updates::Checker,
 };
 
+const MAX_GAMES: usize = 1024;
+
+fn add_missing_games(games: &mut Vec<String>) -> Result<()> {
+    let missing: Vec<_> = {
+        let contains = reclip_core::game_lookup(games);
+        reclip_core::DEFAULT_GAMES
+            .iter()
+            .filter_map(|&(exe, _)| (!contains(exe)).then_some(exe))
+            .collect()
+    };
+    ensure!(
+        games.len() + missing.len() <= MAX_GAMES,
+        "That would exceed the {MAX_GAMES} game limit. Remove some games first."
+    );
+    games.extend(missing.into_iter().map(String::from));
+    games.sort_by_cached_key(|name| name.to_ascii_lowercase());
+    Ok(())
+}
+
 // One write in progress and one queued snapshot. Count the active job
 // as well as the channel, even if the writer hasn't woken up yet.
 pub const MAX_PENDING_SAVES: usize = 2;
 
 struct Save {
     clip: Clip,
+    mix: reclip_core::RecordingMix,
     folder: PathBuf,
     game: String,
     when: DateTime<Local>,
@@ -94,6 +115,7 @@ struct Controller {
     writer: SyncSender<Save>,
     tray: Tray,
     gallery: Option<Gallery>,
+    audio: AudioPanel,
     watch_windows: bool,
     sent: Option<Snapshot>,
     config_path: PathBuf,
@@ -125,6 +147,7 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
         Err(error) => (
             Preferences {
                 paused: true,
+                catalog_version: 1,
                 // An unreadable preference file may contain an opt-out.
                 settings: Settings {
                     update_reminders: false,
@@ -146,7 +169,7 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
             platform::writer_priority();
             for job in requests {
                 let result = std::panic::catch_unwind(|| {
-                    mux::save(job.clip, &job.folder, &job.game, job.when)
+                    mux::save_with_mix(job.clip, &job.folder, &job.game, job.when, job.mix)
                 })
                 .unwrap_or_else(|_| Err(anyhow!("The MP4 writer stopped unexpectedly")));
                 let _ = sender.send(Input::Saved(result));
@@ -158,6 +181,7 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
         writer,
         tray,
         gallery: None,
+        audio: AudioPanel::default(),
         watch_windows: false,
         sent: None,
         config_path: path,
@@ -169,6 +193,7 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
         },
         state: Snapshot {
             settings: pref.settings,
+            start_on_login: platform::start_on_login(),
             updates: releases.info(),
             ..Default::default()
         },
@@ -201,7 +226,8 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
     app.publish();
     let mut scan_at = Instant::now() + app.interval();
     loop {
-        match rx.recv_timeout(scan_at.saturating_duration_since(Instant::now())) {
+        let wake = app.audio.deadline(app.session.is_some(), scan_at);
+        match rx.recv_timeout(wake.saturating_duration_since(Instant::now())) {
             Ok(Input::Quit) | Err(RecvTimeoutError::Disconnected) => break,
             Ok(input) => {
                 if let Err(error) = app.handle(input) {
@@ -210,6 +236,15 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
                 if !cfg!(windows) && app.gallery.is_none() {
                     break;
                 }
+            }
+            Err(RecvTimeoutError::Timeout) if Instant::now() < scan_at => {
+                let was_testing = app.state.testing_input;
+                app.audio
+                    .update(app.session.as_ref(), app.gallery.as_ref(), &mut app.state);
+                if was_testing != app.state.testing_input {
+                    app.publish();
+                }
+                continue;
             }
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -220,9 +255,12 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
         } else {
             scan_at = scan_at.min(Instant::now() + app.interval());
         }
+        app.audio
+            .update(app.session.as_ref(), app.gallery.as_ref(), &mut app.state);
         app.publish();
     }
 
+    app.audio.stop_test(&mut app.state);
     if let Some(gallery) = app.gallery.take() {
         gallery.close();
     }
@@ -326,7 +364,10 @@ impl Controller {
         if self.gallery.as_mut().is_some_and(Gallery::activate) {
             return Ok(());
         }
+        self.audio
+            .watch(false, &mut self.state, self.session.as_mut(), &self.tx)?;
         self.gallery = Some(Gallery::open(self.tx.clone())?);
+        self.state.start_on_login = platform::start_on_login();
         self.watch_windows = false;
         self.state.windows.clear();
         self.sent = None;
@@ -419,6 +460,8 @@ impl Controller {
                     gallery.close();
                 }
                 self.sent = None;
+                self.audio
+                    .watch(false, &mut self.state, self.session.as_mut(), &self.tx)?;
                 self.watch_windows = false;
                 self.state.windows.clear();
                 self.desktop = Desktop::default();
@@ -517,11 +560,33 @@ impl Controller {
                 });
                 self.tick();
             }
+            Input::Inputs(result) => {
+                let inputs = &mut self.state.inputs;
+                inputs.loading = false;
+                if self.audio.watching {
+                    match result {
+                        Ok(devices) => inputs.devices = devices,
+                        Err(error) => inputs.error = Some(format!("Can't list inputs. {error}")),
+                    }
+                }
+            }
+            Input::TestEnded(token, result) => {
+                if self.audio.ended(token, &mut self.state) {
+                    // Keep device failures beside the meter. They clear on
+                    // retry rather than covering a successful input test.
+                    self.state.inputs.test_error = result.err().map(|error| error.to_string());
+                }
+            }
             Input::Saved(result) => {
                 self.saves = self.saves.saturating_sub(1);
                 let path = result.context("Could not save replay")?;
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
-                self.notice(format!("Saved {name}"), false);
+                if self.state.settings.save_feedback.sound() {
+                    platform::save_sound();
+                }
+                if self.state.settings.save_feedback.notification() {
+                    self.notice(format!("Saved {name}"), false);
+                }
                 if path.parent() == Some(self.state.settings.folder.as_path()) {
                     self.state.saved = Some(path);
                 }
@@ -555,6 +620,7 @@ impl Controller {
             .context("Waiting for fresh game frames")?;
         let job = Save {
             clip,
+            mix: self.state.settings.mix,
             folder: self.state.settings.folder.clone(),
             game: selection::label(&session.window),
             when: Local::now(),
@@ -600,6 +666,7 @@ impl Controller {
     fn store_preferences(&mut self) {
         let pref = Preferences {
             paused: self.paused,
+            catalog_version: 1,
             settings: self.state.settings.clone(),
         };
         // A mute takes effect immediately even when preferences are locked.
@@ -607,6 +674,12 @@ impl Controller {
         self.write_issue = config::store(&self.config_path, &pref)
             .err()
             .map(|error| format!("Changes are temporary. {error}"));
+        #[cfg(windows)]
+        if self.state.settings.mic_enabled() && self.write_issue.is_none() {
+            // An in-flight check retains its own signaled handle. A new
+            // diagnostic may read the new input once it is safely on disk.
+            self.muted_checks = None;
+        }
     }
 
     fn command(&mut self, command: Command) -> Result<()> {
@@ -614,6 +687,9 @@ impl Controller {
             command,
             Command::SetSaveKey(_)
                 | Command::SetMicrophone(_)
+                | Command::SelectMicrophone(_)
+                | Command::SetMix(_)
+                | Command::SetSaveFeedback(_)
                 | Command::SetHideCaptureBorder(_)
                 | Command::SetUpdateReminders(_)
         );
@@ -679,6 +755,37 @@ impl Controller {
                 settings.hide_capture_border = false;
                 self.state.border = BorderStatus::Normal;
             }
+            Command::WatchAudio(enabled) => {
+                return self.audio.watch(
+                    enabled && self.gallery.is_some(),
+                    &mut self.state,
+                    self.session.as_mut(),
+                    &self.tx,
+                );
+            }
+            Command::RefreshInputs => return self.audio.refresh(&mut self.state, &self.tx),
+            Command::TestInput(start) => return self.audio.test(start, &mut self.state, &self.tx),
+            Command::SetStartOnLogin(enabled) => {
+                let result = platform::set_start_on_login(enabled);
+                self.state.start_on_login = platform::start_on_login();
+                return result;
+            }
+            Command::SetSaveFeedback(option) => settings.save_feedback = option,
+            Command::SetMix(mix) => settings.mix = mix.clamped(),
+            Command::SelectMicrophone(device) => {
+                if let Some(input) = &device {
+                    ensure!(
+                        self.state.inputs.devices.contains(input),
+                        "This input is no longer listed. Refresh devices."
+                    );
+                }
+                if let Some(session) = self.session.as_mut() {
+                    session.select_microphone(device.as_ref().map(|d| d.id.clone()), &self.tx);
+                }
+                settings.microphone_device = device;
+                self.audio.stop_test(&mut self.state);
+                self.sync_microphone();
+            }
             Command::SetMicrophone(enabled) => {
                 settings.microphone = enabled;
                 self.sync_microphone();
@@ -705,12 +812,15 @@ impl Controller {
             }
             Command::AddGame(input) => {
                 let exe = config::executable(&input)?;
-                ensure!(settings.games.len() < 1024, "The game list is full");
                 if !settings.games.iter().any(|s| s.eq_ignore_ascii_case(&exe)) {
+                    ensure!(settings.games.len() < MAX_GAMES, "The game list is full");
                     settings.games.push(exe);
-                    settings.games.sort_by_key(|s| s.to_ascii_lowercase());
+                    settings
+                        .games
+                        .sort_by_cached_key(|s| s.to_ascii_lowercase());
                 }
             }
+            Command::AddMissingGames => add_missing_games(&mut settings.games)?,
             Command::RemoveGame(exe) => settings.games.retain(|s| !s.eq_ignore_ascii_case(&exe)),
             Command::WatchWindows(enabled) => {
                 self.watch_windows = enabled && self.gallery.is_some();
@@ -721,12 +831,16 @@ impl Controller {
             }
             Command::Refresh => {}
         }
-        // Keep mute visible to independent recording checks even when
-        // settings.json is locked or a test has yet to start listening.
+        if !self.state.settings.mic_enabled() {
+            self.audio.stop_test(&mut self.state);
+        }
+        // A diagnostic started against the previous device must never
+        // finish with its audio. Keep blocking checks on a failed write.
         #[cfg(windows)]
-        if self.state.settings.mic_enabled() {
-            self.muted_checks = None;
-        } else if self.muted_checks.is_none() {
+        if (!self.state.settings.mic_enabled()
+            || old.microphone_device != self.state.settings.microphone_device)
+            && self.muted_checks.is_none()
+        {
             self.muted_checks = crate::check::mute_checks().ok();
         }
         if self.state.settings != old || was_paused != self.paused {
@@ -843,6 +957,7 @@ impl Controller {
             return;
         }
         self.retry = None;
+        self.audio.stop_test(&mut self.state);
         self.state.state = State::Starting {
             game: selection::label(&window),
         };
@@ -857,7 +972,10 @@ impl Controller {
             self.border.clone(),
             self.tx.clone(),
         ) {
-            Ok(session) => self.session = Some(session),
+            Ok(mut session) => {
+                session.enable_meters(self.audio.watching);
+                self.session = Some(session);
+            }
             Err(error) => {
                 self.state.state = State::Error {
                     message: error.to_string(),
@@ -870,6 +988,22 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_missing_games_keeps_custom_entries_and_is_atomic_at_the_limit() {
+        let mut list = vec!["My Game.exe".into(), "Cs2.exe".into()];
+        add_missing_games(&mut list).unwrap();
+        assert_eq!(list.len(), reclip_core::DEFAULT_GAMES.len() + 1);
+        assert!(list.iter().any(|g| g == "My Game.exe"));
+        assert!(list.iter().any(|g| g == "Cs2.exe"));
+        let all = list.clone();
+        add_missing_games(&mut list).unwrap();
+        assert_eq!(list, all);
+        let mut full: Vec<String> = (1..MAX_GAMES).map(|i| format!("Game{i}.exe")).collect();
+        let before = full.clone();
+        assert!(add_missing_games(&mut full).is_err());
+        assert_eq!(full, before);
+    }
 
     fn game(pid: u32) -> GameWindow {
         GameWindow {

@@ -37,12 +37,14 @@ fn preview_width(width: f32, height: f32, scale: f32, aspect: f32) -> Option<u32
 pub(super) struct Draft {
     trim: Timeline,
     history: History,
+    mix: reclip_media::TrackMix,
     looping: bool,
 }
 
 impl Draft {
     fn has_edits(&self) -> bool {
         self.looping
+            || self.mix != reclip_media::TrackMix::default()
             || self.trim.start != 0
             || self.trim.end != self.trim.duration
             || !self.history.is_empty()
@@ -57,6 +59,7 @@ pub struct Editor {
     pub trim: Timeline,
     pub history: History,
     pub playing: bool,
+    pub mix: reclip_media::TrackMix,
     looping: bool,
     pending_draft: Option<Draft>,
     play_on_load: bool,
@@ -75,7 +78,9 @@ impl Editor {
         draft: Option<Draft>,
         cx: &mut Context<Gallery>,
     ) -> Self {
-        let player = Player::open(clip.path.clone(), PREVIEW_MAX);
+        let mix = draft.as_ref().map(|d| d.mix).unwrap_or_default();
+        let custom = (mix != reclip_media::TrackMix::default()).then_some(mix);
+        let player = Player::open_with_mix(clip.path.clone(), PREVIEW_MAX, custom);
         player.set_volume(volume);
         player.set_muted(muted);
         let updates = player.notifications();
@@ -96,6 +101,7 @@ impl Editor {
             trim: Timeline::default(),
             history: History::default(),
             playing: false,
+            mix,
             looping: false,
             pending_draft: draft,
             play_on_load: false,
@@ -115,6 +121,7 @@ impl Editor {
         Some(Draft {
             trim: self.trim,
             history: self.history.clone(),
+            mix: self.mix,
             looping: self.looping,
         })
     }
@@ -133,6 +140,22 @@ impl Editor {
         let mut next = Self::open(self.clip.clone(), volume, muted, self.snapshot(), cx);
         next.frame = self.frame.take();
         *self = next;
+    }
+
+    pub(super) fn apply_mix(
+        &mut self,
+        mix: reclip_media::TrackMix,
+        volume: f32,
+        muted: bool,
+        cx: &mut Context<Gallery>,
+    ) {
+        if self.mix != mix {
+            self.mix = mix;
+            self.reopen(volume, muted, cx);
+            self.play_on_load = true;
+        } else {
+            self.set_playing(true);
+        }
     }
 
     pub fn measure_preview(&self, info: &Info, cx: &Context<Gallery>) -> impl IntoElement + use<> {
@@ -269,6 +292,7 @@ impl Gallery {
             } else {
                 editor.trim = Timeline::new(info.duration_ms, info.fps);
             }
+            self.export_options.mix = info.split_audio.then_some(editor.mix);
             editor.info = Some(info);
         }
         editor.error = update.error;
@@ -401,6 +425,25 @@ impl Gallery {
                 .gap(px(10.))
                 .child(reveal)
                 .child(delete)
+                .when(editor.mix != reclip_media::TrackMix::default(), |row| {
+                    row.child(
+                        action("restore-recorded", "Use recorded mix", false)
+                            .child("Use recorded mix")
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                if let Some(editor) = app.editor.as_mut() {
+                                    // The player can fail either side of its first
+                                    // metadata event. Keep any pending trim intact.
+                                    editor.mix = reclip_media::TrackMix::default();
+                                    if let Some(draft) = &mut editor.pending_draft {
+                                        draft.mix = editor.mix;
+                                    }
+                                    app.export_options.mix = Some(editor.mix);
+                                    editor.reopen(app.volume, app.muted, cx);
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                })
                 .child(
                     action("retry-preview", "Retry preview", false)
                         .child(icon(Icon::Refresh, 15.))
@@ -521,7 +564,8 @@ impl Gallery {
             .border_color(rgb(BORDER))
             .px(px(if compact { 12. } else { 16. }))
             .flex_shrink_0()
-            .when(info.audio_tracks > 1, |panel| {
+            .when(info.split_audio, |p| p.child(self.mix_bar(editor.mix, cx)))
+            .when(!info.split_audio && info.audio_tracks > 1, |panel| {
                 let plan = self.export_options.estimate(info, trim.start, trim.end);
                 panel.child(self.track_notice(info.audio_tracks, plan, cx))
             })
@@ -769,10 +813,14 @@ mod tests {
         let mut draft = Draft {
             trim: Timeline::new(20_000, 60.),
             history: History::default(),
+            mix: Default::default(),
             looping: false,
         };
         draft.trim.apply(Marker::Head, 5100);
         assert!(!draft.has_edits());
+        draft.mix.mic = 0;
+        assert!(draft.has_edits());
+        draft.mix = Default::default();
         let before = draft.trim;
         draft.trim.apply(Marker::In, before.position);
         draft.history.record(before, draft.trim);

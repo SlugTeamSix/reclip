@@ -7,10 +7,14 @@ use std::{
     sync::Arc,
 };
 
+use crate::mic_filter::MicFilter;
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Local};
 use mp4::{AacConfig, AvcConfig, Mp4Config, Mp4Sample, Mp4Writer, TrackConfig};
+use reclip_core::RecordingMix;
 use reclip_video::nal_units;
+
+mod split;
 use ruaac::{AacEncoder, EncoderOptions};
 
 use crate::replay::{
@@ -18,9 +22,17 @@ use crate::replay::{
 };
 
 const AUDIO_BITRATE: u32 = 160_000;
+const VOICE_BITRATE: u32 = 80_000;
 const BLOCK: usize = 1024;
 
-pub fn save(clip: Clip, folder: &Path, game: &str, when: DateTime<Local>) -> Result<PathBuf> {
+pub fn save_with_mix(
+    clip: Clip,
+    folder: &Path,
+    game: &str,
+    when: DateTime<Local>,
+    mix: RecordingMix,
+) -> Result<PathBuf> {
+    let mix = mix.clamped();
     fs::create_dir_all(folder).context("Cannot create the clips folder")?;
     // A long GOP needs a decoder input with extra footage. Keep it in
     // system temp, even if the user's clips folder syncs to a cloud drive.
@@ -43,11 +55,37 @@ pub fn save(clip: Clip, folder: &Path, game: &str, when: DateTime<Local>) -> Res
             .tempfile_in(folder)
             .context("Cannot write to the clips folder")?
     };
+    // Separate tracks are optional. Encode the selected interval only,
+    // independently of any extra frames needed by the long-GOP decoder.
+    let separate = mix.separate_tracks
+        && mix.game_level != 0
+        && mix.mic_level != 0
+        && !clip.sounds.is_empty()
+        && !clip.mic.is_empty();
     {
         let mut stream = BufWriter::with_capacity(256 * 1024, output.as_file_mut());
-        mux(&clip, &mut stream)?;
+        let audio = if separate {
+            RecordingMix {
+                mic_level: 0,
+                game_level: 0,
+                ..mix
+            }
+        } else {
+            mix
+        };
+        mux_with_mix(&clip, &mut stream, audio)?;
         stream.flush()?;
     }
+    let audio = if separate {
+        let mut audio = tempfile::tempfile().context("Can't stage the audio tracks")?;
+        let mut stream = BufWriter::with_capacity(64 * 1024, &mut audio);
+        split_tracks(&clip, &mut stream, mix)?;
+        stream.flush()?;
+        drop(stream);
+        Some(audio)
+    } else {
+        None
+    };
     // The temporary MP4 now owns all the data the renderer needs. Let
     // the replay evict its old packets even during a slow precise trim.
     let trim_lead_ms = clip.trim_lead_ms;
@@ -60,17 +98,13 @@ pub fn save(clip: Clip, folder: &Path, game: &str, when: DateTime<Local>) -> Res
         let fps = ((SECOND + period / 2) / period).clamp(1, 120) as u32;
         let trimmed = reclip_media::trim_replay(&original, scratch.path(), trim_lead_ms, fps)
             .context("Could not trim the replay from its preceding keyframe")?;
-        fs::File::options()
-            .write(true)
-            .open(&trimmed)?
-            .sync_all()
-            .context("Could not flush the trimmed replay to disk")?;
+        finish_file(
+            &fs::File::options().read(true).write(true).open(&trimmed)?,
+            audio,
+        )?;
         trimmed
     } else {
-        output
-            .as_file()
-            .sync_all()
-            .context("Could not flush the video to disk")?;
+        finish_file(output.as_file(), audio)?;
         output.into_temp_path()
     };
 
@@ -98,6 +132,14 @@ pub fn save(clip: Clip, folder: &Path, game: &str, when: DateTime<Local>) -> Res
         }
     }
     bail!("Too many clips with this filename")
+}
+
+fn finish_file(file: &fs::File, audio: Option<fs::File>) -> Result<()> {
+    if let Some(mut audio) = audio {
+        split::attach(&mut file.try_clone()?, &mut audio)
+            .context("Could not attach the separate audio tracks")?;
+    }
+    file.sync_all().context("Could not flush the video to disk")
 }
 
 fn video_track(first: &Picture, clip: &Clip) -> Result<TrackConfig> {
@@ -156,7 +198,7 @@ fn samples(delta: u64) -> u64 {
     (delta * u64::from(SAMPLE_RATE) + SECOND / 2) / SECOND
 }
 
-fn mux(clip: &Clip, stream: &mut (impl Write + Seek)) -> Result<()> {
+fn mux_with_mix(clip: &Clip, stream: &mut (impl Write + Seek), mix: RecordingMix) -> Result<()> {
     let first = clip.pictures.first().context("The replay is empty")?;
     let last = clip.pictures.last().unwrap();
     let span = last
@@ -171,27 +213,19 @@ fn mux(clip: &Clip, stream: &mut (impl Write + Seek)) -> Result<()> {
         "The replay timestamp range is invalid"
     );
     let end = samples(span).max(1);
-    let config = Mp4Config {
-        major_brand: "isom".parse()?,
-        minor_version: 512,
-        compatible_brands: vec![
-            "isom".parse()?,
-            "iso2".parse()?,
-            "avc1".parse()?,
-            "mp41".parse()?,
-        ],
-        timescale: SAMPLE_RATE,
-    };
-    let mut writer = Mp4Writer::write_start(stream, &config)?;
+    let mut writer = Mp4Writer::write_start(stream, &mp4_config()?)?;
     writer.add_track(&video_track(first, clip)?)?;
-    let mut audio = if !clip.sounds.is_empty() || !clip.mic.is_empty() {
-        let mut track = TrackConfig::from(AacConfig {
-            bitrate: AUDIO_BITRATE,
-            ..Default::default()
-        });
-        track.timescale = SAMPLE_RATE;
-        writer.add_track(&track)?;
-        Some(AacStream::new(clip, first.pts, end)?)
+    let mut audio = if (mix.game_level > 0 && !clip.sounds.is_empty())
+        || (mix.mic_level > 0 && !clip.mic.is_empty())
+    {
+        Some(AudioWriter::new(
+            &mut writer,
+            clip,
+            first.pts,
+            end,
+            mix,
+            false,
+        )?)
     } else {
         None
     };
@@ -206,16 +240,44 @@ fn mux(clip: &Clip, stream: &mut (impl Write + Seek)) -> Result<()> {
         ensure!(next > time && next <= end, "Invalid video timestamps");
         let sample = avc_sample(picture, time, next, video)?;
         writer.write_sample(1, &sample)?;
-        // The writer copied the payload into its own chunk. Reuse this
-        // allocation for the next conversion, including across keyframes.
         video = sample.bytes.into();
         if let Some(audio) = &mut audio {
             audio.write_until(&mut writer, next)?;
         }
         time = next;
     }
-    // Release scratch space before the writer builds the MP4 index.
     drop((audio, video));
+    writer.write_end()?;
+    Ok(())
+}
+
+fn mp4_config() -> Result<Mp4Config> {
+    Ok(Mp4Config {
+        major_brand: "isom".parse()?,
+        minor_version: 512,
+        compatible_brands: vec![
+            "isom".parse()?,
+            "iso2".parse()?,
+            "avc1".parse()?,
+            "mp41".parse()?,
+        ],
+        timescale: SAMPLE_RATE,
+    })
+}
+
+fn split_tracks(clip: &Clip, stream: &mut (impl Write + Seek), mix: RecordingMix) -> Result<()> {
+    let base = clip.pictures.first().context("Missing start")?.pts + clip.trim_lead_ms * 10_000;
+    let last = clip.pictures.last().context("Missing end")?;
+    let end = samples(
+        last.pts
+            .saturating_add(last.duration.clamp(1, SECOND))
+            .saturating_sub(base),
+    )
+    .max(1);
+    let mut writer = Mp4Writer::write_start(stream, &mp4_config()?)?;
+    let mut audio = AudioWriter::new(&mut writer, clip, base, end, mix, true)?;
+    audio.write_until(&mut writer, end)?;
+    drop(audio);
     writer.write_end()?;
     Ok(())
 }
@@ -225,31 +287,62 @@ fn mux(clip: &Clip, stream: &mut (impl Write + Seek)) -> Result<()> {
 struct Pcm<'a> {
     playback: CursorPcm<'a>,
     mic: CursorPcm<'a>,
+    filter: MicFilter,
+    game_gain: f32,
+    mic_gain: f32,
 }
 
 impl<'a> Pcm<'a> {
-    fn new(clip: &'a Clip, base: u64) -> Self {
+    fn new(clip: &'a Clip, base: u64, opt: RecordingMix) -> Self {
         Self {
             playback: CursorPcm::new(&clip.sounds, base),
             mic: CursorPcm::new(&clip.mic, base),
+            filter: MicFilter::new(opt.suppression, opt.gate_db),
+            game_gain: f32::from(opt.game_level) / 100.,
+            mic_gain: f32::from(opt.mic_level) / 100.,
         }
     }
 
-    fn planar(&mut self, offset: i64, clip_end: i64, block: &mut [f32; 2 * BLOCK]) {
-        block.fill(0.0);
-        // Only silence may enter AAC after the last selected sample.
+    fn read(
+        &mut self,
+        offset: i64,
+        clip_end: i64,
+        stereo: &mut [f32; 2 * BLOCK],
+        mono: &mut [f32; BLOCK],
+    ) {
+        stereo.fill(0.);
+        mono.fill(0.);
         let end = (offset + BLOCK as i64).min(clip_end);
-        let sample = |lo, hi| i16::from_le_bytes([lo, hi]) as f32 / 32768.0;
-        self.playback
-            .read::<PCM_FRAME>(offset, end, |out, [l, h, r, s]| {
-                block[out] = sample(l, h);
-                block[BLOCK + out] = sample(r, s);
+        if self.game_gain != 0. {
+            self.playback
+                .read::<PCM_FRAME>(offset, end, |out, [l, h, r, s]| {
+                    stereo[out] = gain([l, h], self.game_gain);
+                    stereo[BLOCK + out] = gain([r, s], self.game_gain);
+                });
+        }
+        if self.mic_gain != 0. && !self.mic.packets.is_empty() {
+            self.mic.read::<MIC_FRAME>(offset, end, |out, bytes| {
+                mono[out] = f32::from(i16::from_le_bytes(bytes)) / 32768.;
             });
-        self.mic.read::<MIC_FRAME>(offset, end, |out, [lo, hi]| {
-            let voice = sample(lo, hi);
-            block[out] = mix(block[out], voice);
-            block[BLOCK + out] = mix(block[BLOCK + out], voice);
-        });
+            let used = &mut mono[..(end - offset) as usize];
+            self.filter.process(used);
+            if self.mic_gain != 1. {
+                for sample in used {
+                    *sample = (*sample * self.mic_gain).clamp(-1., 1.);
+                }
+            }
+        }
+    }
+}
+
+fn gain(bytes: [u8; 2], gain: f32) -> f32 {
+    (f32::from(i16::from_le_bytes(bytes)) * (gain / 32768.)).clamp(-1., 1.)
+}
+
+fn add_voice(stereo: &mut [f32; BLOCK * 2], mono: &[f32; BLOCK]) {
+    for (i, &voice) in mono.iter().enumerate() {
+        stereo[i] = mix(stereo[i], voice);
+        stereo[BLOCK + i] = mix(stereo[BLOCK + i], voice);
     }
 }
 
@@ -317,68 +410,177 @@ impl<'a> CursorPcm<'a> {
     }
 }
 
-// Feed the encoder only as far as the next video timestamp requires. Its
-// input clock leads the MP4 clock by lookahead and one block of priming.
-struct AacStream<'a> {
+// Encode only on a save. The optional isolated tracks share these PCM
+// blocks and a single pass of the mic filter with the ready-to-play mix.
+struct AudioWriter<'a> {
     pcm: Pcm<'a>,
-    encoder: AacEncoder,
-    block: [f32; 2 * BLOCK],
-    bytes: Vec<u8>,
-    time: u64,
+    main: AacStream,
+    isolated: Option<Box<(AacStream, AacStream)>>,
+    stereo: [f32; 2 * BLOCK],
+    mono: [f32; BLOCK],
     end: u64,
+    has_voice: bool,
 }
 
-impl<'a> AacStream<'a> {
-    fn new(clip: &'a Clip, base: u64, end: u64) -> Result<Self> {
-        const { assert!(ruaac::ENCODER_DELAY == BLOCK) }
+impl<'a> AudioWriter<'a> {
+    fn new(
+        writer: &mut Mp4Writer<impl Write + Seek>,
+        clip: &'a Clip,
+        base: u64,
+        end: u64,
+        mix: RecordingMix,
+        split: bool,
+    ) -> Result<Self> {
+        let main = AacStream::add(writer, if split { 1 } else { 2 }, false)?;
+        let isolated = if split {
+            Some(Box::new((
+                AacStream::add(writer, 2, false)?,
+                AacStream::add(writer, 3, true)?,
+            )))
+        } else {
+            None
+        };
         Ok(Self {
-            pcm: Pcm::new(clip, base),
-            encoder: AacEncoder::new(&EncoderOptions::new(SAMPLE_RATE, 2).bitrate(AUDIO_BITRATE))?,
-            block: [0.0; 2 * BLOCK],
-            bytes: Vec::new(),
-            time: 0,
+            main,
+            isolated,
+            pcm: Pcm::new(clip, base, mix),
+            stereo: [0.; 2 * BLOCK],
+            mono: [0.; BLOCK],
             end,
+            has_voice: mix.mic_level != 0 && !clip.mic.is_empty(),
         })
     }
 
     fn write_until(&mut self, writer: &mut Mp4Writer<impl Write + Seek>, until: u64) -> Result<()> {
-        while self.time < until {
-            let offset = self.encoder.samples_in();
-            if offset < self.end {
-                self.pcm
-                    .planar(offset as i64, self.end as i64, &mut self.block);
-                if !self.encoder.encode(&self.block, &mut self.bytes)? {
-                    continue;
-                }
-            } else {
-                ensure!(
-                    self.encoder.finish(&mut self.bytes)?,
-                    "Incomplete audio encode"
-                );
+        while self.main.time < until {
+            let offset = self.main.encoder.samples_in();
+            if offset >= self.end {
+                break;
             }
-            // The first emitted unit is all priming, even when the entire
-            // clip fits in one block and the first unit comes from finish().
-            if self.encoder.access_units() == 1 {
-                continue;
+            self.pcm.read(
+                offset as i64,
+                self.end as i64,
+                &mut self.stereo,
+                &mut self.mono,
+            );
+            if let Some(pair) = self.isolated.as_mut() {
+                pair.0.encode(&self.stereo, writer, self.end)?;
+                pair.1.encode(&self.mono, writer, self.end)?;
             }
-            let sample = Mp4Sample {
-                start_time: self.time,
-                duration: (self.end - self.time).min(BLOCK as u64) as u32,
-                rendering_offset: 0,
-                is_sync: true,
-                bytes: std::mem::take(&mut self.bytes).into(),
-            };
-            writer.write_sample(2, &sample)?;
-            self.time += u64::from(sample.duration);
-            // Mp4Writer copies into its chunk buffer synchronously.
-            self.bytes = sample.bytes.into();
+            if self.has_voice {
+                add_voice(&mut self.stereo, &self.mono);
+            }
+            self.main.encode(&self.stereo, writer, self.end)?;
         }
         if until == self.end {
-            // Drain any trailing padding without extending the audio track.
-            while self.encoder.finish(&mut self.bytes)? {}
+            self.main.finish(writer, self.end)?;
+            if let Some(pair) = self.isolated.as_mut() {
+                pair.0.finish(writer, self.end)?;
+                pair.1.finish(writer, self.end)?;
+            }
         }
         Ok(())
     }
+}
+
+struct AacStream {
+    track: u32,
+    encoder: AacEncoder,
+    bytes: Vec<u8>,
+    time: u64,
+}
+
+impl AacStream {
+    fn add(writer: &mut Mp4Writer<impl Write + Seek>, id: u32, mono: bool) -> Result<Self> {
+        const { assert!(ruaac::ENCODER_DELAY == BLOCK) }
+        let bitrate = if mono { VOICE_BITRATE } else { AUDIO_BITRATE };
+        let mut config = TrackConfig::from(AacConfig {
+            bitrate,
+            chan_conf: if mono {
+                mp4::ChannelConfig::Mono
+            } else {
+                mp4::ChannelConfig::Stereo
+            },
+            ..Default::default()
+        });
+        config.timescale = SAMPLE_RATE;
+        writer.add_track(&config)?;
+        Ok(Self {
+            track: id,
+            time: 0,
+            bytes: Vec::new(),
+            encoder: AacEncoder::new(
+                &EncoderOptions::new(SAMPLE_RATE, if mono { 1 } else { 2 }).bitrate(bitrate),
+            )?,
+        })
+    }
+
+    fn encode(
+        &mut self,
+        pcm: &[f32],
+        writer: &mut Mp4Writer<impl Write + Seek>,
+        end: u64,
+    ) -> Result<()> {
+        if self.encoder.encode(pcm, &mut self.bytes)? {
+            self.packet(writer, end)?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, writer: &mut Mp4Writer<impl Write + Seek>, end: u64) -> Result<()> {
+        while self.encoder.finish(&mut self.bytes)? {
+            self.packet(writer, end)?;
+        }
+        ensure!(self.time == end, "Incomplete audio encode");
+        Ok(())
+    }
+
+    fn packet(&mut self, writer: &mut Mp4Writer<impl Write + Seek>, end: u64) -> Result<()> {
+        // The first access unit is priming even when it comes from finish().
+        if self.encoder.access_units() == 1 || self.time >= end {
+            return Ok(());
+        }
+        let sample = Mp4Sample {
+            start_time: self.time,
+            duration: (end - self.time).min(BLOCK as u64) as u32,
+            rendering_offset: 0,
+            is_sync: true,
+            bytes: std::mem::take(&mut self.bytes).into(),
+        };
+        writer.write_sample(self.track, &sample)?;
+        self.time += u64::from(sample.duration);
+        self.bytes = sample.bytes.into();
+        Ok(())
+    }
+}
+
+// This short diagnostic is the only caller that needs to distinguish a
+// device delivering silence from a gate removing the whole mic signal.
+#[cfg(any(test, windows))]
+pub fn voice_after_filter(clip: &Clip, mix: RecordingMix) -> bool {
+    let (Some(first), Some(last)) = (clip.pictures.first(), clip.pictures.last()) else {
+        return false;
+    };
+    let base = first.pts.saturating_add(clip.trim_lead_ms * 10_000);
+    let span = last
+        .pts
+        .saturating_add(last.duration.clamp(1, SECOND))
+        .saturating_sub(base);
+    let end = samples(span.min(125 * SECOND)) as i64;
+    let mut pcm = Pcm::new(
+        clip,
+        base,
+        RecordingMix {
+            game_level: 0,
+            ..mix
+        },
+    );
+    let mut mono = [0.; BLOCK];
+    let mut stereo = [0.; BLOCK * 2];
+    (0..end).step_by(BLOCK).any(|offset| {
+        pcm.read(offset, end, &mut stereo, &mut mono);
+        mono.iter().any(|x| x.abs() > 0.001)
+    })
 }
 
 #[cfg(test)]

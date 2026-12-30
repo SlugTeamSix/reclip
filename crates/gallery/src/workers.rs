@@ -14,7 +14,12 @@ use reclip_media::{ExportControl, ExportOptions, ExportProgress, Frame, card, th
 pub const CELLS: u64 = 12;
 pub type Picture = Arc<RenderImage>;
 
-pub fn connect() -> io::Result<(Receiver<Snapshot>, Sender<Command>)> {
+pub enum Update {
+    State(Box<Snapshot>),
+    Levels(reclip_core::AudioLevels),
+}
+
+pub fn connect() -> io::Result<(Receiver<Update>, Sender<Command>)> {
     let (publish, snapshots) = bounded(8);
     let (send, commands) = bounded::<Command>(32);
     thread::Builder::new()
@@ -22,7 +27,12 @@ pub fn connect() -> io::Result<(Receiver<Snapshot>, Sender<Command>)> {
         .spawn(move || {
             for line in io::stdin().lock().lines() {
                 let Ok(line) = line else { break };
-                let Ok(state) = serde_json::from_str(&line) else {
+                let message = if let Some(levels) = line.strip_prefix('@') {
+                    serde_json::from_str(levels).map(Update::Levels)
+                } else {
+                    serde_json::from_str(&line).map(Update::State)
+                };
+                let Ok(state) = message else {
                     eprintln!("Reclip received an invalid recorder update");
                     continue;
                 };

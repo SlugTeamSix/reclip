@@ -1,7 +1,11 @@
 //! Local MP4 preview, thumbnails and trim/export. The Windows build relies on
 //! system media codecs. All blocking methods are intended for background threads.
 
-use std::path::Path;
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+};
 
 use anyhow::{Context, Result, ensure};
 
@@ -11,12 +15,36 @@ mod backend;
 
 mod export;
 mod player;
+mod split;
 
 pub use export::{
     Estimate, ExportControl, ExportOptions, ExportProgress, OptionalEncoders, Quality, export,
     optional_encoders, trim_replay,
 };
 pub use player::{Player, Snapshot};
+
+/// Balance of the two isolated tracks, as percentages of their recorded level.
+/// At unity, use the recorder's pre-mixed track including its peak limiter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrackMix {
+    pub game: u8,
+    pub mic: u8,
+}
+
+impl Default for TrackMix {
+    fn default() -> Self {
+        Self {
+            game: 100,
+            mic: 100,
+        }
+    }
+}
+
+impl TrackMix {
+    pub fn silent(self) -> bool {
+        self.game == 0 && self.mic == 0
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Info {
@@ -27,11 +55,29 @@ pub struct Info {
     pub bytes: u64,
     /// Tracks reported by the source, including inactive audio.
     pub audio_tracks: u32,
+    /// A Reclip recording with an identified mix, game and microphone layout.
+    pub split_audio: bool,
 }
 
 impl Info {
     pub fn has_audio(&self) -> bool {
         self.audio_tracks != 0
+    }
+
+    /// Never fall back to playing or copying an unverified track when the
+    /// user expected to remove a voice or change the balance.
+    fn checked_mix(&self, mix: Option<TrackMix>) -> Result<Option<TrackMix>> {
+        if let Some(balance) = mix {
+            ensure!(
+                self.split_audio && self.audio_tracks == 3,
+                "This clip doesn't have separate Reclip audio tracks. Refresh the library."
+            );
+            ensure!(
+                balance.game <= 100 && balance.mic <= 100,
+                "Track levels must be between 0 and 100 percent"
+            );
+        }
+        Ok(mix.filter(|m| *m != TrackMix::default()))
     }
 
     /// Preserve aspect ratio, avoid upscaling and keep the size of an individual
@@ -68,13 +114,36 @@ fn open(path: &Path) -> Result<(Info, backend::Source)> {
     open_expected(path, None)
 }
 
+// Ordinary imported videos can have any number and order of audio streams.
+// Recognize Reclip's explicit final MP4 free box, then validate all three
+// stream formats with the native reader before enabling any track controls.
+fn marked_split(path: &Path, bytes: u64) -> Result<bool> {
+    const MARKER: &[u8; 16] = b"\0\0\0\x10freeRCL7MIX1";
+    if bytes < MARKER.len() as u64 {
+        return Ok(false);
+    }
+    let mut file = File::open(path).context("Can't read the clip's audio layout")?;
+    let mut footer = [0; MARKER.len()];
+    file.seek(SeekFrom::End(-(MARKER.len() as i64)))?;
+    file.read_exact(&mut footer)?;
+    if &footer != MARKER {
+        return Ok(false);
+    }
+    split::verify_roles(&mut file, bytes - MARKER.len() as u64).context(
+        "Can't verify the Reclip mix, game and microphone tracks. Use the original recording",
+    )?;
+    Ok(true)
+}
+
 fn open_expected(path: &Path, codec: Option<export::Codec>) -> Result<(Info, backend::Source)> {
     let metadata = path.metadata().context("Can't read the clip")?;
     ensure!(
         metadata.is_file() && metadata.len() > 0,
         "Empty or missing clip"
     );
-    let (mut info, source) = backend::open(path, codec).context("Can't read video properties")?;
+    let split_audio = marked_split(path, metadata.len())?;
+    let (mut info, source) =
+        backend::open(path, codec, split_audio).context("Can't read video properties")?;
     ensure!(info.width > 0 && info.height > 0, "No video stream");
     ensure!(info.duration_ms > 0, "Clip has no duration");
     if !(0.01..=1000.0).contains(&info.fps) {

@@ -2,19 +2,19 @@
 
 Press **F8** to keep the last 30 seconds of a game. Browse your clips, trim a highlight and press **Ctrl+Shift+E** to copy an MP4 for a friend. Reclip runs locally on Windows 11 x64. Both the recorder and gallery are native Rust programs.
 
-**The microphone is on by default in Preview 6.** Reclip uses your Windows default input while recording. Turn it off from the title bar, the tray or **Settings → Recorder**. If you already chose **Audio → Off**, your clips stay silent.
+**The microphone is on by default.** Choose your input in [Settings → Audio](docs/audio.png) or turn the mic off from the title bar, the tray or settings. If you already chose **Audio → Off**, your clips stay silent.
 
 [Windows releases](https://github.com/ihyajb/reclip/releases) · [Build and test locally](docs/testing.md) · [Performance and quality research](docs/research.md)
 
 ![Reclip’s scrollable Clips grid with gameplay previews, recording times and durations](docs/gallery.png)
 
-*Original test footage in the Linux development gallery with the Windows title bar and border controls enabled. See the [editor](docs/editor.png), [recorder settings](docs/settings.png), [shortcuts](docs/shortcuts.png) and [export menu](docs/export.png). Windows also has the recording check and file clipboard controls.*
+*Original test footage in the Linux development gallery with the Windows title bar and settings controls enabled. See the [editor](docs/editor.png), [recorder settings](docs/settings.png), [shortcuts](docs/shortcuts.png) and [export menu](docs/export.png). Windows also has the recording check and file clipboard controls.*
 
 ## First clip
 
 1. Extract the entire ZIP. Keep the two programs together and open **reclip.exe**. The preview is portable and unsigned. To upgrade, quit Reclip in the tray before replacing both programs. Most Windows 11 PCs have the required media components. **Windows 11 N** needs Microsoft's [Media Feature Pack](https://support.microsoft.com/en-us/windows/experience/platform-variants/media-feature-pack-for-windows-n) and a restart.
 2. For a quick hardware check, click the gear and choose **Test with mic**. Keep the test window visible and speak for five seconds. Play the resulting clip to check your voice and a quiet test tone. **Test recording** skips the microphone when it’s off. With **Audio → Off**, the test is silent.
-3. Launch a game. Reclip starts buffering when it sees a [known executable](crates/core/src/lib.rs). For another game, go to **Settings → Open windows**. Use **+** to remember its executable or **Record** to capture this window once.
+3. Launch a game. Reclip starts buffering when it sees a [known executable](docs/games.md). For another game, go to **Settings → Open windows**. Use **+** to remember its executable or **Record** to capture this window once.
 4. Press **F8** while playing. The default replay is **30 seconds**. Pressing early saves what's available. To change F8, press **F1** in the gallery. **Save replay** also works in the gallery and tray.
 5. Click a clip to play it. Press **Space** to pause and drag the timeline handles. Use the menu beside **Export MP4** to pick a size. Click **Export MP4** to save, or hold **Shift** while clicking to copy the finished file too. The original stays intact.
 
@@ -40,13 +40,12 @@ A [small banner](docs/update-reminder.png) and the tray menu let you know when a
 
 - **Replay length** changes live, in one-second steps from **20 to 120 seconds**. Shortening evicts older footage. Lengthening lets the buffer grow from the footage it still has.
 - **Settings → Shortcuts** lets you pick **F6** through **F11** or **Off**. The recorder registers the key only during capture. Rebinding keeps the current replay. If another app owns the key, choose another one or use the tray.
-- **Known games** turns automatic detection on or off. Names match the executable in any directory, case-insensitively. Use **Add .exe** to choose a game that's closed. Avoid adding a shared launcher or browser.
+- **Known games** manages automatic detection. Reclip includes [277 executable names for 258 game labels](docs/games.md). Upgrading expands an untouched list and preserves custom and empty lists. **Add missing games** restores all absent defaults. Use **Add .exe** for another game. Avoid shared launchers and browsers.
+- **Settings → Recorder → On save** offers a notification, a short sound, both or neither. Errors still appear. **Start with Windows** opens the recorder quietly in the tray at sign-in. It starts off. Turn it off before moving the folder, then enable it in the new location.
 - **Window selection** follows the foreground game when several games are open. Alt-tabbing to another app keeps the same game window. A manual selection takes priority until you press **Stop**, close that window or quit Reclip. **Resume** checks that the window still belongs to the same process.
 - **Settings → Recorder → Hide capture border** asks Windows for permission to hide the yellow outline around the recorded window. The outline stays on by default. Changing this option keeps the replay. Use **Windows settings** beside the checkbox to inspect screenshot border permissions. [Another recorder](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.isborderrequired) or [workplace policy](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-privacy#letappsaccessgraphicscapturewithoutborder) may require the outline.
 - **Pause** clears the unsaved replay and persists across restarts. Minimizing the selected game suspends that capture. Restoring it starts a fresh replay. Switching games, changing quality or switching the audio source also starts fresh. Save first. A capture interruption longer than three seconds can also start a new buffer.
 - **Audio source** starts on **Game** and includes apps the game launches. **All apps** includes calls and notifications on the default output. A game audio failure never switches to system sound. **Off** disables all audio, including the microphone.
-- **Record microphone** uses your default Windows input while capturing a window. **Mic on** means enabled for the next recording. **Mic live** means the input is active. If a headset disconnects or access is blocked, recording continues and Reclip retries the microphone. Check your Windows input and microphone permissions if **Mic error** appears.
-- **Turning off the microphone clears its audio from the unsaved replay.** The video and game sound keep rolling. Turning it back on adds your voice from then on. Existing clips and saves already requested keep their original audio. Game sound and voice share one stereo track, so removing audio on export removes both.
 - **Clips folder** starts at `Videos\Reclip`. Changing it switches the gallery and future saves, leaving older files in place. Use the folder icon to open it. Settings live in `%LOCALAPPDATA%\Reclip\settings.json`.
 
 | Preset | Maximum height | Target frame rate | Target video bitrate |
@@ -60,6 +59,20 @@ These rates are ceilings for small windows. For instance, Balanced targets about
 The recorder tries GPU encoding first. If needed it tries a smaller format, then a CPU encoder capped at 720p30. Check **Settings → Recorder** while recording for the active encoder and resolution. Use **Performance** if game frame times suffer.
 
 The replay slider estimates memory for compressed video, stereo playback and mono mic audio. At target rates with both sources active, 30 seconds on Balanced uses about 54 MB and two minutes on High uses about 335 MB. The microphone adds about 2.9 MB per 30 seconds. These estimates exclude the programs, graphics surfaces, keyframe alignment and saves in progress. Clips normally start on a nearby keyframe and can include up to three extra seconds. If the keyframe is farther back, the writer can trim the extra footage before saving. That uncommon case takes more time and temporary disk space.
+
+## Microphone and game sound
+
+Open [**Settings → Audio**](docs/audio.png). **Windows default** follows your usual input. Choose a particular mic to keep using it even if the Windows default changes. If it disconnects, Reclip keeps recording the game and retries that mic. **Mic on** means ready for the next recording. **Mic live** means the input is active.
+
+1. When idle or paused, click **Test input** and speak. It shows levels for up to 30 seconds without saving audio. During recording, both meters show incoming sound before processing.
+2. **Noise suppression** is on by default to reduce steady fan noise. For a noisy room, enable **Noise gate** and start at **−45 dB**. Raise the threshold toward −35 dB if the fan is still audible in pauses. Lower it toward −55 dB if quiet words disappear. Use **Test with mic** on the Recorder tab to hear the result in a saved clip.
+3. Set game and mic volumes independently from 0 to 150%. The active mix and filters apply to the whole replay when you press **F8**. At 0%, that source is omitted from the save. **Turning off the mic or switching inputs clears the old mic audio from the unsaved replay.** Video and game sound keep rolling. Earlier saves and saves already requested stay unchanged.
+
+### Remove your voice after recording
+
+By default, clips have one stereo mix. Turn on **Keep separate audio tracks** before saving to keep a playable mix, the game and your mic in one MP4. Both sources must have recorded audio at nonzero volume. The extra tracks add about 0.9 MB per 30 seconds on disk. They use the same replay buffer.
+
+In the editor, click [**Adjust audio → Game only → Apply and play**](docs/clip-audio.png). You can also choose **Mic only** or adjust both sliders. Check the result and use **Export MP4** to share one mix. **Copying the original MP4 includes all three tracks**, even when you have turned down the mic in the editor.
 
 ## Deleting a clip
 
@@ -75,7 +88,7 @@ Click the time ruler or drag the orange playhead to inspect any part of a clip. 
 
 | Export | When to use it |
 | --- | --- |
-| **Source** | Keep the original dimensions. A complete clip copies directly. A cut is encoded again for precise boundaries. |
+| **Source** | Keep the original dimensions. An ordinary full clip copies directly. Cuts and editable audio mixes are encoded again. |
 | **Compact** | Share a smaller H.264 MP4 at up to 720p30, 3 Mbps video and 128 kbps AAC. |
 | **10 MB limit** or **20 MB limit** | Meet an attachment limit. Reclip budgets for the selection, checks the finished size and retries once if needed. It never publishes an oversized result. |
 | **10 MB detail** or **20 MB detail** | Keep text and fine detail at up to 1080p30. Appears only when the regular limit would favor smoother motion at a lower resolution. |
@@ -83,7 +96,7 @@ Click the time ruler or drag the orange playhead to inspect any part of a clip. 
 
 The menu shows the planned height, frame rate and size. **~** marks an estimate. Hover the size beside Export to compare it with the whole original file, including the effect of trimming. For long clips, the hint shows how much to trim for a sharper picture. For example, a 1080p recording with sound can keep 720p at 10 MB by trimming to 44 seconds or less.
 
-A full clip already under a size limit copies unchanged, including its original codec and tracks. Limits count decimal MB. If a file cannot fit, trim it shorter or pick a larger limit.
+A full clip already under a size limit normally copies unchanged, including its original codec and tracks. Reclip clips with editable audio always export with just the chosen mix or silence. Limits count decimal MB. If a file cannot fit, trim it shorter or pick a larger limit.
 
 **Remove audio from exports** strips audio from every new export while checked, even when the whole original would fit. The setting lasts until unchecked or the gallery closes. **M** affects preview sound only. Copying an original MP4 from **Clips** always copies that file as it is.
 

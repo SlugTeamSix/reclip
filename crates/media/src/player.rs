@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use super::{Frame, Info, backend, probe};
+use super::{Frame, Info, TrackMix, backend, open};
 
 #[derive(Debug, Default)]
 pub struct Snapshot {
@@ -63,18 +63,24 @@ impl Player {
 
     /// Open a paused preview. File access and decoding happen on a worker.
     pub fn open(path: PathBuf, max_width: u32) -> Self {
+        Self::open_with_mix(path, max_width, None)
+    }
+
+    /// Open a paused preview with the same track balance as the export.
+    pub fn open_with_mix(path: PathBuf, max_width: u32, mix: Option<TrackMix>) -> Self {
         let (player, worker) = Self::mailbox();
         let notify = worker.notify.clone();
         let result = thread::Builder::new()
             .name("clip-preview".into())
             .spawn(move || {
-                let result = probe(&path).and_then(|info| {
+                let result = open(&path).and_then(|(info, source)| {
                     if worker.closed() {
                         return Ok(());
                     }
+                    let mix = info.checked_mix(mix)?;
                     worker.state.lock().unwrap().info = Some(info.clone());
                     let _ = worker.notify.try_send(());
-                    backend::play(&path, &info, info.preview_size(max_width), &worker)
+                    backend::play(source, &info, info.preview_size(max_width), mix, &worker)
                 });
                 if let Err(err) = result {
                     let mut state = worker.state.lock().unwrap();

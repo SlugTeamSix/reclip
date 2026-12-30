@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod audio_panel;
 #[cfg(windows)]
 mod check;
 #[cfg(any(windows, test))]
@@ -7,6 +8,7 @@ mod check_stats;
 mod config;
 mod controller;
 mod gallery;
+mod mic_filter;
 mod mux;
 mod platform;
 mod replay;
@@ -39,6 +41,8 @@ enum Input {
     ),
     Ended(u64, Result<()>),
     Saved(Result<PathBuf>),
+    Inputs(Result<Vec<reclip_core::MicrophoneDevice>>),
+    TestEnded(u64, Result<()>),
 }
 
 fn run() -> Result<()> {

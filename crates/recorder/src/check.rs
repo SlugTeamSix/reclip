@@ -7,7 +7,6 @@ use chrono::Local;
 use reclip_core::{Audio, GameWindow, MicStatus, State, library};
 use std::{
     io,
-    mem::size_of,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::Path,
     ptr::{null, null_mut},
@@ -19,7 +18,6 @@ use windows_sys::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        Media::Audio::*,
         System::LibraryLoader::GetModuleHandleW,
         System::Threading::{CreateEventW, SetEvent, WaitForSingleObject},
         UI::WindowsAndMessaging::*,
@@ -56,12 +54,26 @@ pub fn mute_checks() -> io::Result<OwnedHandle> {
     Ok(event)
 }
 
-fn mic_revoked(path: &Path, mic: &mut Option<OwnedHandle>, finishing: bool) -> bool {
+fn mic_revoked(
+    path: &Path,
+    mic: &mut Option<OwnedHandle>,
+    finishing: bool,
+    device_id: Option<&str>,
+) -> bool {
     let Some(event) = mic.as_ref() else {
         return false;
     };
     // Poll after any disk read so a mute during the read still wins.
-    let enabled = !finishing || config::load(path).is_ok_and(|pref| pref.settings.mic_enabled());
+    let enabled = !finishing
+        || config::load(path).is_ok_and(|pref| {
+            pref.settings.mic_enabled()
+                && pref
+                    .settings
+                    .microphone_device
+                    .as_ref()
+                    .map(|d| d.id.as_str())
+                    == device_id
+        });
     if enabled && unsafe { WaitForSingleObject(event.as_raw_handle(), 0) } == WAIT_TIMEOUT {
         return false;
     }
@@ -84,7 +96,8 @@ pub fn run(with_mic: bool) -> Result<()> {
     if !settings.mic_enabled() {
         mic = None;
     }
-    mic_revoked(&path, &mut mic, false);
+    let device = settings.microphone_device.as_ref().map(|d| d.id.as_str());
+    mic_revoked(&path, &mut mic, false, device);
     let window = CheckWindow::open(mic.is_some())?;
     let target = GameWindow {
         hwnd: window.0 as u64,
@@ -153,7 +166,7 @@ pub fn run(with_mic: bool) -> Result<()> {
         if elapsed >= 1500 && tone.is_none() && settings.audio == Audio::Game {
             tone = Some(thread::spawn(play_tone));
         }
-        if mic_revoked(&path, &mut mic, elapsed >= LENGTH_MS) {
+        if mic_revoked(&path, &mut mic, elapsed >= LENGTH_MS, device) {
             session.set_microphone(false, &tx);
             mic_status = MicStatus::Inactive;
             unsafe {
@@ -191,8 +204,10 @@ pub fn run(with_mic: bool) -> Result<()> {
         "\nMicrophone off. No microphone audio saved."
     } else if !mic_enabled {
         ""
-    } else if clip.mic.iter().any(has_signal) {
+    } else if mux::voice_after_filter(&clip, settings.mix) {
         "\nMicrophone sound captured"
+    } else if clip.mic.iter().any(has_signal) {
+        "\nMic signal was muted or filtered out. Raise mic volume or lower the noise gate."
     } else if let MicStatus::Unavailable(error) = &mic_status {
         &format!("\n{error}")
     } else {
@@ -217,7 +232,13 @@ pub fn run(with_mic: bool) -> Result<()> {
         .unwrap_or(0);
     let total = clip.pictures.len();
     let saving = Instant::now();
-    let path = mux::save(clip, &settings.folder, "Reclip check", Local::now())?;
+    let path = mux::save_with_mix(
+        clip,
+        &settings.folder,
+        "Reclip check",
+        Local::now(),
+        settings.mix,
+    )?;
     let save_ms = saving.elapsed().as_millis();
     let file = std::fs::File::open(&path)?;
     let len = file.metadata()?.len();
@@ -387,30 +408,13 @@ unsafe extern "system" fn paint(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
     }
 }
 
-// Quiet mono calibration pulse. SND_SYNC keeps the WAV allocation alive.
+// Quiet mono calibration pulse, with a short fade at both ends.
 fn play_tone() -> bool {
     let count = 12_000u32;
-    let length = count * size_of::<i16>() as u32;
-    let mut wave = Vec::with_capacity(44 + length as usize);
-    wave.extend_from_slice(b"RIFF");
-    wave.extend_from_slice(&(36 + length).to_le_bytes());
-    wave.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
-    wave.extend_from_slice(&48000u32.to_le_bytes());
-    wave.extend_from_slice(&96000u32.to_le_bytes());
-    wave.extend_from_slice(b"\x02\0\x10\0data");
-    wave.extend_from_slice(&length.to_le_bytes());
-    for i in 0..count {
+    crate::platform::play_tone((0..count).map(|i| {
         let fade = i.min(count - 1 - i).min(480) as f32 / 480.0;
-        let sample = ((std::f32::consts::TAU * i as f32 / 80.).sin() * 2200. * fade) as i16;
-        wave.extend_from_slice(&sample.to_le_bytes());
-    }
-    unsafe {
-        PlaySoundW(
-            wave.as_ptr().cast(),
-            null_mut(),
-            SND_SYNC | SND_MEMORY | SND_NODEFAULT,
-        ) != 0
-    }
+        ((std::f32::consts::TAU * i as f32 / 80.).sin() * 2200. * fade) as i16
+    }))
 }
 
 #[cfg(test)]
@@ -423,22 +427,32 @@ mod tests {
         let path = dir.path().join("settings.json");
         // A first-time user may never have needed to write preferences.
         let mut mic = Some(listen_for_mute().unwrap());
-        assert!(!mic_revoked(&path, &mut mic, true));
+        assert!(!mic_revoked(&path, &mut mic, true, None));
         assert!(mic.is_some());
 
         std::fs::write(&path, r#"{"microphone":false}"#).unwrap();
-        assert!(mic_revoked(&path, &mut mic, true));
+        assert!(mic_revoked(&path, &mut mic, true, None));
         assert!(mic.is_none());
         std::fs::write(&path, r#"{"microphone":true}"#).unwrap();
-        assert!(!mic_revoked(&path, &mut mic, true));
+        assert!(!mic_revoked(&path, &mut mic, true, None));
         assert!(mic.is_none());
 
         for settings in [r#"{"audio":"Off"}"#, "broken"] {
             std::fs::write(&path, settings).unwrap();
             let mut mic = Some(listen_for_mute().unwrap());
-            assert!(mic_revoked(&path, &mut mic, true));
+            assert!(mic_revoked(&path, &mut mic, true, None));
             assert!(mic.is_none());
         }
+        std::fs::write(
+            &path,
+            r#"{"microphone_device":{"id":"desk","name":"Desk mic"}}"#,
+        )
+        .unwrap();
+        let mut pinned = Some(listen_for_mute().unwrap());
+        assert!(!mic_revoked(&path, &mut pinned, true, Some("desk")));
+        assert!(mic_revoked(&path, &mut pinned, true, Some("headset")));
+        let mut default = Some(listen_for_mute().unwrap());
+        assert!(mic_revoked(&path, &mut default, true, None));
         // Even if the file is still enabled, a live mute must reach all
         // simultaneous checks. A later test starts with a new event.
         std::fs::write(&path, r#"{"microphone":true}"#).unwrap();
@@ -447,17 +461,17 @@ mod tests {
         let guard = mute_checks().unwrap();
         // A mute followed by a rapid unmute still reaches both listeners.
         drop(guard);
-        assert!(mic_revoked(&path, &mut one, false));
-        assert!(mic_revoked(&path, &mut two, true));
+        assert!(mic_revoked(&path, &mut one, false, None));
+        assert!(mic_revoked(&path, &mut two, true, None));
         // Simulate an unwritable settings file. A diagnostic that hasn't
         // even started when the tray mute arrives must honor it too.
         let guard = mute_checks().unwrap();
         let mut late = Some(listen_for_mute().unwrap());
-        assert!(mic_revoked(&path, &mut late, false));
+        assert!(mic_revoked(&path, &mut late, false, None));
         let mut later = Some(listen_for_mute().unwrap());
-        assert!(mic_revoked(&path, &mut later, true));
+        assert!(mic_revoked(&path, &mut later, true, None));
         drop(guard);
         let mut next = Some(listen_for_mute().unwrap());
-        assert!(!mic_revoked(&path, &mut next, false));
+        assert!(!mic_revoked(&path, &mut next, false, None));
     }
 }

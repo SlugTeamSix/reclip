@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod audio;
 #[cfg(windows)]
 mod clipboard;
 mod clips;
@@ -38,11 +39,13 @@ use workers::{Previews, Request};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel {
     Recorder,
+    Audio,
     Games,
     Windows,
     Shortcuts,
     Updates,
     Export,
+    Balance,
     Delete,
 }
 
@@ -72,6 +75,7 @@ struct Gallery {
     drafts: Vec<(Clip, editor::Draft)>,
     sidebar: ClipList,
     games_scroll: UniformListScrollHandle,
+    missing_games: bool,
     windows_scroll: UniformListScrollHandle,
     sidebar_visible: bool,
     library_error: Option<String>,
@@ -85,6 +89,7 @@ struct Gallery {
     editor: Option<Editor>,
     drag: Option<Drag>,
     buffer_preview: Option<u32>,
+    audio: audio::AudioPanel,
     volume: f32,
     muted: bool,
     export_options: ExportOptions,
@@ -97,7 +102,7 @@ struct Gallery {
 
 impl Gallery {
     fn new(
-        updates: Receiver<Snapshot>,
+        updates: Receiver<workers::Update>,
         commands: Sender<Command>,
         previews: Previews,
         window: &mut Window,
@@ -126,6 +131,10 @@ impl Gallery {
             }
             app.previews.set_visible(visible);
             app.set_export_clock(visible, cx);
+            if app.panel == Some(Panel::Audio) {
+                app.audio.levels = Default::default();
+                app.send(Command::WatchAudio(visible), cx);
+            }
             if app.panel == Some(Panel::Windows) {
                 app.send(Command::WatchWindows(visible), cx);
             }
@@ -134,7 +143,18 @@ impl Gallery {
         .detach();
         cx.spawn(async move |view, cx| {
             while let Ok(state) = updates.recv().await {
-                if view.update(cx, |app, cx| app.receive(state, cx)).is_err() {
+                if view
+                    .update(cx, |app, cx| match state {
+                        workers::Update::State(state) => app.receive(*state, cx),
+                        workers::Update::Levels(levels) => {
+                            if app.panel == Some(Panel::Audio) {
+                                app.audio.levels = levels;
+                                cx.notify();
+                            }
+                        }
+                    })
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -178,6 +198,7 @@ impl Gallery {
             drafts: vec![],
             sidebar: ClipList::default(),
             games_scroll: UniformListScrollHandle::new(),
+            missing_games: false,
             windows_scroll: UniformListScrollHandle::new(),
             sidebar_visible: false,
             library_error: None,
@@ -191,6 +212,7 @@ impl Gallery {
             editor: None,
             drag: None,
             buffer_preview: None,
+            audio: audio::AudioPanel::default(),
             volume: 1.,
             muted: false,
             export_options: Quality::Source.into(),
@@ -203,6 +225,9 @@ impl Gallery {
     }
 
     fn receive(&mut self, state: Snapshot, cx: &mut Context<Self>) {
+        if self.audio.pending == Some(state.settings.mix) {
+            self.audio.pending = None;
+        }
         if self.connected && state == self.snapshot {
             return;
         }
@@ -220,6 +245,12 @@ impl Gallery {
                 state.notice_is_error,
                 cx,
             );
+        }
+        if !self.connected || state.settings.games != self.snapshot.settings.games {
+            let current = reclip_core::game_lookup(&state.settings.games);
+            self.missing_games = reclip_core::DEFAULT_GAMES
+                .iter()
+                .any(|(name, _)| !current(name));
         }
         self.connected = true;
         self.snapshot = state;
@@ -240,8 +271,15 @@ impl Gallery {
     }
 
     fn send(&mut self, command: Command, cx: &mut Context<Self>) {
+        let mix = match &command {
+            Command::SetMix(value) => Some(*value),
+            _ => None,
+        };
         if self.commands.try_send(command).is_err() {
             self.show("The recorder is busy. Please try again.", None, true, cx);
+        } else if let Some(value) = mix {
+            self.audio.pending = Some(value);
+            cx.notify();
         }
     }
 
@@ -306,6 +344,13 @@ impl Gallery {
         self.buffer_preview = None;
         if self.drag.is_some() {
             self.release(cx);
+        }
+        let audio = panel == Some(Panel::Audio);
+        if audio != (self.panel == Some(Panel::Audio)) {
+            self.audio = audio::AudioPanel::default();
+            if window.is_visible() {
+                self.send(Command::WatchAudio(audio), cx);
+            }
         }
         let picker = panel == Some(Panel::Windows);
         if picker != (self.panel == Some(Panel::Windows)) && window.is_visible() {
@@ -433,7 +478,7 @@ impl Gallery {
                 self.release(cx);
             }
             let next = index.and_then(|i| self.clips.get(i));
-            if self.panel == Some(Panel::Export) {
+            if matches!(self.panel, Some(Panel::Export | Panel::Balance)) {
                 self.panel = None;
             }
             if let Some(editor) = self.editor.take() {
@@ -451,6 +496,7 @@ impl Gallery {
                     cx.drop_image(image, None);
                 }
             }
+            self.export_options.mix = None;
             self.editor = next.map(|clip| {
                 let draft = self
                     .drafts
