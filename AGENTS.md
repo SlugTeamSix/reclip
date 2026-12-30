@@ -1,0 +1,71 @@
+# Working on Reclip
+
+Reclip is a lightweight, local Windows 11 x64 game recorder and clip editor. The owner cares about game frame times, idle resource use and quick sharing with friends. Keep capture independent of the UI. The interface is native Rust with GPUI, a dark neutral palette, a custom title bar and restrained accents. Match the [gallery](docs/gallery.png), [editor](docs/editor.png) and [fullscreen player](docs/fullscreen.png).
+
+Start with [README.md](README.md) for user behavior and [docs/testing.md](docs/testing.md) for setup and manual checks. Read the relevant module and its tests before changing it. Use `git status -sb` and preserve unrelated local work.
+
+- **No GitHub Actions.** Build, test and package locally. Keep the existing `[skip ci]` commit convention. Push, merge PRs or publish releases only when the user asks.
+- Keep clips, voice recordings, logs and machine-specific data local. Use disposable fixtures for destructive tests. The test window and the gallery use the configured clips folder. The repository is public. Review staged files, screenshots and measurements before pushing.
+- Updates are optional reminders linking to GitHub. Keep installation manual. Disabling reminders must still allow **Check now**.
+
+## Build on a Windows PC
+
+Use stable x64 Rust MSVC in Developer PowerShell with the Visual Studio C++ desktop workload and Windows SDK. Make sure `fxc.exe` is available, or set `GPUI_FXC_PATH` to its full path. Windows 11 N needs the Media Feature Pack. The Windows app uses native media APIs and ships without FFmpeg.
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo build --locked --release --workspace
+.\target\release\reclip.exe --version | Out-String
+.\target\release\reclip-gallery.exe --version | Out-String
+```
+
+Keep **both binaries together**. Launch `.\target\release\reclip.exe`. A second launch can reopen an older running instance. Save any wanted replay and quit via the tray before changing builds. Closing the gallery leaves recording active. `--tray` starts quietly, `--check` saves a short test without the mic and `--check --with-mic` can record the enabled mic. A real recording can include the microphone by default.
+
+See [device and integration tests](docs/testing.md#build-from-source-on-windows) before running ignored tests. Some need a desktop, free hotkeys, hardware, a network connection or FFmpeg and ffprobe. One replaces the clipboard. Run that test only on an isolated desktop. On Linux, [gallery development](docs/testing.md#linux-development) uses X11, SDL2 and FFmpeg. Wine results cannot establish game capture, WinRT playback or driver performance on Windows.
+
+## Where to work
+
+| Area | Entry points |
+| --- | --- |
+| Shared settings and protocol | [core](crates/core/src/lib.rs) defines settings, commands and snapshots. Keep old settings readable with Serde defaults. [Games](crates/core/src/games.rs) lists executable names. [Library](crates/core/src/library.rs) handles clip identity and per-folder metadata. |
+| Recorder and tray | [main](crates/recorder/src/main.rs), [controller](crates/recorder/src/controller.rs), [selection](crates/recorder/src/selection.rs), [platform](crates/recorder/src/platform) and [gallery connection](crates/recorder/src/gallery.rs). The recorder launches the gallery with `--linked` and exchanges messages over private pipes. Reserve stdout for the protocol in linked mode. |
+| Capture and saving | [Windows video](crates/video/src/win) handles Windows Graphics Capture, D3D11 and H.264. [Audio](crates/recorder/src/platform/audio.rs) handles WASAPI. [Replay](crates/recorder/src/replay.rs) owns the rolling packets. [Mux](crates/recorder/src/mux.rs) writes MP4s and mixes audio. |
+| Playback and export | [Media](crates/media/src/lib.rs) exposes the [Windows backend](crates/media/src/windows), [Linux development backend](crates/media/src/ffmpeg.rs), [waveform extraction](crates/media/src/waveform.rs) and [export planner](crates/media/src/export.rs). Keep slow I/O off the UI and capture threads. |
+| Gallery | [Views and keys](crates/gallery/src/views.rs), [theme](crates/gallery/src/theme.rs), [editor](crates/gallery/src/editor.rs), [timeline](crates/gallery/src/timeline.rs), [fullscreen](crates/gallery/src/fullscreen.rs), [thumbnails](crates/gallery/src/workers.rs) and [waveforms](crates/gallery/src/waveforms.rs). Update the in-app shortcut list and README when controls change. |
+
+Preferences live in `%LOCALAPPDATA%\Reclip\settings.json`, release state in `updates.json` and folder catalogs in `libraries`. The initial clips folder is `Videos\Reclip`. Changing folders leaves existing videos in place. Keep test exports and CSVs in a scratch directory outside the repository.
+
+## Invariants worth testing
+
+- **Rolling replay.** The 20–120 second buffer evicts whole keyframe groups. F8 shares compressed video and PCM packet references with a writer. A save never clears the replay. One more save can wait behind the current write. After filling 30 seconds, two saves four seconds apart should overlap by about 26 seconds. Recorder timestamps use 100 ns units. Editor positions use milliseconds.
+- **Audio privacy.** Game audio must never fall back to all apps. Audio Off also disables mic capture. Muting or changing the mic discards its unsaved history while keeping video and game audio. A split recording contains the mix and two stems. Export the applied mix or silence. Copying the original exposes every track. Preserve the distinction between playback mute and export audio removal.
+- **File protection.** Manual deletion permanently removes the whole MP4 after confirmation and identity checks. Automatic cleanup is opt-in, recycles only eligible replays with the gallery closed and protects favorites, renamed files and the newest eligible replay. Preserve originals on export and cancellation. Release player, hover, thumbnail and waveform readers before rename or delete.
+- **Bounded gallery work.** Use the unfiltered scan to invalidate changed files. The thumbnail cache targets 40 cards or 16 MiB of pixels, with visible cards pinned. The timeline requests 12 independent frames. Keep individual seeks on Windows to avoid repeated thumbnails. A single cancellable waveform job produces 4,096 peaks per mix, with 24 cached results. Switching filters must reuse unchanged images. Fullscreen keeps the existing player, trim and play state.
+
+Two things to check when debugging a report on Windows are the versions of **both** running binaries and the actual encoder shown in **Settings → Recorder**. A smaller window or a fallback encoder can produce a different size or frame rate than the selected preset. The save overlay targets the top left of the game. Exclusive fullscreen can obscure it. Test borderless mode too.
+
+## Preview 10 hardware pass
+
+[Preview 9](https://github.com/ihyajb/reclip/releases/tag/v0.1.0-preview.9) includes the fixes made after Preview 8. There is no separate 8.1 release. Use the published Preview 9 ZIP as a baseline. The [recorder measurements](docs/recorder-soak.md) cover simulated 24-hour packet streams and shorter wall-clock tests with virtual sources. The [gallery results](docs/research.md#preview-9-gallery-memory) include a Wine memory increase during repeated decoding. Recheck both on a physical Windows PC before changing codecs, bitrates or memory policies.
+
+1. Note the CPU, GPU, driver, Windows build, app version, game, display scale, frame cap, actual encoder, resolution, buffer length and audio settings. Compare the same scene with Reclip quit, paused and actively recording. Record game frame times separately from Reclip’s process counters.
+2. Measure a warmed buffer with the gallery closed. Try 30 s Balanced and 120 s High. Note saves, pauses and game switches. Compare early and late steady periods. Distinguish private commit, resident memory, handles and threads. Use a new CSV path per run.
+3. Run a separate gallery sample with `-Gallery`. Toggle one favorite in eight clips, cycle through more than 24 audio clips, test game and mic peaks, seek, switch monitors, exit fullscreen and close during analysis. Confirm memory and handles settle. Check timeline pictures against fast motion.
+4. Use the [codec comparison example](crates/media/examples/compare.rs) on disposable local footage. Verify actual codec, playability, frame pacing, sync, duration, size and export time. Check HEVC and AV1 support independently. A full source copy can bypass encoding.
+
+```powershell
+.\tools\Measure-Reclip.ps1 -Seconds 7200 -IntervalSeconds 10 -PrivateWorkingSet -Csv "$env:TEMP\reclip-session.csv" | Out-Null
+cargo run --locked --release -p reclip-media --example compare -- --codecs
+cargo run --locked --release -p reclip-media --example compare -- --codecs "$env:TEMP\game.mp4" "$env:TEMP\reclip-copies"
+```
+
+The last command assumes a test MP4 at the supplied path. The comparison example exports whole clips. Exercise trim and audio removal from the editor as well. See [measurement notes](docs/testing.md#measure-a-game-locally) for optional GPU counters and limitations. Document setup, observations and remaining uncertainties separately.
+
+## When a release is requested
+
+1. Update `workspace.package.version` in [Cargo.toml](Cargo.toml) and refresh Cargo.lock with `cargo check --workspace`. Inspect the lockfile for unrelated churn. The [Windows resources](assets/windows/build.rs), UI, CLI and update checker share that version. Retain the missing-media startup path and delay-loaded DLL behavior.
+2. Run local checks, build both executables from the same revision, verify their versions and smoke-test the extracted ZIP. Update user docs, screenshots and release notes. Use a matching tag such as `v0.1.0-preview.9` on the tested commit. Follow [version and reminder checks](docs/testing.md#preparing-a-version).
+3. Existing releases ship `reclip-windows-x64.zip` with both EXEs, `START-HERE.txt`, `LICENSE.txt` and `THIRD-PARTY-NOTICES.txt` at the root. Use the previous ZIP as a packaging reference, review notices against the shipped dependencies, and include the sample MP4, a source ZIP from the tagged commit and `SHA256SUMS.txt` as separate assets.
+4. Mark previews as GitHub prereleases. Verify the draft target, assets and digests before publication. Download the public files, verify checksums and test that the preceding preview offers the new release while the current version stays quiet. A tag alone does not trigger reminders.
