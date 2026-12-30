@@ -261,7 +261,7 @@ impl Gallery {
                     "This copy keeps {count} audio tracks. You may only hear one in preview."
                 ),
                 Some(_) => format!(
-                    "Exports use audio track 1 of {count}. The preview may play another track."
+                    "Exports keep one of {count} audio tracks. Check the sound of the result."
                 ),
                 None => format!("This clip contains {count} audio tracks."),
             };

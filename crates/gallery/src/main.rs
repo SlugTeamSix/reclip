@@ -620,6 +620,10 @@ impl Gallery {
             self.plan_storage(cx);
         }
         if hidden {
+            // The same retry that select makes for a clip in the list.
+            if let Some(editor) = self.editor.as_mut().filter(|e| e.error.is_some()) {
+                editor.reopen(self.volume, self.muted, cx);
+            }
             self.request_previews(cx);
         } else {
             self.select(index, cx);

@@ -104,6 +104,14 @@ pub fn load(path: &Path) -> Result<Preferences> {
     Ok(config)
 }
 
+/// Resuming replaces a settings file that can't be read. Keep a copy, since
+/// a typo or a newer version might be all that is wrong with it.
+pub fn keep_unreadable(path: &Path) -> io::Result<PathBuf> {
+    let copy = path.with_extension("invalid.json");
+    fs::copy(path, &copy)?;
+    Ok(copy)
+}
+
 pub fn store(path: &Path, config: &Preferences) -> Result<()> {
     store_json(path, config)
 }
@@ -205,6 +213,20 @@ mod tests {
         store(&path, &pref).unwrap();
         assert_eq!(load(&path).unwrap(), pref);
         assert_eq!(fs::read(&clip).unwrap(), b"old clip");
+    }
+
+    #[test]
+    fn unreadable_settings_are_copied_before_they_are_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        assert!(keep_unreadable(&path).is_err());
+        fs::write(&path, b"{\"games\": [\"mine.exe\",]}").unwrap();
+        assert!(load(&path).is_err());
+        let copy = keep_unreadable(&path).unwrap();
+        store(&path, &Preferences::default()).unwrap();
+        assert_eq!(copy.file_name().unwrap(), "settings.invalid.json");
+        assert!(fs::read_to_string(copy).unwrap().contains("mine.exe"));
+        assert!(load(&path).is_ok());
     }
 
     #[test]

@@ -43,9 +43,45 @@ fn current_command() -> Result<Vec<u16>> {
     command(&std::env::current_exe().context("Can't locate reclip.exe")?)
 }
 
+/// Compare the entire command before changing anything. Another copy might own
+/// the same name. Moving or deleting that copy leaves an entry which only
+/// fails at sign-in, so it's ours to replace.
+fn owns(entry: &[u16], command: &[u16]) -> bool {
+    let text = |units: &[u16]| {
+        let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+        String::from_utf16(&units[..end]).ok()
+    };
+    let (Some(entry), Some(command)) = (text(entry), text(command)) else {
+        return false;
+    };
+    entry.to_lowercase() == command.to_lowercase()
+}
+
+fn abandoned(entry: &[u16]) -> bool {
+    let end = entry.iter().position(|&c| c == 0).unwrap_or(entry.len());
+    let Ok(text) = String::from_utf16(&entry[..end]) else {
+        return false;
+    };
+    let Some(exe) = text
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix("\" --tray"))
+        .map(Path::new)
+    else {
+        return false;
+    };
+    let ours = exe
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("reclip.exe"));
+    // A missing drive could come back. Only trust a folder we can look into.
+    let reachable = exe.components().next().is_some_and(|root| {
+        let mut root = std::path::PathBuf::from(root.as_os_str());
+        root.push("\\");
+        root.is_dir()
+    });
+    ours && reachable && matches!(exe.try_exists(), Ok(false))
+}
+
 fn registered(command: &[u16]) -> Result<bool> {
-    // Compare the entire command, including the terminator, before changing
-    // anything. A previous portable installation might own the same name.
     let mut value = [0_u16; COMMAND_LIMIT + 1];
     let mut bytes = size_of_val(&value) as u32;
     let mut kind = 0;
@@ -64,13 +100,8 @@ fn registered(command: &[u16]) -> Result<bool> {
     };
     match result {
         ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(false),
-        ERROR_SUCCESS
-            if kind == REG_SZ
-                && bytes as usize == size_of_val(command)
-                && value.starts_with(command) =>
-        {
-            Ok(true)
-        }
+        ERROR_SUCCESS if kind == REG_SZ && owns(&value, command) => Ok(true),
+        ERROR_SUCCESS if kind == REG_SZ && abandoned(&value) => Ok(false),
         ERROR_SUCCESS | ERROR_MORE_DATA => bail!(
             "Another startup entry uses the name Reclip. Turn off startup in the old copy first."
         ),
@@ -186,6 +217,33 @@ mod tests {
         let path = format!(r"C:\{}\reclip.exe", "a".repeat(237));
         assert_eq!(command(Path::new(&path)).unwrap().len(), 261);
         assert!(command(Path::new(&path.replace('a', "🎙"))).is_err());
+    }
+
+    #[test]
+    fn a_startup_entry_is_only_replaced_once_its_copy_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("reclip.exe");
+        let entry = command(&exe).unwrap();
+        assert!(owns(&entry, &entry));
+        let shouted = command(Path::new(&exe.to_str().unwrap().to_uppercase())).unwrap();
+        assert!(owns(&shouted, &entry));
+        assert!(!owns(
+            &command(&dir.path().join("b/reclip.exe")).unwrap(),
+            &entry
+        ));
+        assert!(abandoned(&entry));
+        std::fs::write(&exe, b"copy").unwrap();
+        assert!(!abandoned(&entry));
+        // Another program's entry, or a copy on a drive that isn't connected.
+        assert!(!abandoned(&command(&dir.path().join("other.exe")).unwrap()));
+        let units = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<_>>();
+        assert!(!abandoned(&units("reclip.exe --tray")));
+        let free = (b'D'..=b'Z')
+            .map(|letter| format!("{}:\\", letter as char))
+            .find(|root| !Path::new(root).exists());
+        if let Some(root) = free {
+            assert!(!abandoned(&units(&format!("\"{root}reclip.exe\" --tray"))));
+        }
     }
 
     #[test]

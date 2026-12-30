@@ -15,6 +15,7 @@ mod backend;
 
 mod export;
 mod player;
+mod rate;
 mod split;
 mod waveform;
 
@@ -228,6 +229,12 @@ fn open_expected(path: &Path, codec: Option<export::Codec>) -> Result<(Info, bac
     ensure!(info.duration_ms > 0, "Clip has no duration");
     if !(0.01..=1000.0).contains(&info.fps) {
         info.fps = 30.0;
+    }
+    // An import with an unusual layout keeps the reported average.
+    if let Ok(Some(rate)) = rate::peak(path)
+        && rate > info.fps
+    {
+        info.fps = rate;
     }
     info.bytes = metadata.len();
     Ok((info, source))

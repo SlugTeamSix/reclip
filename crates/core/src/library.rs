@@ -232,7 +232,13 @@ pub fn reveal(path: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        spawn(Command::new("explorer.exe").arg("/select,").arg(path))
+        use std::os::windows::process::CommandExt;
+        // Explorer splits an unquoted path at a comma. Quotes can't be part
+        // of a Windows filename.
+        let mut target = std::ffi::OsString::from("/select,\"");
+        target.push(path);
+        target.push("\"");
+        spawn(Command::new("explorer.exe").raw_arg(target))
     }
     #[cfg(not(windows))]
     {

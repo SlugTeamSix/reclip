@@ -306,7 +306,7 @@ impl Session {
     }
 
     // Only called after the video session starts. Repeated Started events
-    // (e.g. a window resize) must not start a second copy of the microphone.
+    // (e.g. a fallback encoder) must not start a second copy of the microphone.
     pub fn set_microphone(&mut self, enabled: bool, tx: &Sender<Input>) -> Option<MicStatus> {
         if !enabled {
             if let Some(stop) = self.mic_stop.take() {
@@ -470,10 +470,8 @@ fn start_capture(
                 }
             };
             report(Some(format!("{issue} · {error}")));
-            if matches!(sink, Sink::Playback) && failures >= 3 {
-                break;
-            }
-            // An absent mic, a denied permission or an app can recover mid-game.
+            // An output device, an absent mic, a denied permission or an app
+            // can recover mid-game.
             // Back off after two quick retries. Reopening it must not
             // require toggling mute and erasing the earlier conversation.
             let delay = if failures >= 3 { 150 } else { 20 };

@@ -10,9 +10,9 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 
-type Atom = ([u8; 4], Range<u64>);
+pub(super) type Atom = ([u8; 4], Range<u64>);
 
-fn prefix<const N: usize>(file: &mut File, span: &Range<u64>) -> Result<[u8; N]> {
+pub(super) fn prefix<const N: usize>(file: &mut File, span: &Range<u64>) -> Result<[u8; N]> {
     ensure!(span.end - span.start >= N as u64, "Truncated MP4 header");
     file.seek(SeekFrom::Start(span.start))?;
     let mut bytes = [0; N];
@@ -22,7 +22,7 @@ fn prefix<const N: usize>(file: &mut File, span: &Range<u64>) -> Result<[u8; N]>
 
 // Only descend into moov, its traks and their mdias. Limit each
 // list independently so malformed input cannot trigger unbounded work.
-fn children(file: &mut File, mut span: Range<u64>) -> Result<Vec<Atom>> {
+pub(super) fn children(file: &mut File, mut span: Range<u64>) -> Result<Vec<Atom>> {
     let mut atoms = Vec::new();
     while span.start < span.end {
         ensure!(atoms.len() < 64, "Too many MP4 boxes");
@@ -46,7 +46,7 @@ fn children(file: &mut File, mut span: Range<u64>) -> Result<Vec<Atom>> {
     Ok(atoms)
 }
 
-fn one(atoms: &[Atom], kind: &[u8; 4]) -> Result<Range<u64>> {
+pub(super) fn one(atoms: &[Atom], kind: &[u8; 4]) -> Result<Range<u64>> {
     let mut matches = atoms.iter().filter(|(name, _)| name == kind);
     let (_, span) = matches.next().context("Missing MP4 header")?;
     ensure!(matches.next().is_none(), "Duplicate MP4 header");

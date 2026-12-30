@@ -189,6 +189,8 @@ pub struct Catalog {
     folder_id: Option<Receipt>,
     #[serde(skip)]
     cleanup_unavailable: bool,
+    #[serde(skip)]
+    replaced: bool,
     // Keep matching the spelling used by the current directory scan.
     #[serde(skip)]
     folder: PathBuf,
@@ -252,6 +254,11 @@ impl Catalog {
 
     pub fn cleanup_available(&self) -> bool {
         !self.cleanup_unavailable
+    }
+
+    /// The limit was set for another folder at the same path.
+    pub fn folder_replaced(&self) -> bool {
+        self.replaced
     }
 
     /// The preference survives temporary loss of the clips drive.
@@ -506,17 +513,31 @@ impl Store {
                 "These library settings don't match the clips folder or version",
             ));
         }
-        if let (Some(stored), Some(current)) = (catalog.folder_id, self.folder_id)
-            && stored != current
-        {
-            return Err(invalid(
-                "The clips folder has been replaced. Automatic cleanup stopped.",
-            ));
-        }
-        catalog.cleanup_unavailable = self.folder_id.is_none() || self.linked_route;
-        catalog.folder_id = self.folder_id.or(catalog.folder_id);
+        self.match_folder(&mut catalog);
         catalog.folder.clone_from(&self.folder);
         Ok(catalog)
+    }
+
+    /// A different folder at the same path can be another drive, or the same
+    /// one made again. Labels and stars are checked per file and keep working.
+    /// A limit set for the old folder never applies to the new one. Keep it
+    /// paused, in case the old folder returns, until the user turns it off.
+    fn match_folder(&self, catalog: &mut Catalog) {
+        let replaced = matches!(
+            (catalog.folder_id, self.folder_id),
+            (Some(stored), Some(current)) if stored != current
+        );
+        let paused = replaced && catalog.limit_gb.is_some();
+        catalog.replaced = paused;
+        if replaced && !paused {
+            for entry in catalog.files.values_mut() {
+                entry.receipt = None;
+            }
+        }
+        if !paused {
+            catalog.folder_id = self.folder_id.or(catalog.folder_id);
+        }
+        catalog.cleanup_unavailable = paused || self.folder_id.is_none() || self.linked_route;
     }
 
     fn parent(&self) -> io::Result<&Path> {
@@ -610,7 +631,13 @@ impl Store {
             ));
         }
         self.update(|c| {
+            if gb.is_some() && c.replaced {
+                return Err(invalid(
+                    "The clips folder has been replaced. Turn off the old limit first.",
+                ));
+            }
             c.limit_gb = gb;
+            self.match_folder(c);
             Ok(())
         })
     }
@@ -704,13 +731,15 @@ impl Store {
                         .then(|| &prefix[..19])
                 })
                 .map(str::to_owned);
+            // The gallery may not have been able to read the label.
+            let game = game.or_else(|| c.game(old)).map(str::to_owned);
             if c.entry(old).is_some() {
                 c.files.remove(key(old)?);
             }
             let mut entry = Entry::new(new)?;
             entry.favorite = favorite;
             entry.recording_time = time;
-            entry.game = game.map(str::to_owned);
+            entry.game = game;
             c.files.insert(key(new)?.to_owned(), entry);
             Ok(())
         })
@@ -949,7 +978,8 @@ mod tests {
         new.path.set_file_name("highlights.mp4");
         new.name = "highlights".into();
         fs::rename(&renamed.path, &new.path).unwrap();
-        store.renamed(&renamed, &new, Some("My Game")).unwrap();
+        // Even if the gallery couldn't read the label.
+        store.renamed(&renamed, &new, None).unwrap();
         let first = recording(&store, "one", 4);
         let second = recording(&store, "two", 5);
         let newest = recording(&store, "three", 6);
@@ -1302,13 +1332,46 @@ mod tests {
         assert_eq!(offline.cleanup(|| false).unwrap(), 0);
         fs::create_dir(&folder).unwrap();
         let replacement = Store::at(&folder, &data).unwrap();
-        assert!(replacement.clean_with(1, || false, |_| panic!()).is_err());
+        assert_eq!(
+            replacement.clean_with(1, || false, |_| panic!()).unwrap(),
+            0
+        );
+        // The new folder still has labels and stars.
+        let saved = recording(&replacement, "saved", 2);
+        let catalog = replacement.set_favorite(&saved, true).unwrap();
+        assert!(catalog.favorite(&saved) && catalog.game(&saved) == Some("My Game"));
+        assert!(catalog.folder_replaced() && !catalog.cleanup_available());
+        assert_eq!(catalog.limit_gb(), None);
+        assert_eq!(catalog.configured_limit_gb(), Some(1));
+        assert!(replacement.set_limit(Some(2)).is_err());
+        fs::remove_file(&saved.path).unwrap();
         fs::remove_dir(&folder).unwrap();
         fs::rename(&parked, &folder).unwrap();
         let restored = Store::at(&folder, &data).unwrap().load().unwrap();
         assert_eq!(restored.limit_gb(), Some(1));
         assert!(restored.cleanup_available());
         assert!(restored.favorite(&star));
+    }
+
+    #[test]
+    fn a_recreated_folder_starts_over_once_the_old_limit_is_off() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("clips");
+        let data = root.path().join("settings");
+        fs::create_dir(&folder).unwrap();
+        let old = Store::at(&folder, &data).unwrap();
+        let clip = recording(&old, "old", 1);
+        assert!(old.set_limit(Some(1)).unwrap().eligible(&clip));
+        // Keep the old folder around so its ID can't be reused.
+        fs::rename(&folder, root.path().join("moved")).unwrap();
+        fs::create_dir(&folder).unwrap();
+        let store = Store::at(&folder, &data).unwrap();
+        assert!(!store.load().unwrap().cleanup_available());
+        let catalog = store.set_limit(None).unwrap();
+        assert!(catalog.cleanup_available());
+        assert!(catalog.files.values().all(|entry| entry.receipt.is_none()));
+        let new = recording(&store, "new", 2);
+        assert!(store.set_limit(Some(1)).unwrap().eligible(&new));
     }
 
     #[test]

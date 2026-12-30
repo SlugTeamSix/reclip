@@ -175,8 +175,14 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
     let path = config::location()?;
     let (pref, mut settings_issue) = match config::load(&path) {
         Ok(pref) => (pref, None),
-        Err(error) => (
-            Preferences {
+        Err(error) => {
+            let copy = config::keep_unreadable(&path);
+            let kept = match copy.as_deref().ok().and_then(|p| p.file_name()) {
+                Some(name) => format!(" The old settings are in {}.", name.display()),
+                None => String::new(),
+            };
+            log::write(format_args!("{error:#}.{kept}"));
+            let pref = Preferences {
                 paused: true,
                 catalog_version: config::CATALOG_VERSION,
                 // An unreadable preference file may contain an opt-out.
@@ -185,9 +191,10 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
                     microphone: false,
                     ..Default::default()
                 },
-            },
-            Some(format!("{error}. Paused until you choose Resume.")),
-        ),
+            };
+            let issue = format!("{error}. Paused until you choose Resume.{kept}");
+            (pref, Some(issue))
+        }
     };
     if let Err(error) = config::check_folder(&pref.settings.folder) {
         settings_issue = Some(error.to_string());
@@ -688,7 +695,7 @@ impl Controller {
                         true,
                     );
                 }
-                // Resizing restarts the encoder. Once per session is enough.
+                // A fallback encoder starts again. Once per session is enough.
                 if !matches!(self.state.state, State::Recording { .. }) {
                     self.remember_icon();
                 }
@@ -813,6 +820,8 @@ impl Controller {
                 }
                 if path.parent() == Some(self.state.settings.folder.as_path()) {
                     self.state.saved = Some(path);
+                    // A drive that was missing at startup is back.
+                    self.settings_issue = None;
                 }
             }
             // Late events from a window that was closed or replaced must not

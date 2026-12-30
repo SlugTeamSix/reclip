@@ -16,7 +16,7 @@ use super::buttons::Buttons;
 use crate::{Input, controller::MAX_PENDING_SAVES};
 use anyhow::{Context as _, Result, bail};
 use parking_lot::Mutex;
-use reclip_core::{Audio, Command, MicStatus, Shortcut, Snapshot, State, Trigger, log};
+use reclip_core::{Audio, Command, MicStatus, Modifiers, Shortcut, Snapshot, State, Trigger, log};
 use windows_sys::{
     Win32::{
         Foundation::*,
@@ -56,11 +56,63 @@ fn hotkey(trigger: Trigger) -> Option<(i32, HOT_KEY_MODIFIERS, u32)> {
     Some(((mods << 8 | key) as i32, mods, key))
 }
 
+/// Windows only reports an exact combination, so F8 alone stays silent while
+/// a player sprints with Shift or crouches with Ctrl. List the combinations to
+/// claim for that, each with the most specific shortcut it belongs to.
+fn while_moving(active: &[Shortcut], wanted: &[Shortcut]) -> Vec<(Trigger, Trigger)> {
+    let mut extra: Vec<(Trigger, Trigger)> = Vec::new();
+    let mut owners: Vec<_> = active
+        .iter()
+        .filter_map(|entry| match entry.trigger {
+            Trigger::Key(key, mods) => Some((entry.trigger, key, mods)),
+            _ => None,
+        })
+        .collect();
+    owners.sort_by_key(|(_, _, m)| {
+        std::cmp::Reverse(u8::from(m.ctrl) + u8::from(m.alt) + u8::from(m.shift))
+    });
+    for (owner, key, mods) in owners {
+        for (ctrl, shift) in [(false, true), (true, false), (true, true)] {
+            // Ctrl+Alt is AltGr, which types characters on many keyboards.
+            if ctrl && mods.alt && !mods.ctrl {
+                continue;
+            }
+            let held = Modifiers {
+                ctrl: mods.ctrl || ctrl,
+                shift: mods.shift || shift,
+                ..mods
+            };
+            let pressed = Trigger::Key(key, held);
+            if wanted.iter().all(|entry| entry.trigger != pressed)
+                && extra.iter().all(|(other, _)| *other != pressed)
+            {
+                extra.push((pressed, owner));
+            }
+        }
+    }
+    extra
+}
+
+fn register(hwnd: HWND, trigger: Trigger) -> bool {
+    hotkey(trigger).is_some_and(|(id, mods, key)| unsafe {
+        RegisterHotKey(hwnd, id, mods | MOD_NOREPEAT, key) != 0
+    })
+}
+
+fn unregister(hwnd: HWND, trigger: Trigger) {
+    if let Some((id, ..)) = hotkey(trigger) {
+        unsafe { UnregisterHotKey(hwnd, id) };
+    }
+}
+
 #[derive(Default)]
 struct Hotkeys {
     wanted: Vec<Shortcut>,
     /// The ones Windows accepted, in the same order.
     active: Vec<Shortcut>,
+    /// Accepted combinations with Shift or Ctrl held, and their shortcuts.
+    /// One that another program has is left alone and isn't a conflict.
+    moving: Vec<(Trigger, Trigger)>,
 }
 
 impl Hotkeys {
@@ -70,20 +122,34 @@ impl Hotkeys {
         let holds = |list: &[Shortcut], entry: &Shortcut| {
             list.iter().any(|other| other.trigger == entry.trigger)
         };
+        for (pressed, _) in self.moving.drain(..) {
+            unregister(hwnd, pressed);
+        }
         for entry in &self.active {
-            if !holds(&self.wanted, entry)
-                && let Some((id, ..)) = hotkey(entry.trigger)
-            {
-                unsafe { UnregisterHotKey(hwnd, id) };
+            if !holds(&self.wanted, entry) {
+                unregister(hwnd, entry.trigger);
             }
         }
-        let active = self.wanted.iter().filter(|entry| {
-            holds(&self.active, entry)
-                || hotkey(entry.trigger).is_some_and(|(id, mods, key)| unsafe {
-                    RegisterHotKey(hwnd, id, mods | MOD_NOREPEAT, key) != 0
-                })
-        });
+        let active = self
+            .wanted
+            .iter()
+            .filter(|entry| holds(&self.active, entry) || register(hwnd, entry.trigger));
         self.active = active.copied().collect();
+        self.moving = while_moving(&self.active, &self.wanted);
+        self.moving.retain(|(pressed, _)| register(hwnd, *pressed));
+    }
+
+    /// None for a late message from a key that was released since.
+    fn pressed(&self, id: usize) -> Option<&Shortcut> {
+        let is = |trigger| hotkey(trigger).is_some_and(|(known, ..)| known as usize == id);
+        let owner = self
+            .moving
+            .iter()
+            .find(|(pressed, _)| is(*pressed))
+            .map(|(_, owner)| *owner);
+        self.active
+            .iter()
+            .find(|entry| owner.map_or_else(|| is(entry.trigger), |o| o == entry.trigger))
     }
 }
 
@@ -521,11 +587,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             EXIT | WM_CLOSE => Input::Quit,
             WM_HOTKEY => {
                 let hotkeys = context.hotkeys.lock();
-                let pressed = hotkeys
-                    .active
-                    .iter()
-                    .find(|s| hotkey(s.trigger).is_some_and(|(id, ..)| id as usize == wp));
-                match pressed {
+                match hotkeys.pressed(wp) {
                     Some(shortcut) => Input::Command(Command::Save(shortcut.seconds)),
                     None => return 0,
                 }
@@ -622,6 +684,37 @@ mod tests {
     }
 
     #[test]
+    fn sprinting_or_crouching_finds_the_most_specific_shortcut() {
+        let list = [
+            entry("F8", None),
+            entry("Shift+F8", Some(30)),
+            entry("Alt+F9", None),
+            entry("Ctrl+S", None),
+        ];
+        let extra = while_moving(&list, &list);
+        let owner = |text: &str| {
+            let pressed: Trigger = text.parse().unwrap();
+            let found = extra.iter().find(|(trigger, _)| *trigger == pressed);
+            found.map(|(_, owner)| owner.to_string())
+        };
+        assert_eq!(owner("Ctrl+F8").as_deref(), Some("F8"));
+        assert_eq!(owner("Ctrl+Shift+F8").as_deref(), Some("Shift+F8"));
+        assert_eq!(owner("Alt+Shift+F9").as_deref(), Some("Alt+F9"));
+        assert_eq!(owner("Ctrl+Shift+S").as_deref(), Some("Ctrl+S"));
+        // A configured combination keeps its own meaning, even when busy.
+        assert_eq!(owner("Shift+F8"), None);
+        assert!(
+            while_moving(&list[..1], &list)
+                .iter()
+                .all(|(pressed, _)| pressed.to_string() != "Shift+F8")
+        );
+        // Alt+F8 often belongs to another recorder, and Ctrl+Alt is AltGr.
+        assert_eq!(owner("Alt+F8"), None);
+        assert_eq!(owner("Ctrl+Alt+F9"), None);
+        assert_eq!(extra.len(), 4);
+    }
+
+    #[test]
     #[ignore = "uses a real tray icon, F8, F9 and Alt+F9. Quit Reclip and free the keys first"]
     fn tray_hotkey_lifecycle() {
         let (tx, rx) = channel();
@@ -699,11 +792,14 @@ mod tests {
         assert!(tray.status.lock().savable);
         assert!(!claim(2, VK_F8));
         assert_eq!(press(&tray, "F8"), Some(None));
+        assert_eq!(press(&tray, "Shift+F8"), Some(None));
+        assert_eq!(press(&tray, "Ctrl+Shift+F8"), Some(None));
 
         // Changing the key releases the old one and ignores its late presses.
         assert!(publish(&mut tray, &active, &f9, true, 0).is_empty());
         assert!(claim(2, VK_F8) && !claim(3, VK_F9));
         assert_eq!(press(&tray, "F8"), None);
+        assert_eq!(press(&tray, "Shift+F8"), None);
         assert_eq!(press(&tray, "F9"), Some(None));
 
         // Several at once. A busy one doesn't affect the others.
@@ -727,6 +823,7 @@ mod tests {
         assert!(publish(&mut tray, &active, &[entry("F9", Some(60))], true, 0).is_empty());
         assert!(owned(&tray, 1) && tray.buttons.is_none());
         assert_eq!(press(&tray, "F9"), Some(Some(60)));
+        assert_eq!(press(&tray, "Shift+F9"), Some(Some(60)));
         assert!(claim(2, VK_F8));
         release(2);
         publish(&mut tray, &active, &[], true, 0);

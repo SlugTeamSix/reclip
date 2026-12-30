@@ -267,7 +267,11 @@ impl Gallery {
             .child(limit)
             .when(supported, |c|c.child(muted(explanation)).child(controls))
             .when(!supported && self.library_error.is_none(),|c|c.child(
-                muted("For automatic cleanup, use a local folder on NTFS without links or junctions.").text_color(rgb(ALERT))))
+                muted(if self.clips.catalog.folder_replaced() {
+                    "This limit was set for an earlier folder in the same place. Turn it off, then choose a limit again."
+                } else {
+                    "For automatic cleanup, use a local folder on NTFS without links or junctions."
+                }).text_color(rgb(ALERT))))
             .child(muted(exceptions).text_size(px(12.)))
             .when_some(
                 self.clips.warning.as_ref().or(self.library_error.as_ref()),

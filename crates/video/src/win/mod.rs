@@ -5,6 +5,7 @@ mod samples;
 mod transform;
 
 use std::{
+    cell::Cell,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -78,6 +79,9 @@ pub(super) fn request_borderless() -> windows::core::Result<BorderAccess> {
     })
 }
 
+/// An encoder that ran this long is suited to the PC.
+const PROVEN: Duration = Duration::from_secs(30);
+
 #[derive(Debug)]
 struct NoFrames;
 
@@ -113,7 +117,9 @@ pub(super) fn run(
     }
     let _runtime = Runtime::enter()?;
     let item = Capture::item(target)?;
+    let began = Cell::new(None::<Instant>);
     let mut attempt = |hardware, adapter| -> Result<()> {
+        began.set(None);
         let device = graphics::device(adapter)?;
         let mut capture = Capture::new(target, item.clone(), &device)?;
         let mut format = Format::for_window(capture.size(), settings, hardware);
@@ -149,6 +155,7 @@ pub(super) fn run(
             }
             if let Some(since) = waiting {
                 if frame.is_some() {
+                    began.set(Some(Instant::now()));
                     emit(encoder.started(hardware));
                     waiting = None;
                 } else if target.minimized() {
@@ -173,6 +180,10 @@ pub(super) fn run(
             Ok(()) => return Ok(()),
             // A different encoder cannot fix a blocked capture source.
             Err(e) if e.is::<NoFrames>() => return Err(e),
+            // An encoder that was working can work again, for example after
+            // a driver reset. Falling back here would leave the rest of the
+            // game on the CPU. The caller keeps the footage and retries.
+            Err(e) if began.get().is_some_and(|at| at.elapsed() >= PROVEN) => return Err(e),
             Err(e) => hw = Some(e),
         }
         if stop.load(Ordering::Acquire) || !target.alive() {

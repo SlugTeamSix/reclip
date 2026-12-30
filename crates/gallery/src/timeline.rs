@@ -144,13 +144,19 @@ impl Timeline {
                 self.position.saturating_sub(1000)
             };
         } else if self.duration > 0 {
-            // Keep a signed step count relative to the trim start. Adding
-            // rounded frame durations would drift by a frame per second at 60 fps.
-            let elapsed = self.position as f64 - self.start as f64;
-            let current = (elapsed / self.frame_period).round();
+            // Count whole frames. Adding rounded frame durations would drift
+            // by a frame per second at 60 fps. Aim for the middle of a frame.
+            // Its edge, in whole milliseconds, can still show the previous
+            // picture, and recorded frames arrive slightly early or late.
+            // The small addition keeps an exact frame time on its own frame.
+            let current = (self.position as f64 / self.frame_period + 1e-6).floor();
             let next = current + if forward { 1. } else { -1. };
-            let ms = self.start as f64 + next * self.frame_period;
-            self.position = (ms.round() as u64).min(self.duration);
+            let ms = if next < 1. {
+                0.
+            } else {
+                (next + 0.5) * self.frame_period
+            };
+            self.position = (ms as u64).min(self.duration);
         }
     }
 }
@@ -301,9 +307,9 @@ mod tests {
         t.apply(Marker::Out, 20_000);
         t.apply(Marker::In, 2_500);
         t.step(true, false);
-        assert_eq!(t.position, 2517);
+        assert_eq!(t.position, 2510);
         t.step(false, true);
-        assert_eq!(t.position, 1517);
+        assert_eq!(t.position, 1510);
         t.apply(Marker::Head, t.time_at(2.));
         assert_eq!(t.position, 30_000);
         t.step(true, false);
@@ -318,14 +324,14 @@ mod tests {
         t.apply(Marker::Head, 1_000);
         assert!(t.restart_on_play());
         t.step(false, false);
-        assert_eq!(t.position, 967);
+        assert_eq!(t.position, 983);
         t.apply(Marker::In, t.position);
-        assert_eq!((t.start, t.end), (967, 10_000));
+        assert_eq!((t.start, t.end), (983, 10_000));
         assert!(!t.restart_on_play());
         t.apply(Marker::Head, 11_000);
         assert!(t.restart_on_play());
         t.apply(Marker::Out, t.position);
-        assert_eq!((t.start, t.end), (967, 11_000));
+        assert_eq!((t.start, t.end), (983, 11_000));
         t.apply(Marker::Head, 500);
         t.step(false, true);
         assert_eq!(t.position, 0);
@@ -334,14 +340,24 @@ mod tests {
     #[test]
     fn frame_steps_do_not_accumulate_rounding_error() {
         let mut t = Timeline::new(120_000, 60.);
-        for _ in 0..60 {
+        for frame in 1..=60 {
             t.step(true, false);
+            // Never close enough to an edge to show a neighboring frame.
+            let into = t.position as f64 - f64::from(frame) * 1000. / 60.;
+            assert!((6. ..=10.).contains(&into), "frame {frame} at {into}");
         }
-        assert_eq!(t.position, 1000);
+        assert_eq!(t.position, 1008);
         for _ in 0..60 {
             t.step(false, false);
         }
         assert_eq!(t.position, 0);
+        t.step(false, false);
+        assert_eq!(t.position, 0);
+        // A new selection start doesn't shift the frames.
+        t.apply(Marker::In, 1008);
+        t.step(true, false);
+        assert_eq!(t.position, 1025);
+        t.apply(Marker::In, 0);
         t.apply(Marker::Out, 42_000);
         assert!(t.restart_on_play());
     }
