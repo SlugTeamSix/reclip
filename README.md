@@ -4,7 +4,7 @@ Press **F8** to keep the last 30 seconds of a game. Browse your clips, trim a hi
 
 **The microphone is on by default.** Choose your input in [Settings → Audio](docs/audio.png) or turn the mic off from the title bar, the tray or settings. If you already chose **Audio → Off**, your clips stay silent.
 
-[**Download 0.1.0 for Windows x64**](https://github.com/ihyajb/reclip/releases/download/v0.1.0/reclip-windows-x64.zip) · [What changed](https://github.com/ihyajb/reclip/releases/tag/v0.1.0)
+[**Download 0.1.1 for Windows x64**](https://github.com/ihyajb/reclip/releases/download/v0.1.1/reclip-windows-x64.zip) · [What changed](https://github.com/ihyajb/reclip/releases/tag/v0.1.1)
 
 The download is portable and unsigned. There is no installer or account, and your clips stay on your PC.
 
