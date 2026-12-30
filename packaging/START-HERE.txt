@@ -1,0 +1,117 @@
+Reclip   /   Windows 11 x64   /   0.1.0-preview.9   /   Local preview 9
+
+Extract the entire ZIP. Keep both programs together and open reclip.exe.
+This portable preview is unsigned. To upgrade, quit Reclip in the tray
+before replacing both programs. Your settings and clips live separately.
+Windows 11 N needs the Media Feature Pack in Optional features and a restart.
+
+Check your mic
+  Reclip records the selected Windows microphone while recording a game
+  or window. The mic starts enabled unless you chose Audio Off. Click the
+  mic in the title bar, use the tray menu, or open Settings > Recorder
+  to turn it off. This also removes your mic from the unsaved replay.
+  Video and game sound stay in the buffer. Earlier saves stay unchanged.
+
+  Open Settings > Audio to choose a microphone. Windows default follows
+  your usual input. A selected headset stays selected even when unplugged.
+  Test input shows levels for 30 seconds while idle or paused. The meters
+  show the input before processing. Nothing is saved during this test.
+
+  Noise suppression starts on. For a loud fan, try Noise gate at -45 dB.
+  Raise the threshold toward -35 dB for more silence between phrases.
+  Lower it toward -55 dB if quiet words disappear. Adjust game and mic
+  volumes separately. Filters and levels apply when you press F8. A source
+  at 0% is left out of the file. To discard buffered mic audio, use Mic off.
+
+  To try it, choose Test with mic in Settings > Recorder while idle or
+  paused. Speak for five seconds with the test window visible. Play the
+  saved MP4 to check your voice and the quiet test tone. If your voice
+  is missing, check your Windows input device and microphone permissions.
+  With the mic disabled, Test recording skips your voice. Audio Off also
+  skips the tone. The command reclip.exe --check runs without a mic.
+  Use reclip.exe --check --with-mic to include it when enabled.
+
+Record
+  Open a known game or choose Record in Settings > Open windows. F8 saves
+  the last 30 seconds or however much is ready. The replay keeps rolling.
+  Saving again four seconds later gives about 26 seconds of overlap once
+  the buffer is full. One more save can wait behind the current write.
+
+  Settings > Recorder lets you choose the clips folder, quality and replay
+  length (20-120 seconds). Game captures the game and apps it launches.
+  All apps can include calls and notifications. Audio Off saves silent
+  video. Changing audio source or quality starts a new replay. Pause
+  clears the unsaved replay. Hide capture border asks Windows to remove
+  the yellow outline. Other recorders or work policies can require it.
+
+  Under Recorder, choose Overlay, Sound, Both or Off for saves.
+  The overlay appears at the top left of your game. If exclusive
+  fullscreen hides it, try borderless mode or use Both for a sound too.
+  When the gallery has focus, look for Show in folder there instead.
+  Start with Windows is optional and starts in the tray. Turn it off
+  before moving the program. Known games has 278 filenames. Edited lists
+  stay intact on upgrade. Add missing games restores all missing defaults.
+
+  F1 shows shortcuts and lets you change the save key. Closing the gallery
+  leaves the recorder running. Right-click its tray icon to save, pause
+  or quit. Manage automatic recording in Settings > Known games.
+
+Find and edit clips
+  Clips opens newest first. Scroll through the grid or switch to the list.
+  Hover for a short muted preview. Ctrl+F searches games and filenames.
+  Filter by game or recording date and toggle Favorites to narrow the list.
+  Click the star or press Ctrl+D on a selected clip. F2 renames the MP4
+  on disk. Reclip remembers the recording date, game and star locally.
+  Recently viewed thumbnails stay in memory until the gallery closes
+  or newer thumbnails replace them.
+
+  Click a clip to open the player. Space plays or pauses. Drag the handles
+  or use I and O at the playhead to mark a cut. Ctrl+Z undoes, Ctrl+Y
+  redoes and R resets the trim. Esc or Ctrl+L returns to Clips. Reclip
+  remembers edits for up to 32 clips while the gallery stays open.
+
+  Double-click the picture or press F or F11 for fullscreen playback.
+  Move the mouse to show controls. Esc returns to the same edit.
+  Drag along the audio waveform below the pictures to find a sound.
+  It follows your applied mix. Silent videos without audio skip this row.
+
+  Ctrl+O opens your clips folder. F5 refreshes the library.
+  WARNING. Delete and the trash icon ask to permanently delete the
+  entire MP4, including video outside the trim. Confirming skips the
+  Recycle Bin. Check the filename first. Esc cancels.
+
+Manage storage
+  Settings > Storage shows this folder's usage. The optional replay limit
+  starts off. Enter a whole number of GB and choose Review limit to see
+  what would move. Enable it only if you want automatic cleanup.
+  With the gallery closed, Reclip moves the oldest unstarred replays to
+  the Recycle Bin. It keeps the newest replay, favorites, renamed clips,
+  imports, exports and recordings from before Preview 8. Protected files
+  do not count toward the limit. Empty the bin yourself to free disk space.
+  Use a local NTFS folder without links. Choose Turn off to stop cleanup.
+
+Share
+  Recordings use one mix by default. To remove your voice later, turn on
+  Keep separate audio tracks under Settings > Audio before saving. With
+  audio from both sources, this adds about 0.9 MB to a 30 second file.
+  In the editor, pick Adjust audio > Game only > Apply and play. Export
+  for one track at the chosen levels. The original keeps all three.
+
+  M only mutes playback. Choose Remove audio from exports for silent video.
+  Copying an original MP4 includes every audio track. For imported files
+  with several tracks, re-encoding uses the first unless you remove audio.
+
+  Open the menu next to Export MP4 for size limits and codec choices.
+  Ctrl+E saves a separate MP4. Ctrl+Shift+E also copies it for pasting
+  into chat with Ctrl+V. The export shows elapsed time, Cancel and a
+  percentage when available. Reclip keeps clips local and uploads nothing.
+
+Updates
+  Find the version beside Reclip in the title bar. Reclip checks GitHub
+  once a day while idle. Turn off Update reminders in Settings > Updates
+  to stop automatic checks and reminders. Check now still works.
+  Reclip never downloads or installs updates. Use View on GitHub
+  to get the latest release.
+
+Reclip uses the MIT license. See LICENSE.txt and THIRD-PARTY-NOTICES.txt.
+https://github.com/ihyajb/reclip

@@ -30,7 +30,18 @@ Open **Settings → Updates**. Compare the installed version with the one beside
 
 ### Preparing a version
 
-Change `workspace.package.version` in [Cargo.toml](../Cargo.toml), run `cargo check --workspace` to refresh Cargo.lock and build both programs. The [Windows resources](../assets/windows/build.rs), command line, gallery and recorder use that same version. Use the matching tag when publishing a GitHub release, such as `v0.1.0-preview.9` for `0.1.0-preview.9`. A Git tag alone won't trigger a reminder.
+Run the [release script](../tools/Release.ps1) twice, with a real game test in between.
+
+```powershell
+.\tools\Release.ps1
+.\tools\Release.ps1 -Draft
+```
+
+The first run raises the version if the current one is already released and commits that change. Use `-Version 0.1.0` to choose one yourself. The [Windows resources](../assets/windows/build.rs), command line, gallery and recorder use that same version. Publishing the draft creates the matching tag, such as `v0.1.0-preview.9` for `0.1.0-preview.9`. A Git tag alone won't trigger a reminder.
+
+The script needs a clean checkout and the MSVC toolchain. It runs the format, lint and test checks, builds both programs and writes the ZIP, source, sample, checksums and draft notes to `dist`. It stops if a program has the wrong version, contains local folder names or needs the Visual C++ runtime, or if the [notices](../packaging/THIRD-PARTY-NOTICES.txt) miss a crate.
+
+Extract the ZIP, test it and edit `NOTES.md` beside it. **-Draft** needs the [GitHub CLI](https://cli.github.com/). It pushes `main` and uploads the same files as a draft. Review and publish the draft on GitHub soon after, since the README download link points to the new version as soon as `main` is pushed.
 
 The [checker](../crates/recorder/src/updates.rs) compares [semantic versions](https://semver.org/) in the first 100 public [GitHub releases](https://docs.github.com/en/rest/releases/releases#list-releases). It skips drafts and invalid tags. A preview accepts stable and prerelease versions. A stable build skips both prerelease tags and releases marked as prereleases on GitHub. The highest eligible version wins regardless of publication order. The [release link](../crates/core/src/updates.rs) is built from the validated tag and a fixed repository URL.
 

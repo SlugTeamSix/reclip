@@ -9,9 +9,16 @@ license = "MIT"
 publish = false
 
 [profile.dev]
-debug = 0
+debug = false
+split-debuginfo = "off"
+strip = "symbols"
 
 [profile.release]
+debug = false
+split-debuginfo = "off"
 strip = "symbols"
+debug-assertions = false
+overflow-checks = false
+incremental = false
 lto = "thin"
 codegen-units = 8
