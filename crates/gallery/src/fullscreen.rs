@@ -17,19 +17,6 @@ use crate::{
 
 const IDLE: Duration = Duration::from_millis(2200);
 
-fn double_click_delay() -> Duration {
-    // GPUI counts clicks on mouse-down. Use the same interval as the
-    // platform so a slower double-click cannot start audio on the first up.
-    #[cfg(windows)]
-    let ms = {
-        // SAFETY: Reads a Windows user preference. No arguments or handles.
-        unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() }
-    };
-    #[cfg(not(windows))]
-    let ms = 400_u32;
-    Duration::from_millis(u64::from(ms))
-}
-
 pub(super) struct Fullscreen {
     // A window that was already fullscreen should stay that way on exit.
     restore_window: bool,
@@ -55,7 +42,7 @@ impl Gallery {
             return;
         }
         if let Some(editor) = &mut self.editor {
-            editor.pending_click = None;
+            editor.before_video_click = None;
         }
         if let Some(state) = self.fullscreen.take() {
             if self.drag.is_some() {
@@ -116,8 +103,6 @@ impl Gallery {
         }
     }
 
-    // A double-click should never start a paused clip or reset a finished
-    // selection. The pending single click belongs to the current editor.
     pub(super) fn video_click(
         &mut self,
         event: &ClickEvent,
@@ -125,21 +110,19 @@ impl Gallery {
         cx: &mut Context<Self>,
     ) {
         self.wake_controls(cx);
-        let Some(editor) = &mut self.editor else {
+        if self.panel.is_some() || self.drag.is_some() || !self.can_watch() {
             return;
-        };
-        if event.click_count() == 2 {
-            self.toggle_fullscreen(window, cx);
-        } else if event.click_count() <= 1 {
-            let wait = cx.background_executor().timer(double_click_delay());
-            editor.pending_click = Some(cx.spawn(async move |view, cx| {
-                wait.await;
-                let _ = view.update(cx, |app, cx| {
-                    if app.panel.is_none() {
-                        app.edit(Edit::Play, cx);
-                    }
-                });
-            }));
+        }
+        match event.click_count() {
+            1 => self.edit(Edit::VideoClick, cx),
+            2 => {
+                // Touch double-taps can arrive without a second mouse-down.
+                if let Some(editor) = &mut self.editor {
+                    editor.restore_video_click();
+                }
+                self.toggle_fullscreen(window, cx);
+            }
+            _ => {}
         }
     }
 

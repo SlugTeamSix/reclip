@@ -14,8 +14,9 @@ use windows_sys::{
 
 const CLASS: *const u16 = w!("Reclip.Saved");
 const LIFETIME_MS: u32 = 2_700;
-const WIDTH: i32 = 220;
-const HEIGHT: i32 = 62;
+const WIDTH: i32 = 192;
+const HEIGHT: i32 = 68;
+const FONT: &[u8] = include_bytes!("../../../../../assets/fonts/ReclipOverlay.ttf");
 
 pub(super) struct Notice {
     pub source: (u64, u32),
@@ -215,8 +216,8 @@ fn draw(hwnd: HWND, dc: HDC) {
         if !logo.is_null() {
             DrawIconEx(
                 dc,
-                px(14),
                 px(15),
+                (area.bottom - size) / 2,
                 logo,
                 size,
                 size,
@@ -226,31 +227,45 @@ fn draw(hwnd: HWND, dc: HDC) {
             );
             DestroyIcon(logo);
         }
+        // Register only the overlay's glyphs, privately, for this paint.
+        // Windows can disallow embedded fonts. Keep a system fallback.
+        let mut count = 0;
+        let resource = AddFontMemResourceEx(
+            FONT.as_ptr().cast(),
+            FONT.len() as u32,
+            null(),
+            &raw mut count,
+        );
+        let face = if resource.is_null() {
+            w!("Segoe UI Semibold")
+        } else {
+            w!("Reclip Overlay")
+        };
         SetBkMode(dc, TRANSPARENT as i32);
-        let text = |s: &str, y, size, weight, color, align| {
+        let text = |s: &str, top, bottom, size, color| {
             let font = CreateFontW(
                 -px(size),
                 0,
                 0,
                 0,
-                weight,
+                FW_SEMIBOLD as i32,
                 0,
                 0,
                 0,
                 DEFAULT_CHARSET as u32,
-                OUT_DEFAULT_PRECIS as u32,
+                OUT_TT_ONLY_PRECIS as u32,
                 CLIP_DEFAULT_PRECIS as u32,
-                CLEARTYPE_QUALITY as u32,
+                ANTIALIASED_QUALITY as u32,
                 DEFAULT_PITCH as u32,
-                w!("Segoe UI"),
+                face,
             );
             let old = SelectObject(dc, font);
             SetTextColor(dc, color);
             let mut rect = RECT {
-                left: px(58),
-                top: px(y),
-                right: px(WIDTH - 15),
-                bottom: px(y + 21),
+                left: px(60),
+                top: px(top),
+                right: area.right - px(12),
+                bottom: px(bottom),
             };
             let label: Vec<_> = s.encode_utf16().collect();
             DrawTextW(
@@ -258,22 +273,23 @@ fn draw(hwnd: HWND, dc: HDC) {
                 label.as_ptr(),
                 label.len() as i32,
                 &mut rect,
-                DT_SINGLELINE | DT_VCENTER | align,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT,
             );
             SelectObject(dc, old);
             DeleteObject(font);
         };
         let ms = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as u64;
-        text("Reclip", 10, 13, FW_NORMAL as i32, 0xbababa, DT_LEFT);
-        text("Clip saved", 29, 16, FW_SEMIBOLD as i32, 0xffffff, DT_LEFT);
+        text("Clip saved", 8, 36, 18, 0xffffff);
         text(
-            &duration_label(ms),
-            30,
-            13,
-            FW_NORMAL as i32,
-            0xcecece,
-            DT_RIGHT,
+            &format!("Reclip  ·  {}", duration_label(ms)),
+            33,
+            57,
+            14,
+            0xd2d2d2,
         );
+        if !resource.is_null() {
+            RemoveFontMemResourceEx(resource);
+        }
     }
 }
 
@@ -283,10 +299,10 @@ mod tests {
 
     #[test]
     fn offset_follows_window_and_clamps_at_either_side_of_secondary_monitor() {
-        assert_eq!(inset(-1450, -1920, 0, 220, 18), -1432);
-        assert_eq!(inset(-2020, -1920, 0, 220, 18), -1902);
-        assert_eq!(inset(-15, -1920, 0, 220, 18), -238);
-        assert_eq!(inset(0, 0, 1920, 330, 27), 27);
+        assert_eq!(inset(-1450, -1920, 0, WIDTH, 18), -1432);
+        assert_eq!(inset(-2020, -1920, 0, WIDTH, 18), -1902);
+        assert_eq!(inset(-15, -1920, 0, WIDTH, 18), -210);
+        assert_eq!(inset(0, 0, 1920, WIDTH * 3 / 2, 27), 27);
     }
 
     #[test]

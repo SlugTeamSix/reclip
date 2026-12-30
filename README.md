@@ -39,7 +39,7 @@ Click a thumbnail or use the arrow keys and **Enter**. The player opens with the
 
 ## Watch fullscreen
 
-Double-click the video, press **F** or **F11**, or click the [fullscreen button](docs/editor.png) at the right of the playback controls. Your trim, current position and play state carry over. Move the pointer to show the [playback controls](docs/fullscreen.png). They hide after about two seconds of playback with the pointer away from the bar.
+Click the video once to play or pause immediately. Double-click to switch fullscreen and restore the previous play state. If you want to keep a paused clip silent between clicks, use **F**, **F11** or the [fullscreen button](docs/editor.png). Move the pointer to show the [playback controls](docs/fullscreen.png). They hide after about two seconds of playback with the pointer away from the bar.
 
 Press **Esc** to return to the editor or **Ctrl+L** to go straight to Clips. If F11 is your replay hotkey, use **F** during capture.
 
@@ -170,4 +170,4 @@ Reclip targets a single capturable game window and SDR video. Protected content 
 
 ## License
 
-Reclip is available under the [MIT License](LICENSE). You can use, modify, redistribute and sell it. Keep the copyright and permission notice in copies or substantial portions of the software. Third-party components have their own licenses, included in `THIRD-PARTY-NOTICES.txt` in the Windows ZIP.
+Reclip is available under the [MIT License](LICENSE). You can use, modify, redistribute and sell it. Keep the copyright and permission notice in copies or substantial portions of the software. Third-party components have their own licenses, included in `THIRD-PARTY-NOTICES.txt` in the Windows ZIP. The save overlay uses a [subset of Inter](assets/fonts/README.md) under the [SIL Open Font License](assets/fonts/OFL.txt).

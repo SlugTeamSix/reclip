@@ -57,6 +57,14 @@ impl Draft {
     }
 }
 
+// Only GPUI decides which clicks form a double-click. Remember the state
+// before the first one so the player can respond immediately to either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BeforeVideoClick {
+    Playing,
+    Paused(u64),
+}
+
 pub struct Editor {
     pub clip: Clip,
     pub frame: Option<Picture>,
@@ -72,7 +80,7 @@ pub struct Editor {
     pending_seek: Option<u64>,
     player: Player,
     preview_width: u32,
-    pub(super) pending_click: Option<Task<()>>,
+    pub(super) before_video_click: Option<BeforeVideoClick>,
     resize: Option<Task<()>>,
     _watch: Task<()>,
 }
@@ -115,7 +123,7 @@ impl Editor {
             pending_seek: None,
             player,
             preview_width: PREVIEW_MAX,
-            pending_click: None,
+            before_video_click: None,
             resize: None,
             _watch: watch,
         }
@@ -239,6 +247,20 @@ impl Editor {
         self.player.set_playing(playing);
     }
 
+    pub(super) fn restore_video_click(&mut self) {
+        match self.before_video_click.take() {
+            Some(BeforeVideoClick::Playing) => self.set_playing(true),
+            Some(BeforeVideoClick::Paused(position)) => {
+                // The first click could have advanced a few frames or
+                // restarted a finished selection. Restore the exact still.
+                self.set_playing(false);
+                self.trim.position = position;
+                self.seek();
+            }
+            None => {}
+        }
+    }
+
     fn sync_range(&self) {
         self.player
             .set_range(self.trim.start, self.trim.end, self.looping);
@@ -261,6 +283,7 @@ impl Editor {
 #[derive(Clone, Copy)]
 pub enum Edit {
     Play,
+    VideoClick,
     Step { forward: bool, coarse: bool },
     Mark(Marker),
     Start,
@@ -329,7 +352,8 @@ impl Gallery {
         {
             cx.drop_image(old, None);
         }
-        if editor.pending_seek.is_none() && !scrubbing {
+        // A frame decoded before the last toggle must not reverse the next one.
+        if !update.playback_pending && editor.pending_seek.is_none() && !scrubbing {
             editor.playing = update.playing;
             editor.trim.position = update.position_ms.min(editor.trim.duration);
         }
@@ -344,7 +368,7 @@ impl Gallery {
 
     pub fn pause_playback(&mut self) {
         if let Some(editor) = &mut self.editor {
-            editor.pending_click = None;
+            editor.before_video_click = None;
             editor.play_on_load = false;
             if editor.playing {
                 editor.set_playing(false);
@@ -365,12 +389,21 @@ impl Gallery {
         let Some(editor) = &mut self.editor else {
             return;
         };
-        editor.pending_click = None;
+        editor.before_video_click = None;
         if editor.info.is_none() || editor.error.is_some() || self.drag.is_some() {
             return;
         }
         match action {
-            Edit::Play => editor.set_playing(!editor.playing),
+            Edit::Play | Edit::VideoClick => {
+                if matches!(action, Edit::VideoClick) {
+                    editor.before_video_click = Some(if editor.playing {
+                        BeforeVideoClick::Playing
+                    } else {
+                        BeforeVideoClick::Paused(editor.trim.position)
+                    });
+                }
+                editor.set_playing(!editor.playing);
+            }
             Edit::Loop => {
                 editor.looping = !editor.looping;
                 editor.sync_range();

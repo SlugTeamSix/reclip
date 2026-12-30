@@ -16,6 +16,8 @@ pub struct Snapshot {
     pub info: Option<Info>,
     pub position_ms: u64,
     pub playing: bool,
+    /// A play or pause request is newer than this decoder snapshot.
+    pub playback_pending: bool,
     /// A newly decoded image, transferred to the caller once. Keep the previous
     /// image if this is `None` (for example, after changing the volume).
     pub frame: Option<Frame>,
@@ -157,6 +159,7 @@ impl Player {
             info: state.info.clone(),
             position_ms: state.position_ms,
             playing: state.playing,
+            playback_pending: state.playback_pending && state.error.is_none(),
             frame: state.frame.take(),
             error: state.error.clone(),
         }
@@ -194,6 +197,13 @@ impl Player {
     }
 
     pub fn set_playing(&self, playing: bool) {
+        if self.hover {
+            return;
+        }
+        // Keep the flag and the queued request atomic with respect to
+        // publish_at. Both paths lock the snapshot before the request queue.
+        let mut state = self.state.lock().unwrap();
+        state.playback_pending = true;
         self.request(|r| r.playing = Some(playing));
     }
 
@@ -278,7 +288,12 @@ impl Worker {
 
     pub fn publish_at(&self, position: u64, playing: bool, frame: Option<Frame>) {
         let mut state = self.state.lock().unwrap();
-        if state.position_ms == position && state.playing == playing && frame.is_none() {
+        // One worker takes requests and publishes in order. A newer play
+        // command still in the queue means this frame predates that command.
+        // Wake the UI even when several toggles coalesce to the same state.
+        if state.playback_pending && self.pending.lock().unwrap().playing.is_none() {
+            state.playback_pending = false;
+        } else if state.position_ms == position && state.playing == playing && frame.is_none() {
             return;
         }
         state.position_ms = position;
@@ -369,6 +384,7 @@ mod tests {
         player.seek(10_000);
         player.set_preview_width(1920);
         assert!(worker.work.try_recv().is_err());
+        assert!(!player.poll().playback_pending);
         assert!(!worker.closed());
         let stopped = player.stop();
         drop(player);
@@ -377,6 +393,38 @@ mod tests {
         assert!(!stopped.is_closed());
         drop(worker);
         assert!(stopped.is_closed());
+    }
+
+    #[test]
+    fn an_older_frame_cannot_acknowledge_a_newer_playback_request() {
+        let (player, worker) = Player::mailbox(false);
+        let changes = player.notifications();
+        let mut cursor = Playback::new(1_000);
+        player.set_playing(true);
+        cursor.apply(worker.take());
+
+        // Pause while the first playing frame is still being decoded.
+        player.set_playing(false);
+        worker.publish(&cursor, None);
+        changes.try_recv().unwrap();
+        let stale = player.poll();
+        assert!(stale.playing && stale.playback_pending);
+
+        // Resume before the worker sees the pause. The new result has the
+        // same position and state but the editor still needs confirmation.
+        player.set_playing(true);
+        cursor.apply(worker.take());
+        assert!(player.poll().playback_pending);
+        worker.publish(&cursor, None);
+        changes.try_recv().unwrap();
+        let resumed = player.poll();
+        assert!(resumed.playing && !resumed.playback_pending);
+
+        cursor.advance(1_000, false);
+        worker.publish(&cursor, None);
+        let ended = player.poll();
+        assert!(!ended.playing && !ended.playback_pending);
+        assert_eq!(ended.position_ms, 1_000);
     }
 
     #[test]

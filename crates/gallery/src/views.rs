@@ -110,11 +110,14 @@ impl Gallery {
                         .cursor_pointer()
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|app, event: &gpui::MouseDownEvent, _, _| {
+                            cx.listener(|app, event: &gpui::MouseDownEvent, _, cx| {
                                 if event.click_count == 2
                                     && let Some(e) = &mut app.editor
                                 {
-                                    e.pending_click = None;
+                                    // Restore as soon as the second press is known,
+                                    // even if the button stays down for a while.
+                                    e.restore_video_click();
+                                    cx.notify();
                                 }
                             }),
                         )
