@@ -474,9 +474,14 @@ impl Gallery {
         // Printable keys, caret movement, text deletion and the field's
         // Enter / Escape actions must reach its input handler first.
         if key != "tab"
-            && [&self.search, &self.rename_input, &self.storage.input]
-                .iter()
-                .any(|field| field.read(cx).focused(window))
+            && [
+                &self.search,
+                &self.rename_input,
+                &self.storage.input,
+                &self.game_input,
+            ]
+            .iter()
+            .any(|field| field.read(cx).focused(window))
         {
             return;
         }
@@ -612,7 +617,7 @@ impl Render for Gallery {
             content = match &self.editor {
                 Some(editor) => content.child(self.clips_view(editor, sidebar, compact, cx)),
                 None if self.clips.files.is_empty() => content.child(self.empty(compact, cx)),
-                None => content.child(self.collection(width, cx)),
+                None => content.child(self.collection(width, f32::from(viewport.height), cx)),
             };
         }
         // Keep the active job reachable even if a rescan, a folder change

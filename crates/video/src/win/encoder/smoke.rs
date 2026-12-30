@@ -170,7 +170,9 @@ fn convert_texture_to_nv12() -> Result<()> {
         assert!(data[center].abs_diff(luma) <= 3, "Luma {}", data[center]);
         if size != source {
             // A 4:3 source in the fixed 16:9 canvas should have black bars.
-            assert!(data[0].abs_diff(16) <= 2);
+            // Studio black is 16. Some NVIDIA drivers write 0, which players
+            // clamp to the same black.
+            assert!(data[0] <= 18, "Luma {}", data[0]);
             assert!(data[plane].abs_diff(128) <= 2);
         }
     }

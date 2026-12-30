@@ -1,6 +1,6 @@
 use gpui::{
-    Context, Div, ElementId, FontWeight, PathPromptOptions, Role, Toggled, div, prelude::*, px,
-    relative, rgb, rgba, uniform_list,
+    Context, Div, ElementId, Entity, FontWeight, PathPromptOptions, Role, ScrollStrategy, Toggled,
+    Window, div, prelude::*, px, relative, rgb, rgba, uniform_list,
 };
 use reclip_core::{
     Audio, Command, GameWindow, MAX_SECONDS, MIN_SECONDS, MicStatus, Quality, SaveKey, State,
@@ -9,6 +9,7 @@ use reclip_core::{
 use crate::{
     Gallery, Panel,
     sliders::{Scrollbar, Track},
+    text_input::{InputEvent, TextInput},
     theme::*,
 };
 
@@ -856,14 +857,38 @@ impl Gallery {
                             })),
                     )
                     .child(
-                        action("browse-game", "Add a game executable", true)
-                            .child(icon(Icon::Add, 15.).text_color(rgb(CANVAS)))
-                            .child("Add .exe")
+                        action("browse-game", "Browse for a game executable", false)
+                            .child("Browse")
+                            .tooltip(hint("Choose the game’s .exe"))
                             .on_click(cx.listener(|app, _, _, cx| app.pick_path(true, cx))),
                     ),
             )
             .child(
-                muted("Choose the game’s .exe. Reclip matches its filename in any folder.")
+                row()
+                    .gap(px(9.))
+                    .flex_shrink_0()
+                    .child(
+                        row()
+                            .id("game-name")
+                            .flex_1()
+                            .min_w(px(0.))
+                            .h(px(34.))
+                            .px(px(10.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(WELL))
+                            .child(self.game_input.clone()),
+                    )
+                    .child(
+                        action("add-game-name", "Add this game", true)
+                            .child(icon(Icon::Add, 15.).text_color(rgb(CANVAS)))
+                            .child("Add")
+                            .on_click(cx.listener(|app, _, _, cx| app.add_typed_game(cx))),
+                    ),
+            )
+            .child(
+                muted("Matches the filename in any folder. Use * for a part that changes, such as Game_*.exe.")
                     .flex_shrink_0(),
             )
             .when(settings.games.is_empty(), |c| {
@@ -942,12 +967,7 @@ impl Gallery {
     }
 
     fn window_row(&self, target: &GameWindow, cx: &mut Context<Self>) -> Div {
-        let known = self
-            .snapshot
-            .settings
-            .games
-            .iter()
-            .any(|exe| exe.eq_ignore_ascii_case(&target.exe));
+        let known = reclip_core::game_lookup(&self.snapshot.settings.games)(&target.exe);
         let name = target.exe.clone();
         let selected = target.clone();
         row()
@@ -996,6 +1016,55 @@ impl Gallery {
             )
     }
 
+    pub(super) fn game_field(window: &mut Window, cx: &mut Context<Self>) -> Entity<TextInput> {
+        let input = cx.new(|cx| TextInput::new("Game.exe", cx));
+        cx.subscribe_in(&input, window, |app, _, event, w, cx| {
+            if app.panel != Some(Panel::Games) {
+                return;
+            }
+            match event {
+                InputEvent::Changed => cx.notify(),
+                InputEvent::Cancel => app.change_panel(None, w, cx),
+                InputEvent::Submit => app.add_typed_game(cx),
+            }
+        })
+        .detach();
+        input
+    }
+
+    fn typed_game(&self, cx: &Context<Self>) -> Option<String> {
+        with_extension(self.game_input.read(cx).text())
+    }
+
+    // The recorder checks the name. Keep the text until it is in the list so
+    // a rejected one can be corrected.
+    fn add_typed_game(&mut self, cx: &mut Context<Self>) {
+        let Some(name) = self.typed_game(cx) else {
+            return;
+        };
+        if self.listed(&name).is_some() {
+            self.show(format!("{name} is already in the list."), None, false, cx);
+            self.confirm_typed_game(cx);
+        } else {
+            self.send(Command::AddGame(name), cx);
+        }
+    }
+
+    fn listed(&self, name: &str) -> Option<usize> {
+        let mut games = self.snapshot.settings.games.iter();
+        games.position(|game| game.eq_ignore_ascii_case(name))
+    }
+
+    pub(super) fn confirm_typed_game(&mut self, cx: &mut Context<Self>) {
+        if self.panel == Some(Panel::Games)
+            && let Some(at) = self.typed_game(cx).and_then(|name| self.listed(&name))
+        {
+            self.games_scroll.scroll_to_item(at, ScrollStrategy::Center);
+            self.game_input
+                .update(cx, |input, cx| input.set_text(String::new(), cx));
+        }
+    }
+
     pub(super) fn pick_path(&mut self, game: bool, cx: &mut Context<Self>) {
         if !game && self.saving_library {
             self.show(
@@ -1036,6 +1105,17 @@ impl Gallery {
             });
         })
         .detach();
+    }
+}
+
+fn with_extension(name: &str) -> Option<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        None
+    } else if name.to_ascii_lowercase().ends_with(".exe") {
+        Some(name.into())
+    } else {
+        Some(format!("{name}.exe"))
     }
 }
 
@@ -1097,6 +1177,13 @@ fn summary(name: &'static str, value: impl Into<gpui::SharedString>) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_games_can_leave_out_the_extension() {
+        assert_eq!(with_extension("  "), None);
+        assert_eq!(with_extension(" Game_* ").unwrap(), "Game_*.exe");
+        assert_eq!(with_extension("cs2.EXE").unwrap(), "cs2.EXE");
+    }
 
     #[test]
     fn control_identity_survives_title_changes_but_rejects_reused_handles() {

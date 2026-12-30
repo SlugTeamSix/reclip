@@ -4,7 +4,7 @@ Reclip is a lightweight, local Windows 11 x64 game recorder and clip editor. The
 
 Start with [README.md](README.md) for user behavior and [docs/testing.md](docs/testing.md) for setup and manual checks. Read the relevant module and its tests before changing it. Use `git status -sb` and preserve unrelated local work.
 
-- **No GitHub Actions.** Build, test and package locally. Keep the existing `[skip ci]` commit convention. Push, merge PRs or publish releases only when the user asks.
+- **No GitHub Actions.** Build, test and package locally. Push, merge PRs or publish releases only when the user asks.
 - Keep clips, voice recordings, logs and machine-specific data local. Use disposable fixtures for destructive tests. The test window and the gallery use the configured clips folder. The repository is public. Review staged files, screenshots and measurements before pushing.
 - Updates are optional reminders linking to GitHub. Keep installation manual. Disabling reminders must still allow **Check now**.
 
@@ -29,13 +29,13 @@ See [device and integration tests](docs/testing.md#build-from-source-on-windows)
 
 | Area | Entry points |
 | --- | --- |
-| Shared settings and protocol | [core](crates/core/src/lib.rs) defines settings, commands and snapshots. Keep old settings readable with Serde defaults. [Games](crates/core/src/games.rs) lists executable names. [Library](crates/core/src/library.rs) handles clip identity and per-folder metadata. |
+| Shared settings and protocol | [core](crates/core/src/lib.rs) defines settings, commands and snapshots. Keep old settings readable with Serde defaults. [Games](crates/core/src/games.rs) lists executable names and matches `*` patterns. [Icons](crates/core/src/icons.rs) stores each game's own icon. [Library](crates/core/src/library.rs) handles clip identity and per-folder metadata. |
 | Recorder and tray | [main](crates/recorder/src/main.rs), [controller](crates/recorder/src/controller.rs), [selection](crates/recorder/src/selection.rs), [platform](crates/recorder/src/platform) and [gallery connection](crates/recorder/src/gallery.rs). The recorder launches the gallery with `--linked` and exchanges messages over private pipes. Reserve stdout for the protocol in linked mode. |
 | Capture and saving | [Windows video](crates/video/src/win) handles Windows Graphics Capture, D3D11 and H.264. [Audio](crates/recorder/src/platform/audio.rs) handles WASAPI. [Replay](crates/recorder/src/replay.rs) owns the rolling packets. [Mux](crates/recorder/src/mux.rs) writes MP4s and mixes audio. |
 | Playback and export | [Media](crates/media/src/lib.rs) exposes the [Windows backend](crates/media/src/windows), [Linux development backend](crates/media/src/ffmpeg.rs), [waveform extraction](crates/media/src/waveform.rs) and [export planner](crates/media/src/export.rs). Keep slow I/O off the UI and capture threads. |
-| Gallery | [Views and keys](crates/gallery/src/views.rs), [theme](crates/gallery/src/theme.rs), [editor](crates/gallery/src/editor.rs), [timeline](crates/gallery/src/timeline.rs), [fullscreen](crates/gallery/src/fullscreen.rs), [thumbnails](crates/gallery/src/workers.rs) and [waveforms](crates/gallery/src/waveforms.rs). Update the in-app shortcut list and README when controls change. |
+| Gallery | [Views and keys](crates/gallery/src/views.rs), [clip grid](crates/gallery/src/grid.rs), [date headings](crates/gallery/src/days.rs), [theme](crates/gallery/src/theme.rs), [editor](crates/gallery/src/editor.rs), [timeline](crates/gallery/src/timeline.rs), [fullscreen](crates/gallery/src/fullscreen.rs), [thumbnails](crates/gallery/src/workers.rs) and [waveforms](crates/gallery/src/waveforms.rs). Update the in-app shortcut list and README when controls change. |
 
-Troubleshooting [logs](crates/core/src/log.rs) go to `%TEMP%\Reclip`. Log occasional events, never frames. Preferences live in `%LOCALAPPDATA%\Reclip\settings.json`, release state in `updates.json` and folder catalogs in `libraries`. The initial clips folder is `Videos\Reclip`. Changing folders leaves existing videos in place. Keep test exports and CSVs in a scratch directory outside the repository.
+Troubleshooting [logs](crates/core/src/log.rs) go to `%TEMP%\Reclip`. Log occasional events, never frames. Preferences live in `%LOCALAPPDATA%\Reclip\settings.json`, release state in `updates.json`, folder catalogs in `libraries` and game icons in `icons`. The initial clips folder is `Videos\Reclip`. Changing folders leaves existing videos in place. Keep test exports and CSVs in a scratch directory outside the repository.
 
 ## Invariants worth testing
 

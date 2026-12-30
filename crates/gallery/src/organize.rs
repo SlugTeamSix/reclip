@@ -323,7 +323,7 @@ impl Gallery {
             return;
         }
         self.toast = None;
-        let label = caption(&self.clips.catalog, &clip).0.to_owned();
+        let label = caption(&self.clips.catalog, &clip).0.into_owned();
         self.rename = Some(Rename {
             _preflight: self.prepare_rename(clip.clone(), cx),
             clip,

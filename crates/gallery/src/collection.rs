@@ -1,11 +1,15 @@
 //! Build the searchable fields once during the directory scan. Filtering only
 //! changes a vector of indices. The media cache and editor still use Clip IDs.
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime};
-use reclip_core::library::{
-    self, Clip,
-    catalog::{Catalog, Store, Usage},
+use reclip_core::{
+    icons::{self, GameIcon},
+    known_label,
+    library::{
+        self, Clip,
+        catalog::{Catalog, Store, Usage},
+    },
 };
-use std::{collections::BTreeMap, io, ops::Index, path::Path, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, io, ops::Index, path::Path, sync::Arc};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(super) enum Date {
@@ -79,7 +83,10 @@ pub(super) struct Collection {
     pub games: Vec<(String, usize)>,
     pub dates: Vec<(NaiveDate, usize)>,
     pub warning: Option<String>,
+    /// Read with the clips, then handed to the window.
+    pub icons: Vec<(String, GameIcon)>,
     fields: Vec<Fields>,
+    // Positions in `fields`, which stay sorted by recording time.
     visible: Vec<usize>,
 }
 
@@ -102,15 +109,26 @@ fn from_filename(name: &str) -> Option<(NaiveDateTime, &str)> {
     (!rest.is_empty()).then_some((timestamp(prefix)?, rest))
 }
 
-pub(super) fn caption<'a>(catalog: &Catalog, clip: &'a Clip) -> (&'a str, Option<String>) {
+/// Clips saved before a game was in the list use its raw executable name. Show
+/// the title they would get today and leave the file alone.
+fn todays_title(label: &str) -> Cow<'_, str> {
+    if let Some(raw) = game_label(label)
+        && let Some(title) = known_label(raw)
+    {
+        return format!("{title}{}", &label[raw.len()..]).into();
+    }
+    label.into()
+}
+
+pub(super) fn caption<'a>(catalog: &Catalog, clip: &'a Clip) -> (Cow<'a, str>, Option<String>) {
     let (label, time) = if let Some(time) = catalog.recording_time(clip) {
-        (clip.name.as_str(), timestamp(time))
+        (clip.name.as_str().into(), timestamp(time))
     } else if let Some((dt, name)) = from_filename(&clip.name) {
-        (name, Some(dt))
+        (todays_title(name), Some(dt))
     } else {
-        (clip.name.as_str(), None)
+        (clip.name.as_str().into(), None)
     };
-    let date = time.map(|dt| dt.format("%b %-d  ·  %H:%M:%S").to_string());
+    let date = time.map(|dt| dt.format("%b %-d").to_string());
     (label, date)
 }
 
@@ -142,13 +160,14 @@ fn game_label(mut label: &str) -> Option<&str> {
 }
 
 pub(super) fn game_name<'a>(catalog: &'a Catalog, clip: &'a Clip) -> Option<&'a str> {
-    if let Some(game) = catalog.game(clip) {
-        return Some(game);
-    }
-    if catalog.recording_time(clip).is_some() {
+    let name = if let Some(game) = catalog.game(clip) {
+        game
+    } else if catalog.recording_time(clip).is_some() {
         return None;
-    }
-    game_label(from_filename(&clip.name)?.1)
+    } else {
+        game_label(from_filename(&clip.name)?.1)?
+    };
+    Some(known_label(name).unwrap_or(name))
 }
 
 fn fields<'a>(
@@ -168,15 +187,23 @@ fn fields<'a>(
         .and_then(timestamp)
         .or_else(|| prefix.map(|(t, _)| t))
         .unwrap_or_else(|| DateTime::<Local>::from(clip.modified).naive_local());
-    let game = catalog.game(clip).or_else(|| game_label(prefix?.1));
+    let game = catalog
+        .game(clip)
+        .or_else(|| game_label(prefix?.1))
+        .map(|raw| {
+            games
+                .entry(raw)
+                .or_insert_with(|| Arc::from(known_label(raw).unwrap_or(raw)))
+                .clone()
+        });
     let mut search = clip
         .path
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .to_lowercase();
-    if let Some(game) = game
-        && !clip.name.contains(game)
+    if let Some(game) = &game
+        && !clip.name.contains(&**game)
     {
         search.push(' ');
         search.push_str(&game.to_lowercase());
@@ -188,7 +215,7 @@ fn fields<'a>(
     Fields {
         file,
         time,
-        game: game.map(|name| games.entry(name).or_insert_with(|| Arc::from(name)).clone()),
+        game,
         search: search.into_boxed_str(),
         favorite: Some(has_favorites && catalog.favorite(clip)),
     }
@@ -206,6 +233,13 @@ impl Collection {
         };
         let mut data = Self::new(files, catalog);
         data.warning = warning;
+        if let Some(folder) = icons::folder() {
+            data.icons = data
+                .games
+                .iter()
+                .filter_map(|(game, _)| Some((game.clone(), GameIcon::load(&folder, game)?)))
+                .collect();
+        }
         Ok(data)
     }
 
@@ -225,7 +259,7 @@ impl Collection {
             ..Default::default()
         };
         data.summarize();
-        data.visible.extend(data.fields.iter().map(|row| row.file));
+        data.visible = (0..data.fields.len()).collect();
         data
     }
 
@@ -262,7 +296,7 @@ impl Collection {
         words.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         words.dedup();
         self.visible
-            .extend(self.fields.iter_mut().filter_map(|row| {
+            .extend(self.fields.iter_mut().enumerate().filter_map(|(i, row)| {
                 if !f.date.includes(row.time.date(), today)
                     || (f.game.is_some() && f.game.as_deref() != row.game.as_deref())
                     || !words.iter().all(|word| row.search.contains(word))
@@ -276,7 +310,7 @@ impl Collection {
                 {
                     return None;
                 }
-                Some(row.file)
+                Some(i)
             }));
         if oldest {
             self.reverse();
@@ -304,10 +338,19 @@ impl Collection {
         self.visible.reverse();
     }
     pub fn get(&self, index: usize) -> Option<&Clip> {
-        self.visible.get(index).and_then(|&i| self.files.get(i))
+        let row = self.fields.get(*self.visible.get(index)?)?;
+        self.files.get(row.file)
+    }
+    pub fn day(&self, index: usize) -> NaiveDate {
+        self.fields[self.visible[index]].time.date()
+    }
+    pub fn game(&self, index: usize) -> Option<&str> {
+        self.fields.get(*self.visible.get(index)?)?.game.as_deref()
     }
     pub fn iter(&self) -> impl Iterator<Item = &Clip> {
-        self.visible.iter().map(|&index| &self.files[index])
+        self.visible
+            .iter()
+            .map(|&i| &self.files[self.fields[i].file])
     }
     pub fn contains(&self, clip: &Clip) -> bool {
         self.files.contains(clip)
@@ -358,7 +401,7 @@ impl Collection {
 impl Index<usize> for Collection {
     type Output = Clip;
     fn index(&self, i: usize) -> &Clip {
-        &self.files[self.visible[i]]
+        &self.files[self.fields[self.visible[i]].file]
     }
 }
 
@@ -401,7 +444,7 @@ mod tests {
         let catalog = Catalog::default();
         assert_eq!(
             caption(&catalog, &clip("2026-12-29 19-08-33 Rocket League (1)")),
-            ("Rocket League (1)", Some("Dec 29  ·  19:08:33".into()))
+            ("Rocket League (1)".into(), Some("Dec 29".into()))
         );
         for name in [
             "🎮🎲漢字☀️遊戲.mp4",
@@ -415,9 +458,51 @@ mod tests {
             "test",
         ] {
             let file = clip(name);
-            assert_eq!(caption(&catalog, &file), (name, None));
+            assert_eq!(caption(&catalog, &file), (name.into(), None));
             assert_eq!(game_name(&catalog, &file), None);
         }
+    }
+
+    #[test]
+    fn older_recordings_join_the_game_under_its_current_title() {
+        let raw = "ReadyOrNotSteam-Win64-Shipping";
+        let files = [
+            format!("2026-12-29 23-13-53 {raw}"),
+            format!("2026-12-29 23-14-04 {raw} (2) - Trim"),
+            "2026-12-30 01-02-03 Ready or Not".into(),
+            "2026-12-28 21-34-42 Discord".into(),
+        ]
+        .map(|name| clip(&name));
+        let mut data = Collection::new(files.into(), Catalog::default());
+        assert_eq!(
+            data.games,
+            [("Discord".to_owned(), 1), ("Ready or Not".to_owned(), 3)]
+        );
+        let titles = data.iter().map(|c| caption(&data.catalog, c).0);
+        assert_eq!(
+            titles.collect::<Vec<_>>(),
+            [
+                "Ready or Not",
+                "Ready or Not (2) - Trim",
+                "Ready or Not",
+                "Discord"
+            ]
+        );
+        assert_eq!(game_name(&data.catalog, &data[1]), Some("Ready or Not"));
+        // Both names find it, and the file keeps its own.
+        for query in ["ready or not", "readyornotsteam"] {
+            let query = query.to_owned();
+            data.filter(
+                &Filter {
+                    query,
+                    ..Default::default()
+                },
+                true,
+            );
+            assert_eq!(data.game(0), Some("Ready or Not"));
+            assert!(data[0].name.ends_with(raw));
+        }
+        assert_eq!(data.day(0), NaiveDate::from_ymd_opt(2026, 12, 29).unwrap());
     }
 
     #[test]
@@ -498,7 +583,7 @@ mod tests {
         assert_eq!(data.usage.favorites, 1);
         assert_eq!(
             caption(&data.catalog, &data[0]),
-            (renamed.name.as_str(), Some("May 15  ·  15:14:13".into()))
+            (renamed.name.as_str().into(), Some("May 15".into()))
         );
         assert_eq!(game_name(&data.catalog, &data[0]), Some(game));
         assert_eq!(data.games, [(game.to_owned(), 1)]);
@@ -538,7 +623,10 @@ mod tests {
         assert_eq!(data.usage, data.catalog.usage(&data.files));
         assert_eq!(data.usage.favorites, 0);
         assert!(data.games.is_empty());
-        assert_eq!(caption(&data.catalog, &data[0]), ("Named highlight", None));
+        assert_eq!(
+            caption(&data.catalog, &data[0]),
+            ("Named highlight".into(), None)
+        );
     }
 
     #[test]

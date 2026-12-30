@@ -161,7 +161,7 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
         Err(error) => (
             Preferences {
                 paused: true,
-                catalog_version: reclip_core::CATALOG_VERSION,
+                catalog_version: config::CATALOG_VERSION,
                 // An unreadable preference file may contain an opt-out.
                 settings: Settings {
                     update_reminders: false,
@@ -653,6 +653,10 @@ impl Controller {
                         true,
                     );
                 }
+                // Resizing restarts the encoder. Once per session is enough.
+                if !matches!(self.state.state, State::Recording { .. }) {
+                    self.remember_icon();
+                }
                 self.state.state = state;
                 self.sync_microphone();
             }
@@ -759,6 +763,27 @@ impl Controller {
         Ok(())
     }
 
+    /// Keep a copy of the game's icon for the gallery, away from this thread.
+    fn remember_icon(&self) {
+        let (Some(session), Some(folder)) = (&self.session, self.config_path.parent()) else {
+            return;
+        };
+        let (hwnd, game) = (session.window.hwnd, selection::label(&session.window));
+        let folder = folder.join("icons");
+        let _ = thread::Builder::new()
+            .name("game-icon".into())
+            .spawn(move || {
+                platform::writer_priority();
+                let Some(icon) = platform::window_icon(hwnd) else {
+                    log::write(format_args!("{game} has no window icon"));
+                    return;
+                };
+                if let Err(error) = icon.store(&folder, &game) {
+                    log::write(format_args!("Can't store the icon for {game}. {error}"));
+                }
+            });
+    }
+
     fn active(&self, id: u64) -> bool {
         self.session.as_ref().is_some_and(|s| s.id == id)
     }
@@ -842,7 +867,7 @@ impl Controller {
     fn store_preferences(&mut self) {
         let pref = Preferences {
             paused: self.paused,
-            catalog_version: reclip_core::CATALOG_VERSION,
+            catalog_version: config::CATALOG_VERSION,
             settings: self.state.settings.clone(),
         };
         // A mute takes effect immediately even when preferences are locked.
@@ -1237,6 +1262,14 @@ mod tests {
             return;
         };
         let window = crate::check::CheckWindow::open(false).unwrap();
+        // SAFETY: The window belongs to this thread. The system icon is shared.
+        unsafe {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                ICON_BIG, IDI_WARNING, LoadIconW, SendMessageW, WM_SETICON,
+            };
+            let icon = LoadIconW(std::ptr::null_mut(), IDI_WARNING);
+            SendMessageW(window.0 as _, WM_SETICON, ICON_BIG as usize, icon as isize);
+        }
         println!("hwnd={}", window.0 as u64);
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(60) {
@@ -1290,6 +1323,7 @@ mod tests {
         let (writer, jobs) = mpsc::sync_channel(MAX_PENDING_SAVES);
         let path = temp.path().join("settings.json");
         let tray = Tray::start(tx.clone(), false, true).unwrap().unwrap();
+        let game = selection::label(&window);
         let mut app = Controller {
             tx,
             writer,
@@ -1360,6 +1394,9 @@ mod tests {
         wait(&mut app, "live footage", &|s| {
             s.can_save() && !s.held && s.buffered_ms >= 2_000
         });
+        // The gallery finds this beside the clip's game name.
+        let icon = reclip_core::icons::GameIcon::load(&temp.path().join("icons"), &game);
+        assert!(icon.is_some_and(|icon| icon.width >= 16));
         // Freeze for longer than the capture gap. The key keeps working.
         std::fs::write(&freeze, "").unwrap();
         wait(&mut app, "a frozen game", &|s| s.held);

@@ -4,7 +4,7 @@ Press **F8** to keep the last 30 seconds of a game. Browse your clips, trim a hi
 
 **The microphone is on by default.** Choose your input in [Settings → Audio](docs/audio.png) or turn the mic off from the title bar, the tray or settings. If you already chose **Audio → Off**, your clips stay silent.
 
-[**Download 0.1.0 for Windows x64**](https://github.com/ihyajb/reclip/releases/download/v0.1.0/reclip-windows-x64.zip) · [What changed](https://github.com/ihyajb/reclip/releases/tag/v0.1.0)
+[**Download 0.1.1 for Windows x64**](https://github.com/ihyajb/reclip/releases/download/v0.1.1/reclip-windows-x64.zip) · [What changed](https://github.com/ihyajb/reclip/releases/tag/v0.1.1)
 
 The download is portable and unsigned. There is no installer or account, and your clips stay on your PC.
 
@@ -30,7 +30,7 @@ The download is portable and unsigned. There is no installer or account, and you
 
 ### What gets recorded
 
-- **Known games** manages automatic detection. Reclip includes [279 executable names for 259 game labels](docs/games.md). **Add missing games** restores all absent defaults. Use **Add .exe** for another game. Avoid shared launchers and browsers.
+- **Known games** manages automatic detection. Reclip includes [279 executable names for 259 game labels](docs/games.md). **Add missing games** restores all absent defaults. For another game, type its filename or choose **Browse**. Use `*` for a part that changes between updates, such as `Game_*.exe`. Avoid shared launchers and browsers.
 - **Window selection** follows the foreground game when several games are open. Alt-tabbing to another app keeps the same game window. A manual selection takes priority until you press **Stop**, close that window or quit Reclip. **Resume** checks that the window still belongs to the same process.
 - **Audio source** starts on **Game** and includes apps the game launches. **All apps** includes calls and notifications on the default output. A game audio failure never switches to system sound. **Off** disables all audio, including the microphone.
 - **Settings → Recorder → Hide capture border** asks Windows for permission to hide the yellow outline around the recorded window. The outline stays on by default. Changing this option keeps the replay. Use **Windows settings** beside the checkbox to inspect screenshot border permissions. [Another recorder](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.isborderrequired) or [workplace policy](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-privacy#letappsaccessgraphicscapturewithoutborder) may require the outline.
@@ -75,10 +75,11 @@ In the editor, click [**Adjust audio → Game only → Apply and play**](docs/cl
 
 ## Browse your clips
 
-The gallery shows local MP4s, newest first. Hover over a clip for up to five seconds of silent playback. Move away to stop it. The same controls work in the grid and list. **F5** picks up files added outside Reclip and retries missing previews.
+The gallery shows local MP4s, newest first, under a heading for each month and day. Hover over a clip for up to five seconds of silent playback. Move away to stop it. The same controls work in the grid and list. **F5** picks up files added outside Reclip and retries missing previews.
 
 - Press **Ctrl+F** to search filenames and games. Words can match in any order. **Enter** opens the first match. **Esc** in the search box clears the query.
 - Open [**Filters**](docs/filters.png) to combine one game with a specific date or choose **Today**, **Yesterday**, **Last 7 days** or **Last 30 days**. Reclip uses the original recording date where available and the file’s modified date for other MP4s. Click **Newest first** to reverse the order.
+- Each game shows its own icon after Reclip has recorded it once. Until then you see a controller. Reclip copies the icon from the game's window to `%LOCALAPPDATA%\Reclip\icons` and downloads nothing.
 - Click a star or press **Ctrl+D** on the selected clip. Choose **Favorites** to show only starred clips. The filters still apply.
 - Click the pencil or press **F2** to [rename the MP4](docs/rename.png). The game, recording date and favorite stay with the clip. You can rename in the editor without losing the current trim. Reclip won’t overwrite another file.
 

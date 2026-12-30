@@ -102,7 +102,7 @@ function Set-Version {
         $results[$file] = $text
     }
     foreach ($file in $results.Keys) { [System.IO.File]::WriteAllText((Join-Path $root $file), $results[$file], $utf8) }
-    [void](Invoke-Native git (@('commit', '--quiet', '-m', "Prepare $label [skip ci]", '--') + @($edits.Keys)))
+    [void](Invoke-Native git (@('commit', '--quiet', '-m', "Prepare $label", '--') + @($edits.Keys)))
 }
 
 # Reuse the previous release's sample, checked against its published hash.

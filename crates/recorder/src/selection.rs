@@ -57,6 +57,20 @@ impl Desktop {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_pattern_chooses_the_running_build() {
+        let desktop = Desktop {
+            windows: vec![
+                window(1, "FiveM.exe"),
+                window(2, "FiveM_b3258_GTAProcess.exe"),
+            ],
+            ..Default::default()
+        };
+        let settings = Settings::default();
+        let chosen = desktop.choose(&settings, false, None, None).unwrap();
+        assert_eq!((chosen.hwnd, label(chosen).as_str()), (2, "FiveM"));
+    }
+
     fn window(hwnd: u64, exe: &str) -> GameWindow {
         GameWindow {
             hwnd,
@@ -70,21 +84,6 @@ mod tests {
     fn filenames_use_stable_game_names_and_never_private_window_titles() {
         assert_eq!(label(&window(1, "Cs2.Exe")), "Counter-Strike 2");
         assert_eq!(label(&window(1, "New game.EXE")), "New game");
-    }
-
-    #[test]
-    fn a_fivem_build_is_chosen_from_the_default_list() {
-        let desktop = Desktop {
-            windows: vec![
-                window(1, "FiveM.exe"),
-                window(2, "FiveM_b3258_GTAProcess.exe"),
-            ],
-            ..Default::default()
-        };
-        assert_eq!(
-            desktop.choose(&Settings::default(), false, None, None),
-            Some(&desktop.windows[1])
-        );
     }
 
     #[test]

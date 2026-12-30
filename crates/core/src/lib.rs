@@ -1,5 +1,6 @@
 //! Types shared across Reclip's two processes. Only the gallery needs a renderer.
 mod audio;
+pub mod icons;
 pub mod library;
 pub mod log;
 pub use audio::{AudioLevels, InputList, MicrophoneDevice, RecordingMix, SaveFeedback};
@@ -90,8 +91,7 @@ impl Default for Settings {
 
 mod games;
 pub use games::{
-    CATALOG_VERSION, DEFAULT_GAMES, game_label, game_lookup, name_matches, upgrade_catalog,
-    upgrade_default_games,
+    DEFAULT_GAMES, game_label, game_lookup, known_label, replace_fivem_entry, upgrade_default_games,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

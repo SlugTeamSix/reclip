@@ -1,4 +1,4 @@
-Reclip   /   Windows 11 x64   /   0.1.0
+Reclip   /   Windows 11 x64   /   0.1.1
 
 Extract the entire ZIP. Keep both programs together and open reclip.exe.
 Reclip is portable and unsigned. To upgrade, quit Reclip in the tray
@@ -51,16 +51,20 @@ Record
   fullscreen hides it, try borderless mode or use Both for a sound too.
   When the gallery has focus, look for Show in folder there instead.
   Start with Windows is optional and starts in the tray. Turn it off
-  before moving the program. Known games has 278 filenames. Edited lists
+  before moving the program. Known games has 279 filenames. Edited lists
   stay intact on upgrade. Add missing games restores all missing defaults.
+  To add a game, type its filename. Use * for a part that changes, such
+  as Game_*.exe.
 
   F1 shows shortcuts and lets you change the save key. Closing the gallery
   leaves the recorder running. Right-click its tray icon to save, pause
   or quit. Manage automatic recording in Settings > Known games.
 
 Find and edit clips
-  Clips opens newest first. Scroll through the grid or switch to the list.
+  Clips opens newest first, grouped by month and day. Scroll through the
+  grid or switch to the list.
   Hover for a short muted preview. Ctrl+F searches games and filenames.
+  A game shows its own icon after Reclip has recorded it once.
   Filter by game or recording date and toggle Favorites to narrow the list.
   Click the star or press Ctrl+D on a selected clip. F2 renames the MP4
   on disk. Reclip remembers the recording date, game and star locally.

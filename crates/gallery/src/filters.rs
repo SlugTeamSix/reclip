@@ -1,7 +1,7 @@
 //! Filter the scan already in memory. Games and actual recording days get
 //! virtual lists so a long history costs one screen of controls to display.
 use crate::{
-    ClipList, Gallery, Panel,
+    ClipList, Gallery, Library, Panel,
     collection::Date,
     sliders::Scrollbar,
     text_input::{InputEvent, TextInput},
@@ -66,7 +66,7 @@ impl Gallery {
         self.sidebar = ClipList::default();
         // Preserve the intersection with the previous viewport while the
         // reset scroll handle measures its first frame.
-        self.library = ClipList {
+        self.library = Library {
             rows: 0..self.library.rows.len().min(self.clips.len()),
             ..Default::default()
         };
@@ -225,14 +225,16 @@ impl Gallery {
     }
 
     pub(super) fn active_filters(&self, inset: f32, cx: &mut Context<Self>) -> Div {
-        let choice = |id, label: String| {
+        let choice = |id, picture: Option<gpui::AnyElement>, label: String| {
             control(id, format!("Remove {label} filter"))
                 .px(px(9.))
+                .gap(px(7.))
                 .h(px(28.))
                 .bg(rgb(PANEL))
                 .border_1()
                 .border_color(rgb(BORDER))
                 .hover(|s| s.bg(rgb(HOVER)))
+                .children(picture)
                 .child(div().min_w(px(0.)).max_w(px(245.)).truncate().child(label))
                 .child(icon(Icon::Close, 14.).text_color(rgb(MUTED)))
         };
@@ -243,15 +245,17 @@ impl Gallery {
             .pb(px(15.))
             .when_some(self.filter.game.clone(), |r, game| {
                 r.child(
-                    choice("clear-game", game).on_click(cx.listener(|app, _, _, cx| {
-                        app.filter.game = None;
-                        app.refilter(cx)
-                    })),
+                    choice("clear-game", Some(self.game_icon(&game, 15.)), game).on_click(
+                        cx.listener(|app, _, _, cx| {
+                            app.filter.game = None;
+                            app.refilter(cx)
+                        }),
+                    ),
                 )
             })
             .when(self.filter.date != Date::All, |r| {
                 r.child(
-                    choice("clear-date", self.filter.date.label()).on_click(cx.listener(
+                    choice("clear-date", None, self.filter.date.label()).on_click(cx.listener(
                         |app, _, _, cx| {
                             app.filter.date = Date::All;
                             app.refilter(cx)
@@ -300,8 +304,15 @@ impl Gallery {
             (Some(g.clone()), *n)
         };
         let label = game.clone().unwrap_or_else(|| "All games".into());
+        let picture = match &game {
+            Some(game) => self.game_icon(game, 18.),
+            None => icon(Icon::Grid, 18.)
+                .text_color(rgb(MUTED))
+                .into_any_element(),
+        };
         option(
             ("by-game", index),
+            Some(picture),
             label,
             Some(count),
             self.filter.game == game,
@@ -321,6 +332,7 @@ impl Gallery {
         };
         option(
             ("by-day", index),
+            None,
             date.label(),
             count,
             self.filter.date == date,
@@ -468,6 +480,7 @@ impl Gallery {
 
 fn option(
     id: (&'static str, usize),
+    picture: Option<gpui::AnyElement>,
     label: String,
     count: Option<usize>,
     selected: bool,
@@ -485,6 +498,7 @@ fn option(
         .pr(px(15.))
         .when(selected, |r| r.bg(rgb(TINT)))
         .when(!selected, |r| r.hover(|s| s.bg(rgb(HOVER))))
+        .children(picture)
         .child(div().flex_1().min_w(px(0.)).truncate().child(label))
         .when_some(count, |r, n| {
             r.child(muted(n.to_string()).text_size(px(12.)))

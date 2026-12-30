@@ -74,9 +74,13 @@ pub fn picture(frame: Frame) -> Option<Picture> {
     if bytes == 0 || bytes != frame.bgra.len() {
         return None;
     }
+    pixels(frame.width, frame.height, frame.bgra)
+}
+
+pub fn pixels(width: u32, height: u32, bgra: Vec<u8>) -> Option<Picture> {
     // GPUI expects BGRA pixels in image's nominal RGBA container. Keep the
     // decoder allocation and hand it directly to the renderer.
-    let pixels = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra)?;
+    let pixels = image::RgbaImage::from_raw(width, height, bgra)?;
     Some(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
 }
 
