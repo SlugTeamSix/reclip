@@ -1,0 +1,65 @@
+name: Game problem
+description: A game isn't detected, has the wrong name or records a black or frozen picture.
+title: "[Game] "
+labels: [game support]
+body:
+  - type: input
+    id: game
+    attributes:
+      label: Game
+      placeholder: Ready or Not
+    validations:
+      required: true
+  - type: input
+    id: exe
+    attributes:
+      label: Game .exe name
+      description: Start the game, then find it in Task Manager → Details.
+      placeholder: ReadyOrNotSteam-Win64-Shipping.exe
+    validations:
+      required: true
+  - type: dropdown
+    id: problem
+    attributes:
+      label: What goes wrong?
+      options:
+        - It isn't detected automatically
+        - It has the wrong name
+        - The recording is black or frozen
+        - Recording doesn't start or keeps stopping
+        - Game sound is missing
+        - Something else
+    validations:
+      required: true
+  - type: dropdown
+    id: manual
+    attributes:
+      label: Does Settings → Open windows → Record work?
+      options:
+        - "Yes"
+        - "No"
+        - I haven't tried it
+    validations:
+      required: true
+  - type: dropdown
+    id: display
+    attributes:
+      label: Display mode
+      options:
+        - Borderless
+        - Windowed
+        - Exclusive fullscreen
+        - Not sure
+  - type: input
+    id: version
+    attributes:
+      label: Reclip version
+      description: Shown beside Reclip in the title bar.
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else?
+      description: The store or launcher, anti-cheat, your graphics card or an error message.

@@ -445,7 +445,7 @@ impl Gallery {
         let feedback = self.snapshot.settings.save_feedback;
         let startup = self.snapshot.start_on_login;
         let choices = [
-            (SaveFeedback::Notification, "Notify"),
+            (SaveFeedback::Notification, "Overlay"),
             (SaveFeedback::Sound, "Sound"),
             (SaveFeedback::Both, "Both"),
             (SaveFeedback::Off, "Off"),
@@ -460,6 +460,12 @@ impl Gallery {
                 segment(("feedback", choice as usize), name, choice == feedback)
                     .h(px(if compact { 24. } else { 28. }))
                     .child(name)
+                    .tooltip(hint(match choice {
+                        SaveFeedback::Notification => "Show a Clip saved overlay over the game",
+                        SaveFeedback::Sound => "Play a short sound after saving",
+                        SaveFeedback::Both => "Show the overlay and play a sound",
+                        SaveFeedback::Off => "Only report errors",
+                    }))
                     .on_click(cx.listener(move |app, _, _, cx| {
                         app.send(Command::SetSaveFeedback(choice), cx)
                     }))

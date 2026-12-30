@@ -13,8 +13,18 @@ fn save(clip: Clip, folder: &Path, game: &str, when: DateTime<Local>) -> Result<
     save_with_mix(clip, folder, game, when, raw())
 }
 
-fn mux(clip: &Clip, stream: &mut (impl Write + Seek)) -> Result<()> {
+fn mux(clip: &Clip, stream: &mut (impl Write + Seek)) -> Result<u64> {
     mux_with_mix(clip, stream, raw())
+}
+
+#[test]
+fn save_notice_uses_the_video_interval_after_removing_decoder_history() {
+    let mut clip = timed_clip(60_000);
+    clip.sounds.clear();
+    for (lead_ms, expected) in [(0, 1_250), (301, 949)] {
+        clip.trim_lead_ms = lead_ms;
+        assert_eq!(mux(&clip, &mut Cursor::new(Vec::new())).unwrap(), expected);
+    }
 }
 
 impl Pcm<'_> {

@@ -16,6 +16,7 @@ use reclip_media::{
     export, optional_encoders, probe, thumbnails,
 };
 
+#[derive(Clone, Copy)]
 enum Audio {
     Absent,
     Silent,
@@ -86,6 +87,142 @@ fn fixture(dir: &Path, audio: Audio) -> Result<PathBuf> {
         .status()?;
     ensure!(status.success(), "Failed to generate MP4 fixture");
     Ok(path)
+}
+
+#[test]
+#[ignore = "needs FFmpeg with libx264 for fixture generation"]
+fn all_twelve_timeline_cells_seek_independently_between_keyframes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("Long GOP.mp4");
+    // Roughly 31 seconds at 58 fps with only one keyframe. Each twelfth
+    // of the clip is a distinct level of grey. A repeated tail would pass
+    // a check that merely compares the first two thumbnails.
+    let status = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "nullsrc=s=192x108:r=58,geq=lum='24+16*floor(12*N/1793)':cb=128:cr=128",
+            "-frames:v",
+            "1793",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "2",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "2000",
+            "-sc_threshold",
+            "0",
+            "-bf",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&path)
+        .status()?;
+    ensure!(status.success(), "Failed to generate timeline fixture");
+
+    let times: Vec<_> = (0..12).map(|i| 30_920 * (2 * i + 1) / 24).collect();
+    let frames = thumbnails(&path, &times, 176)?;
+    assert_eq!(frames.len(), 12);
+    for (index, frame) in frames.iter().enumerate() {
+        let center = ((frame.height / 2) * frame.width + frame.width / 2) as usize * 4;
+        let luma = frame.bgra[center + 1];
+        let expected = ((8 + 16 * index) * 255 / 219) as u8;
+        assert!(
+            luma.abs_diff(expected) <= 7,
+            "cell {index} at {} ms gave {luma}, expected about {expected}",
+            times[index]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs FFmpeg with libx264 and platform audio decoders"]
+fn waveform_respects_video_time_silence_no_audio_and_cancellation() -> Result<()> {
+    use reclip_media::{TrackMix, WAVEFORM_BINS, waveform};
+    use std::cell::Cell;
+
+    let dir = tempfile::tempdir()?;
+    for audio in [
+        Audio::Absent,
+        Audio::Silent,
+        Audio::TwoTracks,
+        Audio::Marker,
+    ] {
+        let path = fixture(dir.path(), audio)?;
+        let info = probe(&path)?;
+        let run = || waveform(&path, &info, TrackMix::default(), || false);
+        if matches!(audio, Audio::Absent) {
+            assert!(run()?.is_none());
+        } else {
+            let peaks = run()?.unwrap();
+            assert_eq!(peaks.len(), WAVEFORM_BINS);
+            // The unmarked multi-track clip has a silent first track,
+            // matching the existing trim/export behavior.
+            if matches!(audio, Audio::Silent | Audio::TwoTracks) {
+                assert!(peaks.iter().all(|&peak| peak == 0));
+            } else {
+                let first = peaks.iter().position(|&peak| peak > 10).unwrap();
+                let last = peaks.iter().rposition(|&peak| peak > 10).unwrap();
+                let ms = |i| i * info.duration_ms as usize / WAVEFORM_BINS;
+                assert!(ms(first).abs_diff(1000) < 45);
+                assert!(ms(last).abs_diff(1200) < 45);
+                let calls = Cell::new(0);
+                let result = waveform(&path, &info, TrackMix::default(), || {
+                    calls.set(calls.get() + 1);
+                    calls.get() >= 12
+                })?;
+                assert!(result.is_none() && calls.get() >= 12);
+            }
+        }
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs FFmpeg with libx264 and platform audio decoders"]
+fn waveform_uses_the_selected_tracks_and_never_substitutes_the_mix() -> Result<()> {
+    use reclip_media::{TrackMix, waveform};
+    let dir = tempfile::tempdir()?;
+    let path = three_track_fixture(dir.path())?;
+    let game_only = TrackMix { game: 100, mic: 0 };
+    assert!(waveform(&path, &probe(&path)?, game_only, || false).is_err());
+    append_audio_marker(&path)?;
+    let info = probe(&path)?;
+    let run = |mix| waveform(&path, &info, mix, || false).map(Option::unwrap);
+    let game = run(game_only)?;
+    let voice = run(TrackMix { game: 0, mic: 100 })?;
+    let mixed = run(TrackMix { game: 50, mic: 80 })?;
+    let peak = |values: &[u8], half: usize| {
+        let n = values.len() / 2;
+        *values[half * n + n / 8..half * n + n / 2]
+            .iter()
+            .max()
+            .unwrap()
+    };
+    assert!(peak(&game, 0) > 12 && peak(&game, 1) > 12);
+    assert_eq!(peak(&voice, 0), 0);
+    assert!(peak(&voice, 1) > 20);
+    assert!((peak(&mixed, 0) * 2).abs_diff(peak(&game, 0)) <= 3);
+    assert!(peak(&mixed, 1) > peak(&mixed, 0) + 5);
+    assert!(run(TrackMix { game: 0, mic: 0 })?.iter().all(|&p| p == 0));
+    assert!(run(TrackMix { game: 101, mic: 0 }).is_err());
+
+    // A user can replace a file between probing it and requesting a new
+    // balance. Losing the marker must not silently re-enable the mixed mic.
+    let mut bytes = fs::read(&path)?;
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&path, bytes)?;
+    assert!(run(game_only).is_err());
+    Ok(())
 }
 
 fn check_audio_sync(path: &Path) -> Result<()> {

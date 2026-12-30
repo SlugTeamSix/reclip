@@ -16,12 +16,14 @@ mod backend;
 mod export;
 mod player;
 mod split;
+mod waveform;
 
 pub use export::{
     Estimate, ExportControl, ExportOptions, ExportProgress, OptionalEncoders, Quality, export,
     optional_encoders, trim_replay,
 };
 pub use player::{Player, Snapshot};
+pub use waveform::{WAVEFORM_BINS, waveform};
 
 /// Balance of the two isolated tracks, as percentages of their recorded level.
 /// At unity, use the recorder's pre-mixed track including its peak limiter.
@@ -153,14 +155,44 @@ fn open_expected(path: &Path, codec: Option<export::Codec>) -> Result<(Info, bac
     Ok((info, source))
 }
 
+/// Reuse one open clip while decoding independent timeline cells. Keep this
+/// reader on the worker thread and drop it when the editor switches clips.
+pub struct ThumbnailReader {
+    decoder: backend::ThumbnailSource,
+    info: Info,
+    size: (u32, u32),
+}
+
+impl ThumbnailReader {
+    pub fn open(path: &Path, max_width: u32) -> Result<Self> {
+        let (info, source) = open(path)?;
+        let size = info.preview_size(max_width);
+        Ok(Self {
+            decoder: backend::ThumbnailSource::new(source)?,
+            info,
+            size,
+        })
+    }
+
+    /// Decode the nearest video frame, even between keyframes.
+    pub fn frame(&self, ms: u64) -> Result<Frame> {
+        self.decoder.read(
+            ms.min(self.info.duration_ms - 1),
+            self.size,
+            &self.info,
+            false,
+        )
+    }
+}
+
 /// Read metadata and one inexpensive preview image for a gallery card.
 pub fn card(path: &Path, max_width: u32) -> Result<(Info, Frame)> {
-    let (info, source) = open(path)?;
-    let size = info.preview_size(max_width);
-    let frame = backend::thumbnails(&source, &[info.duration_ms / 4], size, &info, true)?
-        .pop()
-        .context("Can't decode the preview image")?;
-    Ok((info, frame))
+    let reader = ThumbnailReader::open(path, max_width)?;
+    let frame =
+        reader
+            .decoder
+            .read(reader.info.duration_ms / 4, reader.size, &reader.info, true)?;
+    Ok((reader.info, frame))
 }
 
 /// Decode timeline previews in the order requested. Out-of-range positions are
@@ -169,16 +201,6 @@ pub fn thumbnails(path: &Path, times_ms: &[u64], max_width: u32) -> Result<Vec<F
     if times_ms.is_empty() {
         return Ok(Vec::new());
     }
-    let (info, source) = open(path)?;
-    let size = info.preview_size(max_width);
-    let times = times_ms
-        .iter()
-        .map(|&t| t.min(info.duration_ms - 1))
-        .collect::<Vec<_>>();
-    let frames = backend::thumbnails(&source, &times, size, &info, false)?;
-    ensure!(
-        frames.len() == times.len(),
-        "Some thumbnails could not be decoded"
-    );
-    Ok(frames)
+    let reader = ThumbnailReader::open(path, max_width)?;
+    times_ms.iter().map(|&ms| reader.frame(ms)).collect()
 }

@@ -31,7 +31,7 @@ impl Gallery {
             State::Idle => (MUTED, "Choose a window".into()),
             State::Error { .. } => (ALERT, "Recorder error".into()),
             State::Starting { game } => (ACCENT, format!("Starting {game}")),
-            State::Recording { game, .. } if snapshot.buffered_ms == 0 => {
+            State::Recording { game, .. } if snapshot.buffered_ms == 0 || snapshot.held => {
                 (ALERT, format!("Waiting for frames · {game}"))
             }
             State::Recording { game, .. } => {
@@ -60,7 +60,7 @@ impl Gallery {
         }
     }
 
-    fn preview(&self, editor: &Editor, cx: &mut Context<Self>) -> Div {
+    pub(super) fn preview(&self, editor: &Editor, cx: &mut Context<Self>) -> Div {
         let mut screen = column()
             .relative()
             .flex_1()
@@ -69,9 +69,13 @@ impl Gallery {
             .items_center()
             .justify_center()
             .overflow_hidden()
-            .bg(rgb(0x050505));
+            .bg(rgb(if self.fullscreen.is_some() {
+                0
+            } else {
+                0x050505
+            }));
         if let Some(info) = &editor.info {
-            screen = screen.child(editor.measure_preview(info, cx));
+            screen = screen.child(editor.measure_preview(info, self.fullscreen.is_some(), cx));
         }
         if let Some(reason) = &editor.error {
             screen = screen.child(
@@ -104,7 +108,20 @@ impl Gallery {
                         .absolute()
                         .inset_0()
                         .cursor_pointer()
-                        .on_click(cx.listener(|app, _, _, cx| app.edit(Edit::Play, cx))),
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|app, event: &gpui::MouseDownEvent, _, cx| {
+                                if event.click_count == 2
+                                    && let Some(e) = &mut app.editor
+                                {
+                                    // Restore as soon as the second press is known,
+                                    // even if the button stays down for a while.
+                                    e.restore_video_click();
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .on_click(cx.listener(Self::video_click)),
                 );
         } else {
             screen = screen.child(muted("Opening clip…"));
@@ -152,6 +169,13 @@ impl Gallery {
                 "Clips folder unavailable",
                 self.library_error.clone().unwrap_or_default(),
                 "Change folder",
+            )
+        } else if self.snapshot.held && self.can_save() {
+            (
+                "Last replay ready",
+                "Capture has stopped. You can still save the last footage until new footage replaces it."
+                    .into(),
+                "Save replay",
             )
         } else if let State::Error { .. } = &self.snapshot.state {
             (
@@ -384,10 +408,23 @@ impl Gallery {
 
     // Register release on the permanent root. A fast click can finish before
     // GPUI has painted the drag overlay, particularly on a busy GPU.
-    fn finish_drag(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn finish_drag(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.button == MouseButton::Left && self.drag.is_some() {
+            let resume = matches!(
+                self.drag,
+                Some(crate::sliders::Drag::Slider { resume: true, .. })
+            );
             self.drag_to(event.position, cx);
             self.release(cx);
+            if resume
+                && window.is_visible()
+                && self
+                    .editor
+                    .as_ref()
+                    .is_some_and(|e| !e.playing && !e.trim.restart_on_play())
+            {
+                self.edit(Edit::Play, cx);
+            }
             cx.stop_propagation();
         }
     }
@@ -441,6 +478,11 @@ impl Gallery {
                 .iter()
                 .any(|field| field.read(cx).focused(window))
         {
+            return;
+        }
+        if self.fullscreen_key(event, window, cx) || (event.is_held && key == "escape") {
+            window.prevent_default();
+            cx.stop_propagation();
             return;
         }
         let arrows = self.panel == Some(Panel::Export) && matches!(key, "up" | "down");
@@ -542,9 +584,11 @@ impl Gallery {
 impl Render for Gallery {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.clear_outside_hover(window, cx);
+        self.sync_fullscreen(window, cx);
+        let watching = self.fullscreen.is_some();
         let viewport = window.viewport_size();
         let width = f32::from(viewport.width);
-        let sidebar = if self.editor.is_some() && width >= 948. {
+        let sidebar = if !watching && self.editor.is_some() && width >= 948. {
             (width * 0.235).clamp(265., 318.)
         } else {
             0.
@@ -555,18 +599,22 @@ impl Render for Gallery {
             self.request_previews(cx);
         }
         let mut content = column().relative().flex_1().min_h(px(0.));
-        if let Some(message) = self.warning()
-            && (self.library_error.is_none() || !self.clips.files.is_empty())
-        {
-            content = content.child(self.banner(message, cx));
-        } else if let Some(release) = self.snapshot.update_reminder() {
-            content = content.child(self.update_banner(release, cx));
+        if watching && let Some(editor) = &self.editor {
+            content = content.child(self.fullscreen_view(editor, cx));
+        } else {
+            if let Some(message) = self.warning()
+                && (self.library_error.is_none() || !self.clips.files.is_empty())
+            {
+                content = content.child(self.banner(message, cx));
+            } else if let Some(release) = self.snapshot.update_reminder() {
+                content = content.child(self.update_banner(release, cx));
+            }
+            content = match &self.editor {
+                Some(editor) => content.child(self.clips_view(editor, sidebar, compact, cx)),
+                None if self.clips.files.is_empty() => content.child(self.empty(compact, cx)),
+                None => content.child(self.collection(width, cx)),
+            };
         }
-        content = match &self.editor {
-            Some(editor) => content.child(self.clips_view(editor, sidebar, compact, cx)),
-            None if self.clips.files.is_empty() => content.child(self.empty(compact, cx)),
-            None => content.child(self.collection(width, cx)),
-        };
         // Keep the active job reachable even if a rescan, a folder change
         // or a preview error removes the timeline.
         if let Some(task) = &self.exporting
@@ -598,7 +646,9 @@ impl Render for Gallery {
             .on_key_down(cx.listener(Self::frame_keys))
             .capture_any_mouse_up(cx.listener(Self::finish_drag))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::finish_drag))
-            .child(self.header(sidebar, width, window, cx))
+            .when(!watching, |root| {
+                root.child(self.header(sidebar, width, window, cx))
+            })
             .child(content.when_some(self.panel, |r, panel| {
                 r.child(self.panel_view(panel, f32::from(viewport.height) - titlebar::HEIGHT, cx))
             }))

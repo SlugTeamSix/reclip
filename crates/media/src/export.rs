@@ -531,14 +531,9 @@ impl ExportControl {
                     if codec.is_some() {
                         // A registered decoder can still reject this encoder's profile.
                         // Use the same MediaClip as the metadata check on Windows.
-                        backend::thumbnails(
-                            &source,
-                            &[0],
-                            rendered.preview_size(96),
-                            &rendered,
-                            true,
-                        )
-                        .context("Can't decode the exported video")?;
+                        backend::ThumbnailSource::new(source)?
+                            .read(0, rendered.preview_size(96), &rendered, true)
+                            .context("Can't decode the exported video")?;
                     }
                     Ok(output)
                 });

@@ -30,7 +30,6 @@ use windows::{
     Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
     core::{HSTRING, h},
 };
-use windows_collections::IIterable;
 use windows_future::{AsyncOperationProgressHandler, AsyncOperationWithProgressCompletedHandler};
 
 use super::{
@@ -181,43 +180,34 @@ fn thumbnail(
     decode_image(&image)
 }
 
-pub(super) fn thumbnails(
-    source: &Source,
-    times: &[u64],
-    (width, height): (u32, u32),
-    _info: &Info,
-    keyframe: bool,
-) -> Result<Vec<Frame>> {
-    let composition = MediaComposition::new()?;
-    composition.Clips()?.Append(&source.clip)?;
+// GetThumbnailsAsync can repeat a single frame across the rest of an
+// otherwise valid strip (microsoft/WindowsAppSDK#5049). Keep one composition,
+// but request and decode each precise timestamp independently.
+pub(super) struct ThumbnailSource {
+    composition: MediaComposition,
+    // The composition must be released before this source's WinRT apartment.
+    _source: Source,
+}
 
-    if let [ms] = times {
-        return Ok(vec![thumbnail(
-            &composition,
-            *ms,
-            (width, height),
-            keyframe,
-        )?]);
+impl ThumbnailSource {
+    pub(super) fn new(source: Source) -> Result<Self> {
+        let composition = MediaComposition::new()?;
+        composition.Clips()?.Append(&source.clip)?;
+        Ok(Self {
+            composition,
+            _source: source,
+        })
     }
 
-    // Request the entire filmstrip from a single decoder session.
-    let offsets: IIterable<TimeSpan> = times
-        .iter()
-        .copied()
-        .map(timespan)
-        .collect::<Vec<_>>()
-        .into();
-    let streams = composition
-        .GetThumbnailsAsync(
-            &offsets,
-            width as i32,
-            height as i32,
-            VideoFramePrecision::NearestFrame,
-        )?
-        .join()?;
-    (0..streams.Size()?)
-        .map(|i| decode_image(&streams.GetAt(i)?))
-        .collect()
+    pub(super) fn read(
+        &self,
+        ms: u64,
+        size: (u32, u32),
+        _info: &Info,
+        keyframe: bool,
+    ) -> Result<Frame> {
+        thumbnail(&self.composition, ms, size, keyframe)
+    }
 }
 
 pub(super) fn available(codec: Codec) -> Result<()> {
@@ -437,7 +427,9 @@ pub(super) fn render(
 }
 
 mod preview;
+mod waveform;
 pub(super) use preview::play;
+pub(super) use waveform::AudioReader;
 
 #[cfg(test)]
 mod tests {

@@ -6,7 +6,10 @@ use std::{
 };
 
 use gpui::{Context, CursorStyle, Div, Role, Window, div, prelude::*, px, rgb, rgba};
-use reclip_core::library::{self, Clip};
+use reclip_core::{
+    Command,
+    library::{Clip, DeleteTarget, catalog::Store},
+};
 
 use crate::{Gallery, Panel, theme::*, timeline::file_size};
 
@@ -22,10 +25,14 @@ pub struct Deletion {
     _preflight: gpui::Task<()>,
 }
 
+struct Deleted {
+    metadata_failed: bool,
+}
+
 enum Phase {
     Checking,
-    Ready(library::RecycleTarget),
-    Moving,
+    Ready(DeleteTarget),
+    Deleting,
     Failed(String),
 }
 
@@ -33,7 +40,7 @@ impl Gallery {
     pub fn deleting(&self) -> bool {
         self.deletion
             .as_ref()
-            .is_some_and(|d| matches!(d.phase, Phase::Moving))
+            .is_some_and(|d| matches!(d.phase, Phase::Deleting))
     }
 
     pub fn delete_button(&self, clip: &Clip, library: bool, cx: &mut Context<Self>) -> Button {
@@ -52,9 +59,9 @@ impl Gallery {
         small(
             id,
             if library {
-                "Delete clip"
+                "Permanently delete clip"
             } else {
-                "Delete clip (Delete)"
+                "Permanently delete clip (Delete)"
             },
             Icon::Trash,
         )
@@ -79,7 +86,7 @@ impl Gallery {
         let target = clip.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { library::RecycleTarget::prepare(target, folder) });
+            .spawn(async move { DeleteTarget::prepare(target, folder) });
         // Dropping the dialog cancels this listener, so a late result cannot
         // enable confirmation for a different clip.
         let preflight = cx.spawn(async move |view, cx| {
@@ -106,7 +113,7 @@ impl Gallery {
         let Some(request) = &self.deletion else {
             return div();
         };
-        let busy = matches!(request.phase, Phase::Moving);
+        let busy = matches!(request.phase, Phase::Deleting);
         let failed = matches!(request.phase, Phase::Failed(_));
         let clip = &request.clip;
         let filename = clip
@@ -115,18 +122,18 @@ impl Gallery {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let target = format!("Move to {BIN}");
+        let target = "Delete permanently";
         let (title_text, description) = match &request.phase {
             Phase::Failed(reason) => ("Couldn’t delete clip", reason.clone()),
-            Phase::Moving if self.close_when_idle => (
+            Phase::Deleting if self.close_when_idle => (
                 "Deleting clip…",
-                "Reclip will close when the move finishes.".to_owned(),
+                "Reclip will close when deletion finishes.".to_owned(),
             ),
-            Phase::Moving => ("Deleting clip…", format!("Moving the file to the {BIN}…")),
+            Phase::Deleting => ("Deleting clip…", "Permanently deleting the MP4…".to_owned()),
             Phase::Checking | Phase::Ready(_) => (
-                "Delete clip?",
+                "Permanently delete clip?",
                 format!(
-                    "The entire MP4 will move to the {BIN}, including footage outside the trim. You can restore it there."
+                    "This deletes the entire MP4, including footage outside the trim. It skips the {BIN} and can’t be undone."
                 ),
             ),
         };
@@ -151,7 +158,7 @@ impl Gallery {
                     .track_focus(&self.panel_focus)
                     .tab_group()
                     .role(Role::AlertDialog)
-                    .aria_label("Delete clip")
+                    .aria_label("Permanently delete clip")
                     .occlude()
                     .w(px(438.))
                     .p(px(22.))
@@ -200,7 +207,7 @@ impl Gallery {
                                 )
                                 .child(match request.phase {
                                     Phase::Failed(_) => {
-                                        action("open-recovery-folder", "Open clips folder", false)
+                                        action("open-clips-folder", "Open clips folder", false)
                                             .child("Open clips folder")
                                             .on_click(cx.listener(|app, _, _, cx| {
                                                 app.open_folder(None, cx)
@@ -212,7 +219,7 @@ impl Gallery {
                                             .tab_stop(false)
                                             .child("Checking file…")
                                     }
-                                    _ => control("recycle-clip", target.clone())
+                                    _ => control("delete-permanently", target)
                                         .h(px(32.))
                                         .px(px(12.))
                                         .bg(rgb(0x372525))
@@ -249,10 +256,9 @@ impl Gallery {
             );
             return;
         }
-        let Phase::Ready(target) = std::mem::replace(&mut request.phase, Phase::Moving) else {
+        let Phase::Ready(target) = std::mem::replace(&mut request.phase, Phase::Deleting) else {
             unreachable!()
         };
-        let owner = crate::titlebar::native_handle(window);
         let player = self
             .editor
             .as_mut()
@@ -260,13 +266,19 @@ impl Gallery {
             .map(|e| e.stop_preview());
         self.request_previews(cx);
         let thumbnail = self.previews.wait_for_clip(&clip);
+        let waveform = self.waveforms.closing(&clip);
         let hover = self.hover.closing();
         let (send, receive) = async_channel::bounded(1);
         let worker = thread::Builder::new()
-            .name("recycle-clip".into())
+            .name("delete-clip".into())
             .spawn(move || {
-                let result = wait_for_release([player, thumbnail, hover])
-                    .and_then(|()| target.recycle(owner));
+                let result = wait_for_release([player, thumbnail, waveform, hover])
+                    .and_then(|()| target.delete_permanently())
+                    .map(|()| Deleted {
+                        metadata_failed: Store::for_folder(&folder)
+                            .and_then(|store| store.deleted(&clip))
+                            .is_err(),
+                    });
                 let _ = send.try_send(result);
             });
         if let Err(err) = worker {
@@ -287,16 +299,24 @@ impl Gallery {
 
     fn finish_delete(
         &mut self,
-        result: io::Result<()>,
+        result: io::Result<Deleted>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(mut request) = self.deletion.take() else {
             return;
         };
+        if result.is_ok() {
+            if self.snapshot.saved.as_ref() == Some(&request.clip.path) {
+                self.snapshot.saved = None;
+            }
+            if self.connected {
+                self.send(Command::ClipDeleted(request.clip.path.clone()), cx);
+            }
+        }
         if self.close_when_idle && (result.is_ok() || !self.connected) {
             if let Err(error) = result {
-                crate::report(&format!("Could not move the clip to the {BIN}.\n\n{error}"));
+                crate::report(&format!("Could not delete the clip.\n\n{error}"));
             }
             cx.quit();
             return;
@@ -304,23 +324,34 @@ impl Gallery {
         self.close_when_idle = false;
         let current = self.editor.as_ref().is_some_and(|e| e.clip == request.clip);
         match result {
-            Ok(()) => {
+            Ok(deleted) => {
                 if self.clips.contains(&request.clip) {
                     self.clips
                         .replace(&request.clip, None, &self.filter, self.browse.oldest_first);
+                    self.previews.retain_clips(&self.clips.files, cx);
+                    self.waveforms.retain_clips(&self.clips.files);
                     self.browse.cursor = None;
                     self.drafts.retain(|(clip, _)| *clip != request.clip);
                     if current {
                         self.select(None, cx);
                     }
                 }
-                self.show(format!("Clip moved to the {BIN}"), None, false, cx);
+                if deleted.metadata_failed {
+                    self.show(
+                        "Clip permanently deleted. Reclip couldn’t clear its library entry.",
+                        None,
+                        true,
+                        cx,
+                    );
+                } else {
+                    self.show("Clip permanently deleted", None, false, cx);
+                }
             }
             Err(err) => {
                 if let Some(editor) = self.editor.as_mut().filter(|_| current) {
                     editor.reopen(self.volume, self.muted, cx);
                 }
-                // Recovery information must remain visible until dismissed.
+                // Keep the failure visible until dismissed.
                 request.phase = Phase::Failed(err.to_string());
                 self.deletion = Some(request);
                 self.request_previews(cx);
@@ -336,13 +367,13 @@ impl Gallery {
     pub fn deletion_target(&self) -> Option<&Clip> {
         self.deletion
             .as_ref()
-            .filter(|d| matches!(d.phase, Phase::Moving))
+            .filter(|d| matches!(d.phase, Phase::Deleting))
             .map(|d| &d.clip)
     }
 }
 
 pub(super) fn wait_for_release(
-    readers: [Option<async_channel::Receiver<()>>; 3],
+    readers: [Option<async_channel::Receiver<()>>; 4],
 ) -> io::Result<()> {
     let started = Instant::now();
     while readers.iter().flatten().any(|r| !r.is_closed()) {

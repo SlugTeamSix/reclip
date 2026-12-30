@@ -11,19 +11,19 @@ use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{DateTime, Local};
 use reclip_core::{
     BorderStatus, Command, GameWindow, MAX_SECONDS, MIN_SECONDS, MicStatus, Settings, Snapshot,
-    State, library,
+    State, library, log,
 };
 
 use reclip_video::{BorderAccess, CaptureBorder};
 
 use crate::{
-    Input,
+    Input, SavedClip,
     audio_panel::AudioPanel,
     config::{self, Preferences},
     gallery::Gallery,
     mux,
     platform::{self, Tray},
-    replay::Clip,
+    replay::{Clip, Replay},
     selection::{self, Desktop},
     session::Session,
     updates::Checker,
@@ -54,10 +54,21 @@ pub const MAX_PENDING_SAVES: usize = 2;
 
 struct Save {
     clip: Clip,
+    kept: Option<u64>,
+    source: (u64, u32),
     mix: reclip_core::RecordingMix,
     folder: PathBuf,
     game: String,
     when: DateTime<Local>,
+}
+
+/// Footage from a capture that ended before anyone saved it. It stays available
+/// until new footage arrives, it has been saved, or the user pauses.
+struct Kept {
+    id: u64,
+    window: GameWindow,
+    replay: Replay,
+    saving: bool,
 }
 
 struct Retry {
@@ -129,6 +140,7 @@ struct Controller {
     next_id: u64,
     session: Option<Session>,
     stopping: Option<Session>,
+    kept: Option<Kept>,
     retry: Option<Retry>,
     audio_issue: Option<String>,
     settings_issue: Option<String>,
@@ -137,6 +149,7 @@ struct Controller {
     muted_checks: Option<std::os::windows::io::OwnedHandle>,
     notice_until: Instant,
     background_alert: Option<String>,
+    logged: (String, Option<String>),
     saves: usize,
     releases: Checker,
 }
@@ -162,6 +175,17 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
     if let Err(error) = config::check_folder(&pref.settings.folder) {
         settings_issue = Some(error.to_string());
     }
+    let settings = &pref.settings;
+    log::write(format_args!(
+        "Reclip {} started. {:?}, {} s, audio {:?}, mic {}{}",
+        reclip_core::VERSION,
+        settings.quality,
+        settings.buffer_seconds,
+        settings.audio,
+        if settings.mic_enabled() { "on" } else { "off" },
+        if pref.paused { ", paused" } else { "" },
+    ));
+    crate::leftovers::start(&settings.folder);
     let (writer, requests) = mpsc::sync_channel::<Save>(MAX_PENDING_SAVES);
     let sender = tx.clone();
     let worker = thread::Builder::new()
@@ -178,7 +202,7 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
                 let saved = match result {
                     Ok(saved) => saved,
                     Err(error) => {
-                        let _ = sender.send(Input::Saved(Err(error)));
+                        let _ = sender.send(Input::Saved(job.kept, Err(error)));
                         continue;
                     }
                 };
@@ -196,7 +220,14 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
                         ))
                     })
                 });
-                let _ = sender.send(Input::Saved(Ok(saved.path)));
+                let _ = sender.send(Input::Saved(
+                    job.kept,
+                    Ok(SavedClip {
+                        path: saved.path,
+                        source: job.source,
+                        duration_ms: saved.duration_ms,
+                    }),
+                ));
                 if !matches!(indexed, Ok(false)) {
                     let _ = sender.send(Input::Indexed(job.folder, indexed));
                 }
@@ -234,12 +265,14 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
         next_id: 0,
         session: None,
         stopping: None,
+        kept: None,
         retry: None,
         audio_issue: None,
         settings_issue,
         write_issue: None,
         notice_until: Instant::now(),
         background_alert: None,
+        logged: Default::default(),
         saves: 0,
     };
     if !background {
@@ -293,6 +326,7 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
         app.publish();
     }
 
+    log::write("Quitting");
     // Stop before the next recycle. The active one must finish its recovery checks.
     app.storage.pause();
     app.audio.stop_test(&mut app.state);
@@ -311,7 +345,8 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
     drop(app.writer);
     let _ = worker.join();
     for input in rx.try_iter() {
-        if let Input::Saved(Err(error)) = input {
+        if let Input::Saved(_, Err(error)) = input {
+            log::write(format_args!("Could not save a pending clip: {error:#}"));
             platform::show_error(&format!("Could not save a pending clip: {error:#}"));
         }
     }
@@ -417,12 +452,47 @@ impl Controller {
     }
 
     fn notice(&mut self, message: String, warning: bool) {
+        if warning {
+            log::write(&message);
+        }
         if self.gallery.is_none() || warning {
             self.tray.notify(&message, warning);
         }
         self.state.notice_is_error = warning;
         self.state.notice = Some(message);
         self.notice_until = Instant::now() + Duration::from_secs(5);
+    }
+
+    /// Log a change of state or warning once, not on every refresh.
+    fn record_status(&mut self) {
+        let state = match &self.state.state {
+            State::Paused => "Paused".into(),
+            State::Idle => "Idle".into(),
+            State::Suspended { game } => format!("Minimized: {game}"),
+            State::Starting { game } => format!("Starting: {game}"),
+            State::Recording {
+                game,
+                encoder,
+                hardware,
+                width,
+                height,
+                fps,
+            } => format!(
+                "Recording: {game}, {width}x{height} at {fps} fps, {encoder} ({})",
+                if *hardware { "hardware" } else { "software" }
+            ),
+            State::Error { message } => format!("Error: {message}"),
+        };
+        if self.logged.0 != state {
+            log::write(&state);
+            self.logged.0 = state;
+        }
+        if self.logged.1 != self.state.warning {
+            if let Some(warning) = &self.state.warning {
+                log::write(format_args!("Warning: {warning}"));
+            }
+            self.logged.1.clone_from(&self.state.warning);
+        }
     }
 
     fn publish(&mut self) {
@@ -433,16 +503,23 @@ impl Controller {
         self.state.manual = self.manual.is_some();
         self.state.saving = self.saves > 0;
         self.state.save_queued = self.saves >= MAX_PENDING_SAVES;
-        let (buffered_ms, stale) = self.session.as_ref().map_or((0, false), |session| {
-            let mut replay = session.replay.lock();
-            let expired = replay.take_stale();
-            let status = (replay.buffered_ms(), replay.stale());
-            drop(replay);
-            // Free the old packets without holding up the capture threads.
-            drop(expired);
-            status
-        });
+        let (mut buffered_ms, live, stale) =
+            self.session.as_ref().map_or((0, false, false), |session| {
+                let mut replay = session.replay.lock();
+                let replaced = replay.take_replaced();
+                let status = (replay.buffered_ms(), replay.live(), replay.stale());
+                drop(replay);
+                // Free the old packets without holding up the capture threads.
+                drop(replaced);
+                status
+            });
+        if buffered_ms > 0 {
+            self.kept = None;
+        } else if let Some(kept) = self.kept.as_ref().filter(|kept| !kept.saving) {
+            buffered_ms = kept.replay.buffered_ms();
+        }
         self.state.buffered_ms = displayed_buffer(buffered_ms);
+        self.state.held = buffered_ms > 0 && !live;
         self.state.hotkey_registered = self.tray.publish(
             &self.state,
             self.saves,
@@ -458,9 +535,15 @@ impl Controller {
             .write_issue
             .clone()
             .or_else(|| self.settings_issue.clone())
-            .or_else(|| stale.then(|| "Waiting for fresh frames from the game window.".into()))
+            .or_else(|| {
+                stale.then(|| {
+                    "Waiting for fresh frames from the game window. You can still save the last replay."
+                        .into()
+                })
+            })
             .or_else(|| self.audio_issue.clone())
             .or_else(|| hotkey_issue.clone());
+        self.record_status();
         // Once per failure transition, including when the key is already owned
         // by another application. Do not repeat on each automatic retry.
         if self.gallery.is_none() {
@@ -634,14 +717,35 @@ impl Controller {
                 }
                 result.context("Automatic cleanup stopped")?;
             }
-            Input::Saved(result) => {
+            Input::Saved(kept, result) => {
                 self.saves = self.saves.saturating_sub(1);
-                let path = result.context("Could not save replay")?;
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                if self.state.settings.save_feedback.sound() {
+                // Footage that is safely on disk needs no more memory or key.
+                // After a failed write the user can try again.
+                if let Some(old) = &mut self.kept
+                    && kept == Some(old.id)
+                {
+                    old.saving = false;
+                    if result.is_ok() {
+                        self.kept = None;
+                    }
+                }
+                let saved = result.context("Could not save replay")?;
+                log::write(format_args!("Saved a {} ms replay", saved.duration_ms));
+                let feedback = self.state.settings.save_feedback;
+                if feedback.sound() {
                     platform::save_sound();
                 }
-                if self.state.settings.save_feedback.notification() {
+                let path = saved.path;
+                // A minimized gallery cannot display its toast. When it's
+                // foreground, keep the existing interactive Show in folder action.
+                if feedback.notification()
+                    && !self.tray.overlay(
+                        saved.source,
+                        saved.duration_ms,
+                        self.gallery.as_ref().map(Gallery::pid),
+                    )
+                {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
                     self.notice(format!("Saved {name}"), false);
                 }
                 if path.parent() == Some(self.state.settings.folder.as_path()) {
@@ -666,26 +770,41 @@ impl Controller {
             self.saves < MAX_PENDING_SAVES,
             "Two clips are already saving. Please try again."
         );
-        let session = self
+        let current = self
             .session
             .as_ref()
-            .context("Choose a game window to start recording")?;
-        let clip = session
-            .replay
-            .lock()
-            .snapshot()
-            .context("Waiting for fresh game frames")?;
+            .and_then(|s| Some((s.replay.lock().snapshot()?, None, &s.window)));
+        let (clip, kept, window) = match (current, &self.kept) {
+            (Some(live), _) => live,
+            (None, Some(old)) if !old.saving => {
+                let clip = old.replay.snapshot().context("The replay is empty")?;
+                (clip, Some(old.id), &old.window)
+            }
+            (None, Some(_)) => anyhow::bail!("This replay is already saving"),
+            (None, None) if self.session.is_some() => {
+                anyhow::bail!("Waiting for fresh game frames")
+            }
+            (None, None) => anyhow::bail!("Choose a game window to start recording"),
+        };
         let job = Save {
             clip,
+            kept,
+            // The player can switch windows while this job is queued.
+            source: (window.hwnd, window.pid),
             mix: self.state.settings.mix,
             folder: self.state.settings.folder.clone(),
-            game: selection::label(&session.window),
+            game: selection::label(window),
             when: Local::now(),
         };
         self.writer
             .try_send(job)
             .map_err(|_| anyhow!("The MP4 writer is unavailable"))?;
         self.saves += 1;
+        if kept.is_some()
+            && let Some(old) = &mut self.kept
+        {
+            old.saving = true;
+        }
         Ok(())
     }
 
@@ -760,6 +879,7 @@ impl Controller {
                 // window for this session. Resume revalidates its HWND, PID and exe.
                 self.paused = true;
                 self.stop_session();
+                self.kept = None;
             }
             Command::Resume => {
                 self.paused = false;
@@ -860,9 +980,18 @@ impl Controller {
                 if let Some(s) = &self.session {
                     s.replay.lock().resize(settings.buffer_seconds);
                 }
+                if let Some(old) = &mut self.kept {
+                    old.replay.resize(settings.buffer_seconds);
+                }
             }
             Command::StorageChanged => {
                 self.storage.request(&settings.folder);
+                return Ok(());
+            }
+            Command::ClipDeleted(path) => {
+                if self.state.saved.as_ref() == Some(&path) {
+                    self.state.saved = None;
+                }
                 return Ok(());
             }
             Command::ClipRenamed { old, new } => {
@@ -926,6 +1055,16 @@ impl Controller {
         if !in_place {
             self.tick();
         }
+        // Earlier footage follows the same privacy rules as a live replay.
+        // Check after the tick, which can end a session and keep its footage.
+        let settings = &self.state.settings;
+        if old.audio != settings.audio {
+            self.kept = None;
+        } else if let Some(kept) = &mut self.kept
+            && (!settings.mic_enabled() || old.microphone_device != settings.microphone_device)
+        {
+            kept.replay.clear_mic();
+        }
         Ok(())
     }
 
@@ -946,6 +1085,17 @@ impl Controller {
         }
         if let Some(mut session) = self.session.take() {
             session.cancel();
+            // A capture that never produced a picture leaves the previous
+            // footage alone.
+            let footage = session.replay.lock().detach();
+            if let Some(replay) = footage {
+                self.kept = Some(Kept {
+                    id: session.id,
+                    window: session.window.clone(),
+                    replay,
+                    saving: false,
+                });
+            }
             self.stopping = Some(session);
         }
         self.audio_issue = None;
@@ -1075,6 +1225,202 @@ mod tests {
         let before = full.clone();
         assert!(add_missing_games(&mut full).is_err());
         assert_eq!(full, before);
+    }
+
+    /// The other half of the live test below. It needs a window in another
+    /// process, painted until its parent creates the freeze file.
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "helper process for interrupted_footage_stays_savable"]
+    fn capture_target() {
+        let Some(freeze) = std::env::var_os("RECLIP_TEST_FREEZE") else {
+            return;
+        };
+        let window = crate::check::CheckWindow::open(false).unwrap();
+        println!("hwnd={}", window.0 as u64);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(60) {
+            if !std::path::Path::new(&freeze).exists() && !window.pump(start.elapsed()) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "captures a temporary window with the real encoder and tray. Quit Reclip and free F8 first"]
+    fn interrupted_footage_stays_savable() {
+        use std::io::{BufRead, BufReader};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SW_MINIMIZE, SW_RESTORE, ShowWindowAsync,
+        };
+
+        struct Child(std::process::Child);
+        impl Drop for Child {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let freeze = temp.path().join("freeze");
+        let exe = std::env::current_exe().unwrap();
+        let mut child = Child(
+            std::process::Command::new(&exe)
+                .args(["--exact", "controller::tests::capture_target"])
+                .args(["--ignored", "--nocapture"])
+                .env("RECLIP_TEST_FREEZE", &freeze)
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let hwnd: u64 = BufReader::new(child.0.stdout.take().unwrap())
+            .lines()
+            .find_map(|line| line.unwrap().split_once("hwnd=")?.1.trim().parse().ok())
+            .unwrap();
+        let window = GameWindow {
+            hwnd,
+            pid: child.0.id(),
+            title: "Target".into(),
+            exe: exe.file_name().unwrap().to_string_lossy().into_owned(),
+        };
+
+        let (tx, rx) = mpsc::channel();
+        let (writer, jobs) = mpsc::sync_channel(MAX_PENDING_SAVES);
+        let path = temp.path().join("settings.json");
+        let tray = Tray::start(tx.clone(), false, true).unwrap().unwrap();
+        let mut app = Controller {
+            tx,
+            writer,
+            tray,
+            gallery: None,
+            audio: AudioPanel::default(),
+            storage: Default::default(),
+            watch_windows: false,
+            sent: None,
+            releases: Checker::load(&path),
+            config_path: path,
+            muted_checks: None,
+            state: Snapshot {
+                settings: Settings {
+                    folder: temp.path().to_owned(),
+                    auto: false,
+                    audio: reclip_core::Audio::Off,
+                    update_reminders: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            border: CaptureBorder::default(),
+            paused: false,
+            manual: Some(window),
+            desktop: Desktop::default(),
+            last_scan: Instant::now(),
+            next_id: 0,
+            session: None,
+            stopping: None,
+            kept: None,
+            retry: None,
+            audio_issue: None,
+            settings_issue: None,
+            write_issue: None,
+            notice_until: Instant::now(),
+            background_alert: None,
+            logged: Default::default(),
+            saves: 0,
+        };
+        let wait = |app: &mut Controller, what: &str, ready: &dyn Fn(&Snapshot) -> bool| {
+            let start = Instant::now();
+            while !ready(&app.state) {
+                assert!(
+                    start.elapsed() < Duration::from_secs(15),
+                    "Timed out waiting for {what}: {:?}",
+                    app.state
+                );
+                for input in rx.try_iter() {
+                    app.handle(input).unwrap();
+                }
+                app.tick();
+                app.publish();
+                thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let saved = |kept| {
+            Input::Saved(
+                kept,
+                Ok(SavedClip {
+                    path: PathBuf::from("clip.mp4"),
+                    source: (0, 0),
+                    duration_ms: 1,
+                }),
+            )
+        };
+
+        wait(&mut app, "live footage", &|s| {
+            s.can_save() && !s.held && s.buffered_ms >= 2_000
+        });
+        // Freeze for longer than the capture gap. The key keeps working.
+        std::fs::write(&freeze, "").unwrap();
+        wait(&mut app, "a frozen game", &|s| s.held);
+        assert!(app.state.can_save() && app.state.hotkey_registered);
+        app.command(Command::Save).unwrap();
+        let frozen = jobs.try_recv().unwrap();
+        assert!(frozen.kept.is_none() && frozen.clip.pictures.len() > 30);
+        app.handle(saved(None)).unwrap();
+        std::fs::remove_file(&freeze).unwrap();
+        wait(&mut app, "new footage after the freeze", &|s| {
+            !s.held && s.buffered_ms >= 1_000
+        });
+        app.command(Command::Save).unwrap();
+        let fresh = jobs.try_recv().unwrap();
+        let end = frozen.clip.pictures.last().unwrap().pts;
+        assert!(fresh.clip.pictures[0].pts > end);
+        app.handle(saved(None)).unwrap();
+
+        // Minimizing ends the session but not the footage.
+        unsafe { ShowWindowAsync(hwnd as _, SW_MINIMIZE) };
+        wait(&mut app, "a minimized game", &|s| {
+            matches!(s.state, State::Suspended { .. })
+        });
+        assert!(app.session.is_none() && app.state.held);
+        assert!(app.state.can_save() && app.state.hotkey_registered);
+        app.command(Command::Save).unwrap();
+        let minimized = jobs.try_recv().unwrap();
+        assert!(minimized.kept.is_some() && minimized.clip.pictures.len() > 10);
+        // It is a real recording, not just a set of packets.
+        let height = minimized.clip.height;
+        let file = mux::save_recording(
+            minimized.clip,
+            temp.path(),
+            &minimized.game,
+            minimized.when,
+            minimized.mix,
+        )
+        .unwrap();
+        assert!(file.duration_ms >= 1_000);
+        assert_eq!(reclip_media::probe(&file.path).unwrap().height, height);
+        // A failed write allows another try. A finished one releases it.
+        assert!(app.command(Command::Save).is_err());
+        let failed = Input::Saved(minimized.kept, Err(anyhow!("Disk full")));
+        assert!(app.handle(failed).is_err());
+        app.publish();
+        assert!(app.state.can_save());
+        app.command(Command::Save).unwrap();
+        app.handle(saved(minimized.kept)).unwrap();
+        app.publish();
+        assert!(!app.state.can_save() && !app.state.hotkey_registered);
+
+        // Restore, then leave footage behind again. Pause still discards it.
+        unsafe { ShowWindowAsync(hwnd as _, SW_RESTORE) };
+        wait(&mut app, "a restored game", &|s| !s.held && s.can_save());
+        drop(child);
+        wait(&mut app, "a closed game", &|s| s.state == State::Idle);
+        assert!(app.state.can_save() && app.state.held);
+        app.command(Command::Pause).unwrap();
+        app.publish();
+        assert!(app.kept.is_none() && !app.state.can_save());
+        assert!(!app.state.hotkey_registered);
     }
 
     fn game(pid: u32) -> GameWindow {

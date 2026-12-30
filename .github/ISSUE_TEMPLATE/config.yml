@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Get the latest version
+    url: https://github.com/ihyajb/reclip/releases/latest
+    about: Your problem may already be fixed. Settings → Updates shows the version you have.
+  - name: Read the guide
+    url: https://github.com/ihyajb/reclip#readme
+    about: Setup, recording controls, sharing and troubleshooting.

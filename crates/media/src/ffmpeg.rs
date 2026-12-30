@@ -201,31 +201,38 @@ fn decode(path: &Path, ms: u64, (w, h): (u32, u32), info: &Info) -> Command {
     cmd
 }
 
-pub(super) fn thumbnails(
-    path: &Path,
-    times: &[u64],
-    (width, height): (u32, u32),
-    info: &Info,
-    _keyframe: bool,
-) -> Result<Vec<Frame>> {
-    times
-        .iter()
-        .map(|&t| {
-            let output = decode(path, t, (width, height), info)
-                .args(["-frames:v", "1", "pipe:1"])
-                .output()?;
-            ensure!(
-                output.status.success() && output.stdout.len() == (width * height * 4) as usize,
-                "Can't decode frame at {t} ms. {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            Ok(Frame {
-                width,
-                height,
-                bgra: output.stdout,
-            })
-        })
-        .collect()
+pub(super) struct ThumbnailSource(Source);
+
+impl ThumbnailSource {
+    pub(super) fn new(source: Source) -> Result<Self> {
+        Ok(Self(source))
+    }
+
+    pub(super) fn read(
+        &self,
+        ms: u64,
+        size: (u32, u32),
+        info: &Info,
+        _keyframe: bool,
+    ) -> Result<Frame> {
+        thumbnail(&self.0, ms, size, info)
+    }
+}
+
+fn thumbnail(path: &Path, ms: u64, (width, height): (u32, u32), info: &Info) -> Result<Frame> {
+    let output = decode(path, ms, (width, height), info)
+        .args(["-frames:v", "1", "pipe:1"])
+        .output()?;
+    ensure!(
+        output.status.success() && output.stdout.len() == (width * height * 4) as usize,
+        "Can't decode frame at {ms} ms. {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(Frame {
+        width,
+        height,
+        bgra: output.stdout,
+    })
 }
 
 /// Select only the requested stems. Pan a mono mic to the center at its
@@ -397,6 +404,100 @@ impl Drop for Process {
     fn drop(&mut self) {
         self.interrupt();
         let _ = self.0.wait();
+    }
+}
+
+/// Read only the requested audio stream. A socket timeout keeps cancellation
+/// effective even when the development decoder stops producing output.
+pub(super) struct AudioReader {
+    process: Process,
+    pipe: std::os::unix::net::UnixStream,
+    pub rate: u32,
+    channels: usize,
+    position: i64,
+}
+
+impl AudioReader {
+    pub fn open(path: &Path, index: u32, duration_ms: u64) -> Result<Self> {
+        use std::os::{fd::OwnedFd, unix::net::UnixStream};
+        let channels = if index == 2 { 1 } else { 2 };
+        let (pipe, writer) = UnixStream::pair()?;
+        pipe.set_read_timeout(Some(Duration::from_millis(50)))?;
+        let process = Process(
+            ffmpeg_with_decoder_threads("1")
+                .args(["-protocol_whitelist", "file,pipe", "-f", "mp4", "-i"])
+                .arg(std::path::absolute(path)?)
+                .args([
+                    "-map",
+                    &format!("0:a:{index}"),
+                    "-vn",
+                    "-sn",
+                    "-dn",
+                    // Match the clip clock, including initial silence and gaps.
+                    // Leave the microphone mono until mixing to preserve gain.
+                    "-af",
+                    "aresample=48000:async=1:first_pts=0",
+                    "-ac",
+                    &channels.to_string(),
+                    "-t",
+                    &seconds(duration_ms),
+                    "-f",
+                    "s16le",
+                    "pipe:1",
+                ])
+                .stdout(Stdio::from(OwnedFd::from(writer)))
+                .stderr(Stdio::null())
+                .spawn()?,
+        );
+        Ok(Self {
+            process,
+            pipe,
+            rate: 48_000,
+            channels,
+            position: 0,
+        })
+    }
+
+    pub fn read(
+        &mut self,
+        block: &mut super::waveform::Block,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<bool> {
+        let mut buf = [0; 16 * 1024];
+        let mut len = 0;
+        while len < buf.len() {
+            if stop() {
+                return Ok(false);
+            }
+            match self.pipe.read(&mut buf[len..]) {
+                Ok(0) => {
+                    while !stop() {
+                        if let Some(status) = self.process.0.try_wait()? {
+                            ensure!(status.success(), "Cannot decode waveform audio");
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    break;
+                }
+                Ok(n) => len += n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if len == 0 {
+            return Ok(false);
+        }
+        block.set(self.position, self.channels, &buf[..len])?;
+        self.position += (len / (self.channels * 2)) as i64;
+        Ok(true)
     }
 }
 
@@ -592,7 +693,7 @@ pub(super) fn play(
         }
         if !cursor.playing {
             let frame = if first || seek {
-                thumbnails(&path, &[cursor.position], size, info, false)?.pop()
+                Some(thumbnail(&path, cursor.position, size, info)?)
             } else {
                 None
             };

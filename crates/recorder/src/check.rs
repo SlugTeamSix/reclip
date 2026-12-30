@@ -279,10 +279,10 @@ pub fn run(with_mic: bool) -> Result<()> {
     Ok(())
 }
 
-struct CheckWindow(HWND);
+pub struct CheckWindow(pub HWND);
 
 impl CheckWindow {
-    fn open(mic: bool) -> io::Result<Self> {
+    pub fn open(mic: bool) -> io::Result<Self> {
         unsafe {
             let class = WNDCLASSW {
                 lpfnWndProc: Some(paint),
@@ -319,7 +319,7 @@ impl CheckWindow {
         }
     }
 
-    fn pump(&self, elapsed: Duration) -> bool {
+    pub fn pump(&self, elapsed: Duration) -> bool {
         unsafe {
             let mut message = MSG::default();
             while PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {

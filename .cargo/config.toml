@@ -3,3 +3,9 @@
 # for every binary so GNU ld never interprets the short import records.
 [target.x86_64-pc-windows-gnu]
 rustflags = ["-C", "dlltool=llvm-dlltool", "-C", "link-arg=-fuse-ld=lld"]
+
+# rustc still asks link.exe for a PDB when symbols are stripped. The last
+# /DEBUG option wins, so no build writes a PDB or embeds a reference to one.
+[target.x86_64-pc-windows-msvc]
+# Link the C runtime statically so the portable ZIP needs no VC++ installer.
+rustflags = ["-C", "link-arg=/DEBUG:NONE", "-C", "target-feature=+crt-static"]

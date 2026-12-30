@@ -228,7 +228,7 @@ An isolated Linux test fed prerecorded H.264 frames at 30 fps into the session, 
 
 ## Gallery playback
 
-[The gallery](../crates/gallery/src/editor.rs) requests a preview close to the displayed physical size, including display scaling and letterboxing. It rounds up in 128-pixel steps up to 1280 pixels and waits for 180 ms of stable size. [Windows playback](../crates/media/src/windows/preview.rs) reuses surfaces, closes them on replacement and can skip a readback while the UI still has an unconsumed frame. The decoder still handles the source resolution. GPUI still receives a CPU pixel buffer. Full-size playback and exports retain the original source as input.
+[The gallery](../crates/gallery/src/editor.rs) requests a preview close to the displayed physical size, including display scaling and letterboxing. It rounds the width up in 128-pixel steps and waits for 180 ms of stable size. The editor requests up to 1280 pixels across. [Fullscreen playback](../crates/gallery/src/fullscreen.rs) fits within 1920 × 1080 and uses the same player and trim. [Windows playback](../crates/media/src/windows/preview.rs) reuses surfaces, closes them on replacement and can skip a readback while the UI still has an unconsumed frame. The decoder still handles the source resolution. GPUI still receives a CPU pixel buffer. Full-size playback and exports retain the original source as input.
 
 | Gallery window | Preview surface before → after | Pixel MB/s | Gallery + decoder CPU cores | Gallery RSS MiB |
 | --- | --- | ---: | ---: | ---: |
@@ -255,3 +255,36 @@ A Linux release harness created 16,384 tiny placeholder MP4s with eight game lab
 The table shows medians from three runs of each player using one 1080p60 clip on Linux with FFmpeg. A separate 72-cycle cancellation test ended each cycle at the initial file descriptor count. The decoder can still process source-resolution frames. The 10 fps cap reduces transfers to the UI. Windows MediaPlayer and the GPU driver determine costs on a gaming PC.
 
 The [replay catalog](../crates/core/src/library/catalog.rs) stores metadata in a local per-folder file. The writer captures file identity from the staged MP4, then verifies the published file before marking it eligible for cleanup. It checks at most four older metadata entries per save for stale paths. With the limit off, indexing a save does no directory scan. The tray starts a temporary worker for cleanup and pauses it when opening the gallery. It waits for any ongoing shell move to finish before showing the folder.
+
+## Preview 9 gallery memory
+
+With eight clips and one favorite, Preview 8 decoded **43 thumbnails** across five round trips between Favorites and all clips. That was eight initial reads plus seven on each return. Preview 9 decoded **eight in total**, including in a longer 1,000-round-trip run. We counted thumbnail requests at the FFmpeg process boundary on the same Linux desktop with a 1400 × 812 gallery. The first and last screenshots of each filter matched byte for byte.
+
+[The thumbnail cache](../crates/gallery/src/workers.rs) keeps recently visible images in the gallery process. It evicts the least recently shown hidden cards above 40 entries or 16 MiB of pixel buffers. The current viewport takes priority if it needs more. This budget excludes display textures, metadata and the 12-frame editor strip. A folder scan invalidates replaced or missing clips. Closing the gallery releases the cache. The recorder never loads it.
+
+In an instrumented Windows gallery under Wine 11, grid and list changes, Favorites, searches and refreshes reused eight GPUI texture uploads. Changing the modification time of one hidden clip released and reloaded just its image. Paging through 200 clips and back produced 302 uploads and 262 releases, leaving 40 cards. This test used synthetic frame data because WinRT playback was unavailable. It exercised the D3D11 image cache independently of the decoder.
+
+A separate 2,000-click run saw 9,392 KiB of RSS growth between click 200 and click 2,000. Live Rust allocations changed by 672 bytes, with 13 threads, 47 descriptors and eight uploads throughout. In a repeat that inspected the Windows heap, live Rust allocations were identical at clicks 200 and 1,200 while the Wine process heap reported about 5.2 MB more busy space. Repeat this comparison on a physical Windows PC before attributing the difference to a specific allocator or graphics driver.
+
+### Repeating the same operations
+
+The [gallery samples](measurements/preview9-gallery.csv) come from two separate Linux development processes with X11, software graphics and real MP4s. We sampled the gallery from `/proc`. Resident memory (RSS) includes shared pages and the graphics runtime. It excludes separate FFmpeg processes. Anonymous pages include allocations the system allocator may keep for later use.
+
+| Activity | Comparison | RSS in KiB | Anonymous in KiB | Threads | Open descriptors |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1,000 Favorites round trips | Loaded grid → end | 202,352 → 202,800 | 47,968 → 47,988 | 30 → 30 | 23 → 23 |
+| Playing in the editor | Cycles 6–12 → 26–34 | 262,832 → 262,816 | 67,452 → 67,452 | 31–32 | 24 |
+| Playing fullscreen | Cycles 6–12 → 26–34 | 270,172 → 270,172 | 71,340 → 71,340 | 31–32 | 24 |
+| Back in Clips after reopening | First → 26th close | 253,964 → 254,288 | 58,548 → 58,884 | 30 → 30 | 23 → 23 |
+
+The Favorites run sampled every 50 round trips over 314 seconds. The playback run alternated between 1600 × 900 fullscreen and the editor for 34 cycles with a looping 10-second, 720p30 clip, then opened and closed the editor 26 times. The two playing rows compare medians after warmup. In 580 seconds the gallery requested eight card decodes and read the waveform once. Closing the editor released the playback threads and descriptor. RSS remained above the initial 202,212 KiB. The high-water mark and the small rise between editor closes deserve a longer check with Windows graphics drivers.
+
+### Waveform cost
+
+[Waveform analysis](../crates/media/src/waveform.rs) reduces decoded audio to 4,096 peak bytes per applied mix. [The gallery](../crates/gallery/src/waveforms.rs) runs one analysis at a time and keeps up to 24 results, or 96 KiB of peak data. It drops decoded samples and readers. Moving the playhead and dragging trim handles reuse the same data. A change of clip or mix cancels the prior request. Reads use a cooperative 30–120 second time budget and skip sources longer than an hour.
+
+A separate Windows Media Foundation test under Wine bypassed the cache and supplied metadata directly. The inputs were Reclip recordings with a 30.35-second three-track mix and a 120.95-second stereo track. In an audio-only decoder control all 4,096 default-mix peaks matched FFmpeg to within one level on a 0–255 scale. Reopening the file exclusively after each job succeeded. All 12 cancellations in the default 24-job run returned within 180 ms of the signal.
+
+**Wine showed higher memory use during repeated reads.** Its GStreamer adapter started H.264 workers even with video deselected. After 24 jobs, 12 cancelled, the process held 487.5 MiB RSS and no open MP4s. With glibc allocator tuning and lower test priority, the same workload finished at 119.1 MiB. Disabling the adapter’s H.264 decoder in a separate test brought median read times down from 7.95 to 1.11 seconds for the short file and 34.46 to 4.47 seconds for the long one. These lab settings are absent from the app.
+
+For the next hardware pass, repeat the [recorder tests](recorder-soak.md) and [gallery checks](testing.md#fullscreen-playback-and-waveforms) separately on Windows 11. Track private memory, handles, threads and decode activity while cycling through more than 24 distinct clips, then return to an idle grid. Check cancellation, imported audio delays and immediate exit. A small Wine process that exited immediately after decoding occasionally crashed during runtime teardown. An independent C program using Media Foundation reproduced this without Reclip. The longer worker tests completed.

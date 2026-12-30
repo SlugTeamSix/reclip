@@ -25,12 +25,15 @@ use windows_sys::{
     core::w,
 };
 
+mod overlay;
+
 const CLASS: *const u16 = w!("Reclip.Tray.Window.v1");
 const ICON_CLICK: u32 = WM_APP + 1;
 const OPEN: u32 = WM_APP + 2;
 const EXIT: u32 = WM_APP + 3;
 const CLOSE: u32 = WM_APP + 4;
 const ARM_HOTKEY: u32 = WM_APP + 5;
+const SHOW_SAVED: u32 = WM_APP + 6;
 fn virtual_key(key: SaveKey) -> usize {
     (match key {
         SaveKey::F6 => VK_F6,
@@ -58,6 +61,7 @@ struct Context {
     tx: Sender<Input>,
     taskbar_created: u32,
     status: Arc<Mutex<Status>>,
+    pending: Mutex<Option<overlay::Notice>>,
 }
 
 static CONTEXT: OnceLock<Context> = OnceLock::new();
@@ -114,6 +118,7 @@ impl Tray {
                     tx: tx.clone(),
                     taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
                     status: shared,
+                    pending: Mutex::default(),
                 });
                 let hwnd = match create_window() {
                     Ok(value) => value,
@@ -146,12 +151,13 @@ impl Tray {
     pub fn publish(&mut self, snapshot: &Snapshot, saves: usize, update: bool) -> bool {
         let state = &snapshot.state;
         let key = snapshot.settings.save_key;
-        let savable = snapshot.buffered_ms > 0;
+        let savable = snapshot.buffered_ms > 0 && *state != State::Paused;
         let mic = (snapshot.settings.audio != Audio::Off).then_some(snapshot.settings.microphone);
         let active = matches!(state, State::Starting { .. } | State::Recording { .. });
         // Register on the window's owning thread. A busy key is retried at
         // the next publication. Never leave the old key active after a change.
-        let requested = (active && key != SaveKey::Off).then_some(key);
+        // Footage from an ended capture still needs the key.
+        let requested = ((active || savable) && key != SaveKey::Off).then_some(key);
         if self.registered != requested {
             let vk = requested.map_or(0, virtual_key);
             let registered = unsafe { SendMessageW(self.hwnd, ARM_HOTKEY, vk, 0) } == 1;
@@ -162,7 +168,7 @@ impl Tray {
             State::Paused => "Reclip · Paused".into(),
             State::Idle => "Reclip · Idle".into(),
             State::Starting { game } => format!("Reclip · Starting {game}"),
-            State::Recording { game, .. } if !savable => {
+            State::Recording { game, .. } if !savable || snapshot.held => {
                 format!("Reclip · Waiting for frames · {game}")
             }
             State::Recording { game, .. } => format!("Reclip · Recording {game}"),
@@ -176,6 +182,9 @@ impl Tray {
                 (MicStatus::Unavailable(_), _) => " · Mic unavailable",
                 _ => " · Mic starting",
             });
+        }
+        if savable && snapshot.held {
+            tip.push_str(" · Last replay ready");
         }
         if saves >= MAX_PENDING_SAVES {
             tip.push_str(" · Saving two replays");
@@ -203,15 +212,40 @@ impl Tray {
         self.registered.is_some()
     }
 
-    pub fn notify(&self, text: &str, warning: bool) {
-        let mut data = icon(self.hwnd);
-        data.uFlags = NIF_INFO;
-        data.dwInfoFlags = if warning { NIIF_WARNING } else { NIIF_INFO } | NIIF_NOSOUND;
-        wide_text(&mut data.szInfoTitle, "Reclip");
-        wide_text(&mut data.szInfo, text);
-        unsafe {
-            Shell_NotifyIconW(NIM_MODIFY, &data);
+    /// The taskbar thread owns the popup. Only the latest completed save
+    /// needs a confirmation if Explorer is still processing a tray click.
+    pub fn overlay(&self, source: (u64, u32), duration_ms: u64, gallery: Option<u32>) -> bool {
+        let Some(context) = CONTEXT.get() else {
+            return false;
+        };
+        if gallery.is_some_and(overlay::foreground) {
+            return false;
         }
+        let mut pending = context.pending.lock();
+        *pending = Some(overlay::Notice {
+            source,
+            duration_ms,
+        });
+        if unsafe { PostMessageW(self.hwnd, SHOW_SAVED, 0, 0) } == 0 {
+            *pending = None;
+            return false;
+        }
+        true
+    }
+
+    pub fn notify(&self, text: &str, warning: bool) {
+        balloon(self.hwnd, text, warning);
+    }
+}
+
+fn balloon(hwnd: HWND, text: &str, warning: bool) {
+    let mut data = icon(hwnd);
+    data.uFlags = NIF_INFO;
+    data.dwInfoFlags = if warning { NIIF_WARNING } else { NIIF_INFO } | NIIF_NOSOUND;
+    wide_text(&mut data.szInfoTitle, "Reclip");
+    wide_text(&mut data.szInfo, text);
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &data);
     }
 }
 
@@ -418,6 +452,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
                 return (RegisterHotKey(hwnd, wp as i32, MOD_NOREPEAT, wp as u32) != 0) as isize;
             }
+            SHOW_SAVED => {
+                let pending = context.pending.lock().take();
+                if let Some(notice) = pending
+                    && !overlay::show(hwnd, notice)
+                {
+                    balloon(hwnd, "Clip saved", false);
+                }
+                return 0;
+            }
             CLOSE => {
                 DestroyWindow(hwnd);
                 return 0;
@@ -564,6 +607,20 @@ mod tests {
             assert_ne!(RegisterHotKey(null_mut(), 2, MOD_NOREPEAT, VK_F8 as u32), 0);
             assert_ne!(UnregisterHotKey(null_mut(), 2), 0);
         }
+        // The key stays armed while a minimized game's footage can be saved.
+        let minimized = State::Suspended {
+            game: "Test".into(),
+        };
+        assert!(publish(&mut tray, &minimized, SaveKey::F8, true, 0, false));
+        assert!(tray.status.lock().savable);
+        assert!(!publish(
+            &mut tray,
+            &minimized,
+            SaveKey::F8,
+            false,
+            0,
+            false
+        ));
         assert!(publish(&mut tray, &active, SaveKey::F8, true, 0, false));
         assert!(!publish(
             &mut tray,

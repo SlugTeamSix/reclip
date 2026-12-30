@@ -18,6 +18,7 @@ pub const RULER_HEIGHT: f32 = 28.;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Track {
     Trim,
+    Seek,
     Volume,
     Buffer,
     Audio(crate::audio::Knob),
@@ -28,6 +29,7 @@ pub enum Drag {
         track: Track,
         marker: Marker,
         before: Option<Timeline>,
+        resume: bool,
         origin: f32,
         width: f32,
     },
@@ -168,6 +170,7 @@ impl Gallery {
                 "timeline",
                 "Drag to seek, drag the handles to trim. I sets the start and O sets the end.",
             ),
+            Track::Seek => ("seek", "Playback position in seconds"),
             Track::Volume => ("volume", "Preview volume"),
             Track::Buffer => ("buffer", "Replay length in seconds"),
             Track::Audio(knob) => knob.label(),
@@ -191,12 +194,16 @@ impl Gallery {
                     let x = f32::from(event.position.x);
                     let mut marker = Marker::Head;
                     let mut before = None;
-                    if track == Track::Trim {
+                    let resume =
+                        track == Track::Seek && app.editor.as_ref().is_some_and(|e| e.playing);
+                    if matches!(track, Track::Trim | Track::Seek) {
                         app.pause_playback();
                         let Some(e) = &app.editor else { return };
                         // The ruler is always seekable, including directly above
                         // the handles of very short selections.
-                        if event.position.y >= area.origin.y + px(RULER_HEIGHT - 2.) {
+                        if track == Track::Trim
+                            && event.position.y >= area.origin.y + px(RULER_HEIGHT - 2.)
+                        {
                             marker = e.trim.hit(x - origin, width);
                         }
                         // Preserve the grab offset on either handle. A simple click
@@ -217,6 +224,7 @@ impl Gallery {
                         width,
                         marker,
                         before,
+                        resume,
                     });
                     app.drag_to(event.position, cx);
                     // Allow GPUI to focus the pressed slider so the next
@@ -314,7 +322,7 @@ impl Gallery {
             }) => {
                 let fraction = ((f32::from(pos.x) - origin) / width).clamp(0., 1.);
                 match track {
-                    Track::Trim => {
+                    Track::Trim | Track::Seek => {
                         if let Some(editor) = &mut self.editor {
                             editor.move_marker(*marker, editor.trim.time_at(fraction));
                         }

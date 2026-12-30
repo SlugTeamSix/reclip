@@ -1,6 +1,6 @@
 # Building and testing Reclip
 
-## Run the preview
+## Run Reclip
 
 Extract the ZIP and keep both executables together. Double-click `reclip.exe`. It starts the tray process and opens the gallery. A second launch reopens the existing instance. No installer, browser runtime, FFmpeg download or administrator rights are required for the Windows app. Windows 11 N needs the [Media Feature Pack](https://support.microsoft.com/en-us/windows/experience/platform-variants/media-feature-pack-for-windows-n) and a restart. Quit older copies in the tray before updating both executables.
 
@@ -16,7 +16,7 @@ Open **Settings → Recorder** while idle or paused. **Test with mic** saves fiv
 
 ## Check versions and reminders
 
-Starting with Preview 5, open **Settings → Updates**. Compare the installed version with **Properties → Details → Product version** for each executable. To read both versions in PowerShell without opening the gallery or starting the recorder, pipe the output from these Windows GUI programs.
+Open **Settings → Updates**. Compare the installed version with the one beside **Reclip** in the title bar and **Properties → Details → Product version** for each executable. To read both versions in PowerShell without opening the gallery or starting the recorder, pipe the output from these Windows GUI programs.
 
 ```powershell
 .\reclip.exe --version | Out-String
@@ -30,7 +30,18 @@ Starting with Preview 5, open **Settings → Updates**. Compare the installed ve
 
 ### Preparing a version
 
-Change `workspace.package.version` in [Cargo.toml](../Cargo.toml), run `cargo check --workspace` to refresh Cargo.lock and build both programs. The [Windows resources](../assets/windows/build.rs), command line, gallery and recorder use that same version. Use the matching tag when publishing a GitHub release, such as `v0.1.0-preview.8` for `0.1.0-preview.8`. A Git tag alone won't trigger a reminder.
+Run the [release script](../tools/Release.ps1) twice, with a real game test in between.
+
+```powershell
+.\tools\Release.ps1
+.\tools\Release.ps1 -Draft
+```
+
+The first run raises the version if the current one is already released and commits that change. Use `-Version 0.1.0` to choose one yourself. The [Windows resources](../assets/windows/build.rs), command line, gallery and recorder use that same version. Publishing the draft creates the matching tag, such as `v0.1.0-preview.9` for `0.1.0-preview.9`. A Git tag alone won't trigger a reminder.
+
+The script needs a clean checkout and the MSVC toolchain. It runs the format, lint and test checks, builds both programs and writes the ZIP, source, sample, checksums and draft notes to `dist`. It stops if a program has the wrong version, contains local folder names or needs the Visual C++ runtime, or if the [notices](../packaging/THIRD-PARTY-NOTICES.txt) miss a crate.
+
+Extract the ZIP, test it and edit `NOTES.md` beside it. **-Draft** needs the [GitHub CLI](https://cli.github.com/). It pushes `main` and uploads the same files as a draft. Review and publish the draft on GitHub soon after, since the README download link points to the new version as soon as `main` is pushed.
 
 The [checker](../crates/recorder/src/updates.rs) compares [semantic versions](https://semver.org/) in the first 100 public [GitHub releases](https://docs.github.com/en/rest/releases/releases#list-releases). It skips drafts and invalid tags. A preview accepts stable and prerelease versions. A stable build skips both prerelease tags and releases marked as prereleases on GitHub. The highest eligible version wins regardless of publication order. The [release link](../crates/core/src/updates.rs) is built from the validated tag and a fixed repository URL.
 
@@ -42,12 +53,22 @@ The default tests use local data. Run the optional live test separately when onl
 cargo test --locked -p reclip-recorder github_conditional_check -- --ignored
 ```
 
+## Logs
+
+The recorder and gallery write `recorder.log` and `gallery.log` to `%TEMP%\Reclip`, with one older file each after 512 KB. The [log](../crates/core/src/log.rs) covers starts, state changes, the encoder, saves, warnings and panics. A native crash inside Windows or a driver leaves no line of its own. A start without a preceding **Quitting** points to one, or to Windows shutting down. Check Windows Event Viewer for the module. Logs can include game names and file paths. Review them before attaching one to a public issue.
+
+With Reclip closed and **F8** free, this test records a temporary window with the real encoder, freezes, minimizes, restores and closes it, and checks what stays savable.
+
+```powershell
+cargo test --locked -p reclip-recorder interrupted_footage -- --ignored
+```
+
 ## First run on a gaming PC
 
 1. Run **Test with mic** and say a few words. Check that the stripe moves in the saved video. Listen for your voice and a short tone. The result reports mic and playback sound separately, along with the encoder, H.264 profile, compression mode, bitrate and frame timing. These measurements describe the small test window. Game recording can behave differently.
 2. Open a game in borderless mode. Confirm **Settings → Recorder** names the correct game and shows an encoder. If needed, add its executable under **Open windows**. Check that closing the gallery leaves the tray icon active.
 3. With the replay set to 20 seconds, press **F8** after a few seconds and again after 25 seconds. Right-click the tray icon and choose **Open clips folder**. The second file should be selected. Open both files. Expect a short first clip and roughly 20 seconds in the second. Listen for sync on a visible sound cue.
-4. Alt-tab to another app, minimize the game, restore it, then close it. Reclip should keep the game as its source across an ordinary alt-tab, suspend on minimize, refill after restore, and return to idle when the last known game closes. Test **Pause** and **Resume** in the tray.
+4. Alt-tab to another app, minimize the game, restore it, then close it. Reclip should keep the game as its source across an ordinary alt-tab, suspend on minimize, refill after restore, and return to idle when the last known game closes. While minimized and after closing, the status should say the last replay is ready. Press **F8** once each time and check the saved footage. A second press should do nothing until new footage arrives. Test **Pause** and **Resume** in the tray.
 5. Open **Shortcuts** with **F1**, select another free key and check that the replay stays full. Save once, then select **Off**. Confirm the tray can still save. If another app owns F8, check the warning, try F9 and verify the selected key after restarting.
 6. With **Game** selected and **Record microphone** unchecked, play a separate sound in another process. Only the game and its children should be audible. With **All apps**, repeat the check, then switch the default output from speakers to a headset during play. Test a 44.1 to 48 kHz change if possible. Check for silence, gaps or drift. A PC that requires the fixed-device fallback may need pause and resume after switching.
 7. Compare the same in-game scene with recording paused, then with **Performance** and **Balanced**. Keep the gallery closed for all three runs. Check frame times, GPU video encode load, CPU load and memory once the buffer is full. Repeat at 120 seconds and press F8 during play.
@@ -57,7 +78,7 @@ If the game fails to record, check whether the built-in test works, whether Wind
 ## Check the rolling replay and capture border
 
 1. Set **Replay length** to 30 seconds. Record a window with a visible running clock and continuous motion. Use **Save replay** or **F8** at 30, 34, 60 and 64 seconds. All four files should cover about 30 seconds, allowing a little extra time at a keyframe. Check that the second file includes the first clip's final 26 seconds and the next four. A save takes its snapshot at the time of the request, even when another file is still being written.
-2. Repeat with a window which changes only a couple of times a second. With a driver that spaces out keyframes, saving may take longer. Use **Save again** or **F8** while the first file is being written. Check both results. A third save must wait for one to finish. A genuine interruption of more than three seconds, a minimized target, a new encoder or a change of source can begin a new replay.
+2. Repeat with a window which changes only a couple of times a second. With a driver that spaces out keyframes, saving may take longer. Use **Save again** or **F8** while the first file is being written. Check both results. A third save must wait for one to finish. A genuine interruption of more than three seconds, a minimized target, a new encoder or another game begins a new replay. Until its first keyframe arrives, saving returns the earlier footage. **Pause** and a change of audio source discard it.
 3. With a window you have permission to record, select **Settings → Recorder → Hide capture border**. Accept or deny the Windows request if prompted. Verify the live replay time continues. If allowed and no other recorder requires the border, check the outline clears, then disable the option and check the outline returns. Denial should leave capture running. Use **Windows settings** next to the checkbox to check the machine's screenshot border permissions. On a managed PC, leave policy in place.
 
 ## Check the microphone
@@ -73,7 +94,8 @@ If the game fails to record, check whether the built-in test works, whether Wind
 ## Check detection, startup and feedback
 
 - Try an [included game](games.md) and one you add yourself. Verify that an edited Preview 6 list survives the upgrade. **Add missing games** should restore the defaults without duplicating the existing names.
-- In **Settings → Recorder** try each **On save** option with the gallery open and closed. Check the notification and short sound after a successful save. **Off** should leave errors visible.
+- In **Settings → Recorder**, choose **On save → Overlay**. Focus a windowed or borderless game. Save with the gallery closed, then minimized. Check for the [Reclip logo, Clip saved and the saved duration](save-overlay.png) near the top left of the game. Keep playing and click through it. The game should retain focus. Save again before it disappears and check for a single updated popup. Repeat on a second display at another scale. Check that both lines are clear and the duration fits even on a 120-second save. Check that a subsequent recording of the game excludes the popup.
+- With the gallery in front, the interactive **Show in folder** toast takes its place. **Sound** should play a tone alone, **Both** should include both cues and **Off** should suppress both. A failed write should still show an error without a success cue.
 - **Start with Windows** is optional. Enable it, sign out and sign back in. Only the tray should open. Turn it off and check the next login. The [startup entry](https://learn.microsoft.com/en-us/windows/win32/setupapi/run-and-runonce-registry-keys) uses the current user's Run key. Disable it before moving the portable folder.
 
 ## Check the gallery
@@ -83,6 +105,16 @@ If the game fails to record, check whether the built-in test works, whether Wind
 3. In **Settings → Recorder**, drag the replay slider to 120 seconds and press the left arrow once. Check for 119 seconds. Try the 20-second preset and confirm all controls remain reachable at minimum window size.
 4. Disable automatic detection and select a window manually. Pause and resume with that window open. Pause again and close the window. Resuming should leave Reclip idle. Restore automatic detection if desired.
 5. Drag the title bar and double-click its empty space. Try minimize, maximize, restore and close with the editor and with settings visible. On Windows 11 try snapping, then restoring across displays at different scales. Pressing the title bar buttons should leave the trim unchanged. Closing the gallery leaves the recorder in the tray.
+6. Use a clip with motion across the whole recording. Compare the middle of each of the 12 timeline cells with the picture at the playhead. Switch clips, minimize the window and try a rename while thumbnails are still loading. Frames from a previous clip must never fill the new strip. A scene that actually stays still can have matching thumbnails. The optional `all_twelve_timeline_cells_seek_independently_between_keyframes` test exercises 12 different pictures in one long group of frames. Windows uses individual frame requests to avoid [a reported problem with repeated batch thumbnails](https://github.com/microsoft/WindowsAppSDK/issues/5049).
+
+### Fullscreen playback and waveforms
+
+Click the picture once in the editor and in fullscreen. Compare its response with the play button and **Space**. Follow a single click immediately with **Space** and check that no late toggle arrives. Double-click at different speeds while playing, paused and paused at the end of a trim. The first click may briefly change playback. The second should bring back the original play state and exact paused position.
+
+1. Pause inside a non-default trim. Enter [fullscreen](fullscreen.png) with the button, **F** and **F11**. Check that the playhead stays still. Use **Esc** to return to the same edit. Try restored and maximized windows, mixed display scales, then **Ctrl+L** to go directly to Clips. Use **F** if the recorder has registered F11.
+2. Play a loop. The controls and pointer should hide after about two seconds. Move the pointer, hover over the controls, mute and adjust volume. Scrub inside the selection while playing, then again while paused. Check that playback resumes only for the first drag. Pressing **Delete** in fullscreen should leave the clip alone.
+3. Record distinct game and microphone sounds in an editable clip. Compare the [waveform](editor.png) for **Recorded mix**, **Game only**, **Mic only** and a custom balance after applying each. Seek to a peak and listen. Change preview volume or mute and confirm the peaks stay put. Trim around one sound, export and listen to the output.
+4. Try a video without audio, a silent audio track, a very short sound, an imported track with a delayed start and an unsupported audio stream. Expect no lane for a video without audio, a flat line for silence and usable trim controls if analysis fails. Reclip skips waveforms over an hour. Switch clips, minimize, rename a disposable clip and quit while analysis is busy. Check for stuck threads, locked files and peaks from a previous mix.
 
 ### Find, favorite and rename
 
@@ -90,6 +122,7 @@ If the game fails to record, check whether the built-in test works, whether Wind
 2. Leave the pointer over a thumbnail. Expect a short muted preview that stops after five seconds. Move quickly across a row, leave the window, open Settings or minimize. Playback should stop each time. Check that only the selected clip plays sound when opened.
 3. Star two clips in quick succession using **Ctrl+D**, close the gallery immediately, then reopen it. Verify both in **Favorites**. Open one, remove the star and make sure the editor stays open. Returning to Clips should leave just the other favorite.
 4. Make a trim, then press **F2**. Try an existing filename, a reserved Windows name such as `CON` and a valid Unicode name. Confirm the successful rename changes only the filename, keeps the current trim and leaves the clip under the original game and date. Search for the new name and verify the existing star after restart. Test a file open in a second player and try again after releasing its lock.
+5. Open a folder with eight clips and star one. Let all eight thumbnails load. Toggle Favorites on and off, search, switch views and refresh. The same eight pictures should reappear immediately. Replace one hidden video with a different-size MP4 at the same path, refresh with **F5** and check only its thumbnail changes. Scroll through a much larger folder and expect older thumbnails to load again as the cache fills.
 
 ### Replay storage limit
 
@@ -100,13 +133,19 @@ Use a separate local NTFS folder with disposable clips. Keep the Recycle Bin ena
 3. Close just the gallery. Check for the planned files in the Recycle Bin. Reopen the gallery and verify that protected files and the newest original are still playable. Restore a file from the bin, press **F5** and turn the limit off. Reclip never empties the bin.
 4. Try two different clips folders. Their stars and limits should stay independent. Try opening the same folder through a junction. Automatic cleanup should be unavailable on that route. If a drive goes offline, reconnect it and refresh before testing a new limit.
 
-### Deleting and restoring files
+### Manual deletion
 
-Use a disposable copy of the sample in a local NTFS clips folder. In the editor, press **Delete**, check the filename and size, then press **Esc**. The file and trim should remain intact. Repeat using the trash icon and select **Move to Recycle Bin**. Reclip should return to Clips or the empty state. Restore the MP4 from the Recycle Bin and press **F5**. Repeat using the trash icon on a thumbnail and then in list view. Confirm that using a thumbnail’s quick actions leaves the player closed.
+**Use disposable copies only.** Starting with Preview 9, manual deletion is permanent. Preview 8 moved the clip to the Recycle Bin.
 
-Reclip checks the file, releases its playback and thumbnail readers and asks the [Windows shell](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperationprogresssink-postdeleteitem) to recycle it. The [Windows implementation](../crates/core/src/library/recycle.rs) creates a temporary hard link in the same directory to protect the original if Windows cannot confirm the move. Network paths, junctions, read-only files and drives without hard links are unsupported. If a move fails, read the dialog before closing it.
+1. Put two sample MP4s and a separate export in a local NTFS clips folder. Star one sample and trim it in the editor. Press **Delete** and check the [filename, size and warning](delete.png). Cancel with **Esc**. Both the MP4 and the trim should be intact.
+2. Reopen the dialog. Choose **Delete permanently**. The complete selected MP4 and its star should disappear, even after a refresh or restart. Check that the file never reached the Recycle Bin. The other sample and export should remain unchanged. Repeat from the grid and list with fresh copies.
+3. Replace a sample in Explorer while its confirmation is open. The [manual delete operation](../crates/core/src/library/delete.rs) should refuse to delete the replacement. Check read-only files, a locked clip and a junction too. Release the lock, refresh the gallery and try again.
 
-After a forced shutdown during a move, check the clips folder for a file named `.reclip-restore-*.mp4`. Reclip omits these recovery links from the gallery. If the original is missing, give the recovery link a new filename without the leading dot, then press **F5**. Keep it until you verify the original or a restored copy plays.
+### Recover a file from automatic cleanup
+
+Only the storage limit uses the [Recycle Bin operation](../crates/core/src/library/recycle.rs). Restore the MP4 in Explorer, press **F5** and star it before closing the gallery to protect it from the next cleanup. Reclip keeps a temporary hard link while waiting for the [Windows shell to confirm the move](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperationprogresssink-postdeleteitem).
+
+After a forced shutdown during an automatic move, check the clips folder for a file named `.reclip-restore-*.mp4`. Reclip omits these recovery links from the gallery. If the original is missing, give the recovery link a new filename without the leading dot, then press **F5**. Keep it until you verify the original or a restored copy plays.
 
 ## Check sharing
 
@@ -121,15 +160,18 @@ Use the sample MP4 from the release to check playback and timeline controls with
 
 ## Measure a game locally
 
-The optional [PowerShell script](../tools/Measure-Reclip.ps1) samples one running process roughly once per second. Start Reclip first and close any recording check. Run from the repository root. Keep the scene, display settings, frame cap and game version fixed. Use new CSV filenames on each run.
+The optional [PowerShell script](../tools/Measure-Reclip.ps1) samples one running process once per second by default. Start Reclip first and close any recording check. Run from the repository root. Keep the scene, display settings, frame cap and game version fixed. Use new CSV filenames on each run.
 
 ```powershell
 .\tools\Measure-Reclip.ps1 -Seconds 30 -Gpu -PrivateWorkingSet -Csv .\paused.csv
 .\tools\Measure-Reclip.ps1 -Seconds 30 -Gpu -PrivateWorkingSet -Csv .\balanced.csv
 .\tools\Measure-Reclip.ps1 -Gallery -Seconds 15 -Gpu -PrivateWorkingSet -Csv .\playback.csv
+.\tools\Measure-Reclip.ps1 -Seconds 7200 -IntervalSeconds 10 -PrivateWorkingSet -Csv .\session.csv | Out-Null
 ```
 
 Pause recording for the first sample. For the second, resume on Balanced, close the gallery and wait for the replay to fill. For the third, reopen the gallery and play a clip. Repeat each condition and compare the same scene with Reclip fully quit using your game's frame-time graph. This script records **Reclip's process cost**, so the game itself, drivers, other processes and frame-time impact need separate measurement.
+
+Use the last command for a two-hour [recorder session](recorder-soak.md). `-Seconds` accepts up to 86,400 seconds and `-IntervalSeconds` accepts 1–600. The CSV gets each row immediately, including process ID, thread count and handle count. Ctrl+C preserves completed samples. Compare several minutes after the replay has filled to the same scene near the end, separating active saves from idle periods. Sample the gallery in a second terminal with `-Gallery` and a different CSV.
 
 - `CpuOneCorePct` measures CPU time as a percentage of one logical processor. It can exceed 100% when threads run concurrently. `CpuMachinePct` divides that figure by the number of logical processors available to PowerShell.
 - **-PrivateWorkingSet** adds `PrivateWorkingSetMiB`, the RAM currently resident for this process alone. `WorkingSetMiB` includes shared pages. `PrivateMiB` measures committed private memory, which can include pages outside RAM. See [Windows memory counters](https://learn.microsoft.com/en-us/windows/win32/memory/memory-performance-information). Memory readings use MiB (1,048,576 bytes). Blank readings mean unavailable.
@@ -158,6 +200,7 @@ Run the Windows-only device checks on an interactive desktop with Reclip closed 
 ```powershell
 cargo test --locked -p reclip-video win:: -- --ignored --test-threads=1
 cargo test --locked -p reclip-recorder tray_hotkey_lifecycle -- --ignored
+cargo test --locked -p reclip-recorder save_overlay_replaces_the_previous_popup_and_expires -- --ignored
 cargo test --locked -p reclip-recorder restore_invalidates_cached_window -- --ignored
 ```
 
@@ -191,9 +234,25 @@ Non-Windows builds are a development environment for the gallery, media and repl
 - [Video](../crates/video/src/win) binds [Windows Graphics Capture to a window](https://learn.microsoft.com/en-us/windows/win32/api/windows.graphics.capture.interop/nf-windows-graphics-capture-interop-igraphicscaptureiteminterop-createforwindow). The preferred path scales the D3D11 texture into an NV12 surface for a hardware Media Foundation H.264 encoder. If the encoder falls behind, it skips frames to bound latency.
 - [Audio](../crates/recorder/src/platform/audio.rs) captures WASAPI [process loopback](https://learn.microsoft.com/en-us/windows/win32/api/audioclientactivationparams/ns-audioclientactivationparams-audioclient_process_loopback_params) or the default output, plus a separate mono stream from the selected input when enabled. The two streams use independent [packet timestamps](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiocaptureclient-getbuffer) aligned with the video clock. A missing microphone never changes the playback source. When a device reports invalid timestamps, the [fallback clock](../crates/recorder/src/platform/audio_clock.rs) uses consecutive audio frame positions. A discontinuity, a gap or more than 20 ms of skew resets the estimate. A [manual-reset event](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-createeventw) also forwards mute to the separate recording check.
 - [Replay](../crates/recorder/src/replay.rs) groups video packets by keyframe and bounds retained media by time, count and bytes. F8 takes a snapshot of shared packet references. A lower-priority [writer](../crates/recorder/src/mux.rs) mixes the centered microphone with stereo playback one block at a time, encodes the result as one stereo AAC track and normally packages the existing H.264 stream. [Mic processing](../crates/recorder/src/mic_filter.rs) runs before volume and mixing. Optional [editable audio](../crates/recorder/src/mux/split.rs) reuses the same PCM blocks for the two additional AAC tracks. The gallery [checks the layout](../crates/media/src/split.rs) before using [Windows media compositions](https://learn.microsoft.com/en-us/windows/apps/develop/media-authoring-processing/media-compositions-and-editing) to preview and export a chosen mix. When a keyframe is too far back, it decodes from a temporary input, cuts away the excess and stages the result on the destination drive. Temporary files are removed on normal completion and handled errors. A forced process kill can leave a temporary file behind. Publication never overwrites an existing file. One additional save may wait behind the active write.
-- [The GPUI gallery](../crates/gallery/src) lives in its own process. It exchanges state and commands with the recorder over standard pipes. [Windows playback and editing](../crates/media/src/windows) use native media APIs. The grid and lists only render visible rows. Opening a clip starts its player and timeline. Going back drops those resources and keeps the last screen of thumbnails and recent edits in memory.
+- [The GPUI gallery](../crates/gallery/src) lives in its own process. It exchanges state and commands with the recorder over standard pipes. [Windows playback and editing](../crates/media/src/windows) use native media APIs. The grid and lists only render visible rows. Opening a clip starts its player and timeline. Going back drops the player and strip while keeping recently used thumbnails, peak arrays and edits in memory. See the [gallery measurements](research.md#preview-9-gallery-memory).
 
 ## Preview verification
+
+### Preview 9
+
+The local offline suites passed **240 tests on Linux** and **232 Windows x64 tests under Wine 11**, including five separate graphics and desktop checks. The live GitHub conditional request test also passed on each platform. Formatting, Linux Clippy and Windows MSVC Clippy passed. The Windows ZIP used the GNU toolchain and LLD. Both programs reported `0.1.0-preview.9` in their resources and command output. We verified imports, behavior with missing media components, tray startup and shutdown, archive contents and sample decoding. The gallery version check used Wine with replacement ICU support.
+
+- The [recorder runs](recorder-soak.md) cover 24 simulated hours per replay length on each platform, continuous recording with virtual sources, repeated saves and 100 short sessions. The [gallery measurements](research.md#preview-9-gallery-memory) include 1,000 Favorites round trips, 34 fullscreen cycles and 26 editor reopens. The PowerShell sampler wrote each row while running and reported missing counters while testing with real Linux processes and simulated Windows counters.
+- In the Linux development gallery, a three-track recording produced different peaks for game, mic and recorded mix. Returning to the recorded mix reused its peaks. Trimming at two waveform positions exported one audio track with 5.27 seconds of video. The original bytes were unchanged. A blocked development decoder was cancelled before renaming and permanently deleting a disposable file.
+- The Windows gallery under Wine used test-only compatibility changes and substitute frames. Checks included 100% and 150% scaling, restoring a maximized window, cursor hiding, fast and slow double-clicks, seeking and repeated entry and exit. We tested the Windows waveform reader separately against real recordings.
+
+Preview 9 also includes the fixes made after Preview 8. The following checks were performed on that earlier build.
+
+- The Linux gallery showed all 12 numbered intervals of a 30.92-second, 58 fps clip with a single keyframe. Delaying each seek also exercised switching, renaming and permanently deleting a clip while its timeline was loading.
+- Under Wine, the Windows recorder saved prerecorded H.264 with the replay hotkey. The overlay stayed over the test game at 100% and 150% display scaling, let clicks through and disappeared after 2.7 seconds. A failed save produced no success message.
+- The Windows gallery used the same test-only compatibility changes as Preview 8. Cancelling a delete, replacing a file during confirmation and holding a lock that prevented deletion all left the file intact. Native Windows thumbnail decoding, exclusive fullscreen and capture exclusion still need a Windows PC.
+
+The next hardware pass should check real game capture and frame times, GPU and codec behavior, audio timing, longer sessions, hardware video playback, and switching monitors at different scales.
 
 ### Preview 8
 

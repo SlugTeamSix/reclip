@@ -4,14 +4,21 @@ members = ["crates/core", "crates/video", "crates/media", "crates/gallery", "cra
 
 [workspace.package]
 edition = "2024"
-version = "0.1.0-preview.8"
+version = "0.1.0"
 license = "MIT"
 publish = false
 
 [profile.dev]
-debug = 0
+debug = false
+split-debuginfo = "off"
+strip = "symbols"
 
 [profile.release]
+debug = false
+split-debuginfo = "off"
 strip = "symbols"
+debug-assertions = false
+overflow-checks = false
+incremental = false
 lto = "thin"
 codegen-units = 8
