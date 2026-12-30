@@ -17,6 +17,7 @@ mod hover;
 mod organize;
 mod panels;
 mod presets;
+mod settings;
 mod shortcuts;
 mod sliders;
 mod storage;

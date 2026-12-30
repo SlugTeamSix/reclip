@@ -325,7 +325,9 @@ impl Gallery {
             )
             .child("Settings")
             .on_click(cx.listener(|app, _, w, cx| {
-                let panel = if app.snapshot.shortcut_conflict() && app.library_error.is_none() {
+                let panel = if app.library_error.is_some() {
+                    Panel::Storage
+                } else if app.snapshot.shortcut_conflict() {
                     Panel::Shortcuts
                 } else {
                     Panel::Recorder
@@ -351,7 +353,11 @@ impl Gallery {
             } else {
                 66.
             }))
-            .left(px(if self.panel.is_some() { 0. } else { sidebar }))
+            .left(px(if self.panel.is_some() && !self.in_settings() {
+                0.
+            } else {
+                sidebar
+            }))
             .right_0()
             .justify_center()
             .child(
@@ -504,7 +510,11 @@ impl Gallery {
             } else {
                 window.focus_next(cx);
             }
-            if self.panel.is_some() && !self.panel_focus.contains_focused(window, cx) {
+            // Keep focus inside a dialog. The title bar works beside settings.
+            if self.panel.is_some()
+                && !self.in_settings()
+                && !self.panel_focus.contains_focused(window, cx)
+            {
                 window.focus(&self.panel_focus, cx);
                 window.focus_next(cx);
             }
@@ -526,6 +536,12 @@ impl Gallery {
             }
         } else if let Some(panel) = self.panel {
             match (key, panel) {
+                ("," | "l", _) if mods.control && panel.is_settings() && !event.is_held => {
+                    self.change_panel(None, window, cx);
+                    if key == "l" {
+                        self.show_library(cx);
+                    }
+                }
                 ("f5", Panel::Windows) => self.send(Command::Refresh, cx),
                 ("f5", Panel::Audio) if self.audio.choosing == Some(Picker::App) => {
                     self.send(Command::ListApps, cx)
@@ -601,7 +617,13 @@ impl Render for Gallery {
         let watching = self.fullscreen.is_some();
         let viewport = window.viewport_size();
         let width = f32::from(viewport.width);
-        let sidebar = if !watching && self.editor.is_some() && width >= 948. {
+        let settings = self.panel.filter(|panel| !watching && panel.is_settings());
+        let menu = if settings.is_some() {
+            Self::settings_menu_width(width)
+        } else {
+            0.
+        };
+        let sidebar = if !watching && settings.is_none() && self.editor.is_some() && width >= 948. {
             (width * 0.235).clamp(265., 318.)
         } else {
             0.
@@ -612,7 +634,10 @@ impl Render for Gallery {
             self.request_previews(cx);
         }
         let mut content = column().relative().flex_1().min_h(px(0.));
-        if watching && let Some(editor) = &self.editor {
+        if let Some(panel) = settings {
+            let height = f32::from(viewport.height) - titlebar::HEIGHT;
+            content = content.child(self.settings_page(panel, menu, height, cx));
+        } else if watching && let Some(editor) = &self.editor {
             content = content.child(self.fullscreen_view(editor, cx));
         } else {
             if let Some(message) = self.warning()
@@ -631,10 +656,11 @@ impl Render for Gallery {
         // Keep the active job reachable even if a rescan, a folder change
         // or a preview error removes the timeline.
         if let Some(task) = &self.exporting
-            && self
-                .editor
-                .as_ref()
-                .is_none_or(|e| e.info.is_none() || e.error.is_some())
+            && (settings.is_some()
+                || self
+                    .editor
+                    .as_ref()
+                    .is_none_or(|e| e.info.is_none() || e.error.is_some()))
         {
             content = content.child(self.export_progress(task, compact, cx).px(px(16.)));
         }
@@ -656,16 +682,16 @@ impl Render for Gallery {
             .capture_any_mouse_up(cx.listener(Self::finish_drag))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::finish_drag))
             .when(!watching, |root| {
-                root.child(self.header(sidebar, width, window, cx))
+                root.child(self.header(sidebar.max(menu), width, window, cx))
             })
-            .child(content.when_some(self.panel, |r, panel| {
-                r.child(self.panel_view(panel, f32::from(viewport.height) - titlebar::HEIGHT, cx))
-            }))
+            .child(content.children(self.panel.and_then(|panel| {
+                self.dialog(panel, f32::from(viewport.height) - titlebar::HEIGHT, cx)
+            })))
             .when_some(
                 self.toast
                     .as_ref()
                     .filter(|_| self.deletion.is_none() && self.rename.is_none()),
-                |r, toast| r.child(self.notice(toast, sidebar, cx)),
+                |r, toast| r.child(self.notice(toast, sidebar.max(menu), cx)),
             )
             .when_some(self.drag.as_ref(), |r, drag| {
                 r.child(

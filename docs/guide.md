@@ -18,6 +18,8 @@ Everything Reclip can do, in more detail than the [README](../README.md). New he
 
 ## Recording
 
+Click the gear or press **Ctrl+,** for settings. The page has its own menu on the left. The title bar still works there, so you can save a replay or mute your mic. **Back** or **Esc** returns to your clips, or to the clip you were editing.
+
 ### What gets recorded
 
 - **Known games** manages automatic detection. Reclip includes [279 executable names for 259 game labels](games.md). **Add missing games** restores all absent defaults. For another game, type its filename or choose **Browse**. Use `*` for a part that changes between updates, such as `Game_*.exe`. Avoid shared launchers and browsers.
@@ -35,7 +37,7 @@ Everything Reclip can do, in more detail than the [README](../README.md). New he
 - **An interrupted replay stays available.** If the game freezes, minimizes or closes, **F8**, the tray and **Save replay** still save its last footage. New footage replaces it as soon as recording starts again. After a game closes or minimizes, saving that footage once also frees its memory.
 - **Pause** clears the unsaved replay and persists across restarts. Changing the audio source clears it too. Save first.
 - [**Settings → Recorder → On save**](settings.png) offers **Overlay**, **Sound**, **Both** or **Off**. The [save overlay](save-overlay.png) briefly shows the saved duration at the top left of your game. It lets clicks through and keeps the game focused. Exclusive fullscreen can hide it. Try borderless mode or choose **Both** for an audible cue too. When the gallery has focus, it shows **Show in folder** instead. Errors still appear.
-- **Clips folder** starts at `Videos\Reclip`. Changing it switches the gallery and future saves, leaving older files in place. Use the folder icon to open it. Settings live in `%LOCALAPPDATA%\Reclip\settings.json`. If that file can't be read, Reclip starts paused and keeps a copy named `settings.invalid.json`.
+- **Settings → Storage → Clips folder** starts at `Videos\Reclip`. Changing it switches the gallery and future saves, leaving older files in place. Use the folder icon to open it. Settings live in `%LOCALAPPDATA%\Reclip\settings.json`. If that file can't be read, Reclip starts paused and keeps a copy named `settings.invalid.json`.
 - **Start with Windows** opens the recorder quietly in the tray at sign-in. It starts off. If you move the folder, turn it on again from the new location.
 
 ### Quality and memory

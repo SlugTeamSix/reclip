@@ -1,6 +1,6 @@
 use gpui::{
     Context, Div, ElementId, Entity, FontWeight, PathPromptOptions, Role, ScrollStrategy, Toggled,
-    Window, div, prelude::*, px, relative, rgb, rgba, uniform_list,
+    Window, div, prelude::*, px, relative, rgb, uniform_list,
 };
 use reclip_core::{
     Audio, Command, CustomQuality, GameWindow, MAX_SECONDS, MIN_SECONDS, MicStatus, Quality, State,
@@ -154,114 +154,16 @@ impl Gallery {
             ))
     }
 
-    pub fn panel_view(&self, panel: Panel, height: f32, cx: &mut Context<Self>) -> Div {
-        let compact = height < 622.;
-        let heading = "Settings";
-        let header = row()
-            .flex_shrink_0()
-            .gap(px(8.))
-            .pl(px(24.))
-            .pr(px(14.))
-            .h(px(if compact { 44. } else { 58. }))
-            .child(title(heading).text_size(px(20.)))
-            .child(spacer())
-            .child(
-                small("close-panel", "Close (Esc)", Icon::Close)
-                    .on_click(cx.listener(|app, _, window, cx| app.change_panel(None, window, cx))),
-            );
-        let tabs = row()
-            .id("tabs")
-            .role(Role::TabList)
-            .px(px(24.))
-            .gap(px(16.))
-            .flex_shrink_0()
-            .children(
-                [
-                    (Panel::Recorder, "Recorder"),
-                    (Panel::Audio, "Audio"),
-                    (Panel::Storage, "Storage"),
-                    (Panel::Games, "Known games"),
-                    (Panel::Windows, "Open windows"),
-                    (Panel::Shortcuts, "Shortcuts"),
-                    (Panel::Appearance, "Appearance"),
-                    (Panel::Updates, "Updates"),
-                ]
-                .into_iter()
-                .map(|(tab, label)| {
-                    control(label, label)
-                        .role(Role::Tab)
-                        .aria_selected(panel == tab)
-                        .h(px(if compact { 33. } else { 37. }))
-                        .rounded(px(0.))
-                        .border_b_2()
-                        .when(panel == tab, |b| {
-                            b.border_color(rgb(primary()))
-                                .font_weight(FontWeight::SEMIBOLD)
-                        })
-                        .when(panel != tab, |b| {
-                            b.text_color(rgb(MUTED))
-                                .border_color(rgb(PANEL))
-                                .hover(|s| s.text_color(rgb(TEXT)).border_color(rgb(BORDER)))
-                        })
-                        .child(label)
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            app.change_panel(Some(tab), window, cx)
-                        }))
-                }),
-            );
-        let body = match panel {
-            Panel::Recorder => self.recorder(compact, cx).into_any_element(),
-            Panel::Audio => self.audio_settings(compact, cx).into_any_element(),
-            Panel::Storage => self.storage_panel(compact, cx).into_any_element(),
-            Panel::Filters => return self.filters_dialog(height, cx),
-            Panel::Rename => return self.rename_dialog(cx),
-            Panel::Balance => return self.balance_dialog(cx),
-            Panel::Shortcuts => self.shortcuts(compact, cx).into_any_element(),
-            Panel::Appearance => self.appearance_panel(compact, cx).into_any_element(),
-            Panel::Updates => self.updates_panel(compact, cx).into_any_element(),
-            Panel::Games => self.games(cx).into_any_element(),
-            Panel::Windows => self.windows(cx).into_any_element(),
-            Panel::Export => return self.export_menu(cx),
-            Panel::Delete => return self.delete_dialog(cx),
-        };
-        row()
-            .absolute()
-            .inset_0()
-            .justify_center()
-            .child(
-                div()
-                    .id("backdrop")
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .bg(rgba(0x000000ae))
-                    .on_click(cx.listener(|app, _, window, cx| app.change_panel(None, window, cx))),
-            )
-            .child(
-                column()
-                    .id("panel")
-                    .track_focus(&self.panel_focus)
-                    .tab_group()
-                    .role(Role::Dialog)
-                    .aria_label(heading)
-                    .occlude()
-                    .w(px(756.))
-                    .max_w(relative(0.94))
-                    .h(px(
-                        (height - if compact { 16. } else { 40. }).clamp(320., 734.)
-                    ))
-                    .rounded(px(10.))
-                    .bg(rgb(PANEL))
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .shadow_lg()
-                    .overflow_hidden()
-                    .capture_any_mouse_down(cx.listener(Self::hear_button))
-                    .child(header)
-                    .child(tabs)
-                    .child(rule())
-                    .child(body),
-            )
+    /// A panel in front of the clips. Settings have their own page.
+    pub fn dialog(&self, panel: Panel, height: f32, cx: &mut Context<Self>) -> Option<Div> {
+        Some(match panel {
+            Panel::Filters => self.filters_dialog(height, cx),
+            Panel::Rename => self.rename_dialog(cx),
+            Panel::Balance => self.balance_dialog(cx),
+            Panel::Export => self.export_menu(cx),
+            Panel::Delete => self.delete_dialog(cx),
+            _ => return None,
+        })
     }
 
     pub(super) fn audio_source(&self, compact: bool, cx: &mut Context<Self>) -> Button {
@@ -317,7 +219,7 @@ impl Gallery {
             )
     }
 
-    fn recorder(&self, compact: bool, cx: &mut Context<Self>) -> Button {
+    pub(super) fn recorder(&self, compact: bool, cx: &mut Context<Self>) -> Button {
         let state = &self.snapshot;
         let settings = &state.settings;
         let (color, label) = self.status();
@@ -379,7 +281,6 @@ impl Gallery {
                 }),
             );
         let custom = settings.quality == Quality::Custom;
-        let audio = self.audio_source(compact, cx);
         let status = row().flex_shrink_0().gap(px(10.)).child(dot(color)).child(
             column()
                 .gap(px(4.))
@@ -444,31 +345,22 @@ impl Gallery {
             matches!(state.state, State::Recording { .. }),
             |r| {
                 r.child(spacer()).child(
-                    muted("Changing quality or the audio source clears the replay.")
+                    muted("Changing it clears the replay.")
                         .text_size(px(12.))
                         .text_color(rgb(ALERT)),
                 )
             },
         );
-        let audio_controls = row()
-            .gap(px(16.))
-            .child(title("Audio"))
-            .child(audio)
-            .child(divider())
-            .child(self.mic_control(true, cx));
         let warning = self.warning();
-        // Use the available height for breathing room. Keep a small minimum
-        // between groups on shorter displays before switching to scrolling.
-        let gap = if compact { 3. } else { 7. };
+        let gap = if compact { 12. } else { 22. };
         column()
             .id("options")
             .flex_1()
-            .justify_between()
             .min_h(px(0.))
             .overflow_y_scroll()
             .gap(px(gap))
             .px(px(24.))
-            .py(px(if compact { 6. } else { 21. }))
+            .py(px(gap))
             .child(status)
             .when_some(warning, |c, text| {
                 c.child(
@@ -490,56 +382,33 @@ impl Gallery {
                     .child(quality)
                     .when(custom, |c| c.child(self.custom_quality(cx))),
             )
-            .child(
-                column()
-                    .gap(px(4.))
-                    .flex_shrink_0()
-                    .child(audio_controls)
-                    .child(
-                        row()
-                            .gap(px(10.))
-                            .child(
-                                muted(match settings.audio {
-                                    Audio::Off => {
-                                        "Clips will be silent, including your mic.".to_owned()
-                                    }
-                                    Audio::Game => self.recorded_sources(),
-                                    Audio::System => {
-                                        "Includes calls and notifications on the default output."
-                                            .into()
-                                    }
-                                })
-                                .min_w(px(0.))
-                                .truncate()
-                                .text_size(px(12.)),
-                            )
-                            .child(spacer())
-                            .child(
-                                control("mix-settings", "Audio settings")
-                                    .h(px(20.))
-                                    .text_size(px(12.))
-                                    .hover(|s| s.text_color(rgb(MUTED)))
-                                    .child("Audio settings")
-                                    .child(icon(Icon::Reveal, 13.))
-                                    .on_click(cx.listener(|app, _, w, cx| {
-                                        app.change_panel(Some(Panel::Audio), w, cx)
-                                    })),
-                            ),
-                    ),
-            )
-            .child(self.feedback_controls(compact, cx))
-            .when(cfg!(windows), |c| c.child(self.border_control(cx)))
             .child(rule())
+            .child(self.feedback_controls(cx))
+            .when(cfg!(windows), |c| {
+                c.child(self.startup_control(cx))
+                    .child(self.border_control(cx))
+            })
+    }
+
+    fn startup_control(&self, cx: &mut Context<Self>) -> Div {
+        let startup = self.snapshot.start_on_login;
+        row()
+            .flex_shrink_0()
+            .gap(px(12.))
             .child(
-                column()
-                    .flex_shrink_0()
-                    .gap(px(6.))
-                    .child(self.storage(cx))
-                    .when(!compact, |c| {
-                        c.child(
-                    muted("The gallery shows the new folder. Existing clips stay where they are.")
-                        .text_size(px(12.)))
-                    }),
+                checkbox("start-login", "Start with Windows", startup)
+                    .h(px(28.))
+                    .hover(|s| s.text_color(rgb(MUTED)))
+                    .tooltip(hint("Disable before moving the program."))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.send(Command::SetStartOnLogin(!startup), cx)
+                    })),
+            )
+            .child(
+                muted("Opens quietly in the tray when you sign in.")
+                    .text_size(px(12.))
+                    .truncate()
+                    .min_w(px(0.)),
             )
     }
 
@@ -562,59 +431,8 @@ impl Gallery {
         }
     }
 
-    pub(super) fn mic_control(&self, compact: bool, cx: &mut Context<Self>) -> Div {
-        let settings = &self.snapshot.settings;
-        let off = settings.audio == Audio::Off;
-        let enabled = settings.mic_enabled();
-        let description = self.mic_hint();
-        let (message, color) = match &self.snapshot.microphone {
-            _ if off => ("Choose Game or All apps to use your mic.", MUTED),
-            _ if !enabled => ("Mic off", MUTED),
-            MicStatus::Inactive => ("Uses the selected input while recording.", MUTED),
-            MicStatus::Starting => ("Connecting to your mic…", MUTED),
-            MicStatus::Live => ("Recording from the selected input.", TEXT),
-            MicStatus::Unavailable(_) => ("Mic unavailable. Check the selected input.", ALERT),
-        };
-        row()
-            .flex_shrink_0()
-            .gap(px(12.))
-            .child(
-                checkbox("record-mic", "Record microphone", enabled)
-                    .h(px(28.))
-                    .aria_description(description)
-                    .tooltip(hint(description))
-                    .when(off, |b| {
-                        b.opacity(0.6)
-                            .tab_stop(false)
-                            .cursor(gpui::CursorStyle::Arrow)
-                    })
-                    .when(!off, |b| {
-                        b.hover(|s| s.text_color(rgb(MUTED))).on_click(cx.listener(
-                            move |app, _, _, cx| app.send(Command::SetMicrophone(!enabled), cx),
-                        ))
-                    }),
-            )
-            .when(!compact, |r| {
-                r.child(
-                    muted(message)
-                        .text_size(px(12.))
-                        .text_color(rgb(color))
-                        .min_w(px(0.))
-                        .truncate()
-                        .id("mic-status")
-                        .tooltip(hint(match &self.snapshot.microphone {
-                            MicStatus::Unavailable(reason) => reason.clone(),
-                            _ => description.to_owned(),
-                        })),
-                )
-            })
-            .when_some(self.mic_permissions(compact), |r, button| {
-                r.when(!compact, |r| r.child(spacer())).child(button)
-            })
-    }
-
     /// A way to fix a blocked microphone, shown only when there is a problem.
-    pub(super) fn mic_permissions(&self, compact: bool) -> Option<Button> {
+    pub(super) fn mic_permissions(&self) -> Option<Button> {
         let blocked = cfg!(windows)
             && self.snapshot.settings.mic_enabled()
             && matches!(self.snapshot.microphone, MicStatus::Unavailable(_));
@@ -624,12 +442,8 @@ impl Gallery {
                 .px(px(6.))
                 .text_size(px(12.))
                 .hover(|s| s.bg(rgb(HOVER)))
-                .when(compact, |b| b.text_color(rgb(ALERT)))
-                .child(if compact {
-                    "Mic unavailable"
-                } else {
-                    "Mic permissions"
-                })
+                .text_color(rgb(ALERT))
+                .child("Mic unavailable")
                 .tooltip(hint("Open Windows microphone permissions"))
                 .child(icon(Icon::Reveal, 14.).text_color(rgb(MUTED)))
                 .on_click(|_, _, cx| cx.open_url("ms-settings:privacy-microphone"))
@@ -711,7 +525,7 @@ impl Gallery {
             )
     }
 
-    fn recorded_sources(&self) -> String {
+    pub(super) fn recorded_sources(&self) -> String {
         let settings = &self.snapshot.settings;
         let mut names: Vec<_> = settings
             .game_sound
@@ -724,7 +538,7 @@ impl Gallery {
                 .map(|app| crate::audio::app_name(&app.exe)),
         );
         match names.as_slice() {
-            [] => "No game or app sound. Choose some in Audio settings.".into(),
+            [] => "No game or app sound. Tick some below.".into(),
             [one] if settings.game_sound => format!("Includes {one} and apps it launches."),
             [one] => format!("Includes {one}."),
             [first @ .., last] => format!("Includes {} and {last}.", first.join(", ")),
@@ -802,7 +616,7 @@ impl Gallery {
             )
     }
 
-    fn games(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn games(&self, cx: &mut Context<Self>) -> Div {
         let settings = &self.snapshot.settings;
         let auto = settings.auto;
         column()
@@ -852,7 +666,7 @@ impl Gallery {
                 row()
                     .gap(px(9.))
                     .flex_shrink_0()
-                    .child(title("Known games"))
+                    .child(title("Games"))
                     .child(muted(settings.games.len().to_string()))
                     .child(spacer())
                     .when(self.missing_games, |r| r.child(
@@ -861,13 +675,6 @@ impl Gallery {
                             .tooltip(hint("Add all built-in game names, including any you previously removed. Keep custom entries."))
                             .on_click(cx.listener(|app,_,_,cx|app.send(Command::AddMissingGames,cx))),
                     ))
-                    .child(
-                        action("running", "Choose from open windows", false)
-                            .child("Open windows")
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                app.change_panel(Some(Panel::Windows), window, cx)
-                            })),
-                    )
                     .child(
                         action("browse-game", "Browse for a game executable", false)
                             .child("Browse")
@@ -924,7 +731,7 @@ impl Gallery {
             )
     }
 
-    fn windows(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn windows(&self, cx: &mut Context<Self>) -> Div {
         let windows = &self.snapshot.windows;
         column()
             .gap(px(13.))

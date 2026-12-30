@@ -145,7 +145,6 @@ impl Gallery {
                         .line_height(px(19.)),
                     ),
             )
-            .child(spacer())
             .child(rule())
             .child(
                 column()

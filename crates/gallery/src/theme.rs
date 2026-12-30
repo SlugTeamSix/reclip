@@ -300,6 +300,10 @@ pub enum Icon {
     #[cfg(windows)]
     CopyFile,
     Reveal,
+    Record,
+    Keyboard,
+    Window,
+    Drop,
     Settings,
     Refresh,
     Add,
@@ -376,6 +380,16 @@ pub fn icon(glyph: Icon, size: f32) -> Svg {
         Reveal => {
             stroke!(r#"<path d="M12 4H6Q3 4 3 7v11q0 3 3 3h11q3 0 3-3v-6M14 3h7v7M10 14 21 3"/>"#)
         }
+        Record => stroke!(
+            r#"<circle cx="12" cy="12" r="9.5"/><circle cx="12" cy="12" r="4" fill="black" stroke="none"/>"#
+        ),
+        Keyboard => stroke!(
+            r#"<rect x="2" y="5" width="20" height="14" rx="2.5"/><path d="M6 9.5h.1M10 9.5h.1M14 9.5h.1M18 9.5h.1M8 14.5h8"/>"#
+        ),
+        Window => {
+            stroke!(r#"<rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="M3 9h18"/>"#)
+        }
+        Drop => stroke!(r#"<path d="M12 2.5q7 7.5 7 12a7 7 0 0 1-14 0q0-4.5 7-12Z"/>"#),
         Settings => stroke!(
             r#"<path d="m10 2-.7 2.6-2.1 1.2L4.6 5 2.4 8.7 4.2 11v2l-1.8 2.3L4.6 19l2.6-.8 2.1 1.2L10 22h4l.7-2.6 2.1-1.2 2.6.8 2.2-3.7-1.8-2.3v-2l1.8-2.3L19.4 5l-2.6.8-2.1-1.2L14 2Z"/><circle cx="12" cy="12" r="3.4"/>"#
         ),

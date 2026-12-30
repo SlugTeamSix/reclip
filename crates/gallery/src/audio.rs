@@ -256,17 +256,24 @@ impl Gallery {
             .h(px(30.))
             .flex_shrink_0()
             .gap(px(8.))
-            .child(name.w(px(154.)).flex_shrink_0())
+            .child(name.w(px(154.)).min_w(px(116.)).flex_shrink(1.))
             .child(
                 self.slider(Track::Audio(knob), knob.fraction(value), cx)
                     .flex_1()
-                    .min_w(px(0.)),
+                    .min_w(px(130.)),
             )
             .child(mono(format!("{value}%")).w(px(40.)).text_right())
-            .child(meter.w(px(178.)).flex_none().pl(px(10.)))
+            .child(
+                meter
+                    .flex_grow(0.)
+                    .flex_shrink(1.)
+                    .flex_basis(px(178.))
+                    .min_w(px(126.))
+                    .pl(px(10.)),
+            )
             .child(match remove {
-                Some(button) => row().w(px(30.)).child(button),
-                None => row().w(px(30.)),
+                Some(button) => row().flex_none().w(px(30.)).child(button),
+                None => row().flex_none().w(px(30.)),
             })
     }
 
@@ -652,14 +659,12 @@ impl Gallery {
             .flex_shrink_0()
             .gap(px(20.))
             .child(title("Audio source"))
-            .child(self.audio_source(true, cx))
-            .when(matches!(state.state, State::Recording { .. }), |r| {
-                r.child(spacer()).child(
-                    muted("Changing it clears the replay.")
-                        .text_size(px(12.))
-                        .text_color(rgb(ALERT)),
-                )
-            });
+            .child(self.audio_source(true, cx));
+        let included = match settings.audio {
+            Audio::Off => "Clips will be silent, including your mic.".to_owned(),
+            Audio::Game => self.recorded_sources(),
+            Audio::System => "Includes calls and notifications on the default output.".into(),
+        };
         let picker = action("mic-device", "Choose microphone", false)
             .flex_1()
             .flex_shrink(1.)
@@ -686,7 +691,7 @@ impl Gallery {
             .gap(px(10.))
             .child(div().w(px(112.)).child("Mic input"))
             .child(picker)
-            .children(self.mic_permissions(true))
+            .children(self.mic_permissions())
             .when(test, |r| {
                 r.child(
                     action("test-input", monitor_label, false)
@@ -747,7 +752,23 @@ impl Gallery {
             .gap(px(gap))
             .px(px(24.))
             .py(px(if compact { 10. } else { 18. }))
-            .child(source)
+            .child(
+                column().flex_shrink_0().gap(px(2.)).child(source).child(
+                    row()
+                        .gap(px(12.))
+                        .text_size(px(12.))
+                        .child(muted(included).text_size(px(12.)).min_w(px(0.)).truncate())
+                        .child(spacer())
+                        .when(matches!(state.state, State::Recording { .. }), |r| {
+                            r.child(
+                                muted("Changing it clears the replay.")
+                                    .flex_shrink_0()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(ALERT)),
+                            )
+                        }),
+                ),
+            )
             .when_some(state.warning.as_ref(), |c, message| {
                 c.child(
                     muted(message.clone())
@@ -787,9 +808,8 @@ impl Gallery {
             .child(option().child(tracks).child(help(track_help)))
     }
 
-    pub(super) fn feedback_controls(&self, compact: bool, cx: &mut Context<Self>) -> Div {
+    pub(super) fn feedback_controls(&self, cx: &mut Context<Self>) -> Div {
         let feedback = self.snapshot.settings.save_feedback;
-        let startup = self.snapshot.start_on_login;
         let choices = [
             (SaveFeedback::Notification, "Overlay"),
             (SaveFeedback::Sound, "Sound"),
@@ -804,7 +824,7 @@ impl Gallery {
             .bg(rgb(WELL))
             .children(choices.map(|(choice, name)| {
                 segment(("feedback", choice as usize), name, choice == feedback)
-                    .h(px(if compact { 24. } else { 28. }))
+                    .h(px(28.))
                     .child(name)
                     .tooltip(hint(match choice {
                         SaveFeedback::Notification => "Show a Clip saved overlay over the game",
@@ -816,17 +836,11 @@ impl Gallery {
                         app.send(Command::SetSaveFeedback(choice), cx)
                     }))
             }));
-        row().flex_shrink_0().gap(px(10.))
+        column()
+            .flex_shrink_0()
+            .gap(px(8.))
             .child(title("On save"))
             .child(buttons)
-            .when(cfg!(windows), |r| {
-                let start = checkbox("start-login", "Start with Windows", startup)
-                    .tooltip(hint("Open quietly in the tray when you sign in. Disable before moving the program."))
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.send(Command::SetStartOnLogin(!startup), cx)
-                    }));
-                r.child(divider()).child(start)
-            })
     }
 
     pub(super) fn mix_bar(&self, balance: TrackMix, cx: &mut Context<Self>) -> Div {

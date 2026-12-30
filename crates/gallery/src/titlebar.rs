@@ -94,20 +94,19 @@ impl Gallery {
             .bg(rgb(0x202020))
             .border_b_1()
             .border_color(rgb(BORDER))
-            .child(
-                self.toolbar(sidebar, width, cx)
-                    .relative()
-                    .when(self.panel.is_some(), |r| {
-                        r.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .occlude()
-                                .bg(rgba(0x00000070))
-                                .when(CUSTOM, |d| d.window_control_area(WindowControlArea::Drag)),
-                        )
-                    }),
-            )
+            .child(self.toolbar(sidebar, width, cx).relative().when(
+                self.panel.is_some() && !self.in_settings(),
+                |r| {
+                    r.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .occlude()
+                            .bg(rgba(0x00000070))
+                            .when(CUSTOM, |d| d.window_control_area(WindowControlArea::Drag)),
+                    )
+                },
+            ))
             .when(CUSTOM, |r| {
                 r.child(divider().mr(px(4.)))
                     .child(caption_button(
@@ -154,9 +153,7 @@ impl Gallery {
             .aria_description(description)
             .tooltip(hint(description))
             .when(settings.audio == Audio::Off, |b| {
-                b.on_click(
-                    cx.listener(|app, _, w, cx| app.change_panel(Some(Panel::Recorder), w, cx)),
-                )
+                b.on_click(cx.listener(|app, _, w, cx| app.change_panel(Some(Panel::Audio), w, cx)))
             })
             .when(settings.audio != Audio::Off, |b| {
                 b.role(Role::CheckBox)
@@ -174,8 +171,11 @@ impl Gallery {
     fn toolbar(&self, sidebar: f32, width: f32, cx: &mut Context<Self>) -> Div {
         let (color, status) = self.status();
         let wide = width >= 948.;
-        let clip = self.editor.as_ref().map(|e| &e.clip);
-        let video = self.editor.as_ref().and_then(|e| e.info.as_ref());
+        let settings = self.in_settings();
+        // The settings page covers the open clip.
+        let editor = self.editor.as_ref().filter(|_| !settings);
+        let clip = editor.map(|e| &e.clip);
+        let video = editor.and_then(|e| e.info.as_ref());
         let ready = self.can_save();
         let (save_label, save_hint) = if self.snapshot.save_queued {
             (
@@ -239,6 +239,20 @@ impl Gallery {
                                     .mt(px(2.)),
                             ),
                     )
+                    .when(settings, |r| {
+                        r.child(
+                            control("leave-settings", "Close settings (Esc)")
+                                .h(px(32.))
+                                .px(px(8.))
+                                .hover(|s| s.bg(rgb(HOVER)))
+                                .child(icon(Icon::Back, 17.))
+                                .when(sidebar >= 230., |b| b.child("Back"))
+                                .tooltip(hint("Close settings (Esc)"))
+                                .on_click(
+                                    cx.listener(|app, _, w, cx| app.change_panel(None, w, cx)),
+                                ),
+                        )
+                    })
                     .when(clip.is_some(), |r| {
                         r.child(
                             control("library", "Back to clips (Ctrl+L)")
@@ -317,7 +331,7 @@ impl Gallery {
             )
             .child(self.mic_button(cx))
             .child(
-                action("save", save_label, ready && self.editor.is_none())
+                action("save", save_label, ready && editor.is_none())
                     .gap(px(8.))
                     .h(px(29.))
                     .px(px(9.))
@@ -346,11 +360,10 @@ impl Gallery {
                     }),
             )
             .child(
-                small("settings", "Recording settings (Ctrl+,)", Icon::Settings)
+                small("settings", "Settings (Ctrl+,)", Icon::Settings)
                     .ml(px(9.))
-                    .on_click(
-                        cx.listener(|app, _, w, cx| app.change_panel(Some(Panel::Recorder), w, cx)),
-                    ),
+                    .when(settings, |b| b.bg(rgb(TINT)))
+                    .on_click(cx.listener(|app, _, w, cx| app.toggle_settings(w, cx))),
             )
     }
 }

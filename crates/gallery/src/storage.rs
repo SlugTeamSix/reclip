@@ -259,7 +259,7 @@ impl Gallery {
         let explanation = format!(
             "With a limit on, Reclip moves older replays to the {BIN} when the gallery is closed. The newest replay stays."
         );
-        let exceptions = "Only unstarred replays saved from Preview 8 onward count. Renamed clips, imports and exports stay in your folder.";
+        let exceptions = "Only unstarred replays recorded by Reclip count. Renamed clips, imports and exports stay in your folder.";
         let over = supported && current.is_some_and(|gb| usage.replay_bytes > u64::from(gb) * GB);
         let limit_block = column()
             .flex_shrink_0()

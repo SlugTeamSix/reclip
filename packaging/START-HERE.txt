@@ -8,7 +8,7 @@ Windows 11 N needs the Media Feature Pack in Optional features and a restart.
 Check your mic
   Reclip records the selected Windows microphone while recording a game
   or window. The mic starts enabled unless you chose Audio Off. Click the
-  mic in the title bar, use the tray menu, or open Settings > Recorder
+  mic in the title bar, use the tray menu, or open Settings > Audio
   to turn it off. This also removes your mic from the unsaved replay.
   Video and game sound stay in the buffer. Earlier saves stay unchanged.
 
@@ -39,8 +39,8 @@ Record
   If the game freezes, minimizes or closes, you can still save its last
   footage until new footage replaces it.
 
-  Settings > Recorder lets you choose the clips folder, quality and replay
-  length (20-120 seconds). Custom quality lets you set the resolution,
+  Settings > Recorder lets you choose the quality and replay length
+  (20-120 seconds). Settings > Storage has the clips folder. Custom quality lets you set the resolution,
   frame rate and bitrate, such as 720p at 60 fps and 7 Mbps. Changing the
   quality or audio source, or choosing Pause, clears the unsaved replay.
   Hide capture border asks Windows to remove the yellow outline. Other
