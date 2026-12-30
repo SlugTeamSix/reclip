@@ -1,7 +1,7 @@
 //! Media Foundation encoder discovery and negotiation. A candidate must
 //! accept the same DXGI device as WGC before it can be a hardware path.
 
-use std::{ptr, slice};
+use std::{ptr, slice, thread, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use windows::{
@@ -301,6 +301,12 @@ impl Drop for Transform {
                 let _ = self.mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
             }
             let _ = self.activation.ShutdownObject();
+        }
+        // NVIDIA's worker can still be waiting on the encoder's event lock here,
+        // and it holds no reference of its own. Let it leave before the fields
+        // below release the encoder, or it wakes up inside freed memory.
+        if self.events.is_some() {
+            thread::sleep(Duration::from_millis(250));
         }
     }
 }
