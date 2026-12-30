@@ -21,6 +21,12 @@ use anyhow::Result;
 use reclip_core::{Command, State};
 use std::{path::PathBuf, sync::mpsc};
 
+struct SavedClip {
+    path: PathBuf,
+    source: (u64, u32),
+    duration_ms: u64,
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 enum Input {
     Open,
@@ -41,7 +47,7 @@ enum Input {
         reclip_core::MicStatus,
     ),
     Ended(u64, Result<()>),
-    Saved(Result<PathBuf>),
+    Saved(Result<SavedClip>),
     Indexed(PathBuf, std::io::Result<bool>),
     Cleaned(std::io::Result<usize>),
     Inputs(Result<Vec<reclip_core::MicrophoneDevice>>),

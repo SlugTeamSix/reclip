@@ -280,6 +280,8 @@ pub enum Command {
     DismissUpdate(updates::Release),
     SetQuality(Quality),
     SetFolder(PathBuf),
+    /// Notification from the gallery, never a request to remove a file.
+    ClipDeleted(PathBuf),
     ClipRenamed {
         old: PathBuf,
         new: PathBuf,

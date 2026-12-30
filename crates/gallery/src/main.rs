@@ -170,7 +170,8 @@ impl Gallery {
                 app.stop_hover(cx);
                 app.pause_playback();
             }
-            app.previews.set_visible(visible);
+            app.previews
+                .set_visible(visible, |image| cx.drop_image(image, None));
             app.set_export_clock(visible, cx);
             if app.panel == Some(Panel::Audio) {
                 app.audio.levels = Default::default();
@@ -477,7 +478,8 @@ impl Gallery {
     }
 
     fn refresh_clips(&mut self, cx: &mut Context<Self>) {
-        self.previews.retry_failed();
+        self.previews
+            .retry_failed(|image| cx.drop_image(image, None));
         self.scan(cx);
     }
 

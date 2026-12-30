@@ -218,6 +218,7 @@ pub const DEFAULT_GAMES: &[(&str, &str)] = &[
     ("re8.exe", "Resident Evil Village"),
     ("re9.exe", "Resident Evil Requiem"),
     ("ReadyOrNot-Win64-Shipping.exe", "Ready or Not"),
+    ("ReadyOrNotSteam-Win64-Shipping.exe", "Ready or Not"),
     ("RelicCardinal.exe", "Age of Empires IV"),
     ("RimWorldWin.exe", "RimWorld"),
     ("RimWorldWin64.exe", "RimWorld"),
@@ -425,6 +426,10 @@ mod tests {
     #[test]
     fn only_game_images_get_default_labels() {
         assert_eq!(game_label("TF_WIN64.Exe"), "Team Fortress 2");
+        assert_eq!(
+            game_label("ReadyOrNotSteam-Win64-Shipping.exe"),
+            "Ready or Not"
+        );
         assert_eq!(game_label("Palworld-WinGDK-Shipping.exe"), "Palworld");
         assert_eq!(
             game_label("NotPalworld-WinGDK-Shipping.exe"),

@@ -25,12 +25,15 @@ use windows_sys::{
     core::w,
 };
 
+mod overlay;
+
 const CLASS: *const u16 = w!("Reclip.Tray.Window.v1");
 const ICON_CLICK: u32 = WM_APP + 1;
 const OPEN: u32 = WM_APP + 2;
 const EXIT: u32 = WM_APP + 3;
 const CLOSE: u32 = WM_APP + 4;
 const ARM_HOTKEY: u32 = WM_APP + 5;
+const SHOW_SAVED: u32 = WM_APP + 6;
 fn virtual_key(key: SaveKey) -> usize {
     (match key {
         SaveKey::F6 => VK_F6,
@@ -58,6 +61,7 @@ struct Context {
     tx: Sender<Input>,
     taskbar_created: u32,
     status: Arc<Mutex<Status>>,
+    pending: Mutex<Option<overlay::Notice>>,
 }
 
 static CONTEXT: OnceLock<Context> = OnceLock::new();
@@ -114,6 +118,7 @@ impl Tray {
                     tx: tx.clone(),
                     taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
                     status: shared,
+                    pending: Mutex::default(),
                 });
                 let hwnd = match create_window() {
                     Ok(value) => value,
@@ -203,15 +208,40 @@ impl Tray {
         self.registered.is_some()
     }
 
-    pub fn notify(&self, text: &str, warning: bool) {
-        let mut data = icon(self.hwnd);
-        data.uFlags = NIF_INFO;
-        data.dwInfoFlags = if warning { NIIF_WARNING } else { NIIF_INFO } | NIIF_NOSOUND;
-        wide_text(&mut data.szInfoTitle, "Reclip");
-        wide_text(&mut data.szInfo, text);
-        unsafe {
-            Shell_NotifyIconW(NIM_MODIFY, &data);
+    /// The taskbar thread owns the popup. Only the latest completed save
+    /// needs a confirmation if Explorer is still processing a tray click.
+    pub fn overlay(&self, source: (u64, u32), duration_ms: u64, gallery: Option<u32>) -> bool {
+        let Some(context) = CONTEXT.get() else {
+            return false;
+        };
+        if gallery.is_some_and(overlay::foreground) {
+            return false;
         }
+        let mut pending = context.pending.lock();
+        *pending = Some(overlay::Notice {
+            source,
+            duration_ms,
+        });
+        if unsafe { PostMessageW(self.hwnd, SHOW_SAVED, 0, 0) } == 0 {
+            *pending = None;
+            return false;
+        }
+        true
+    }
+
+    pub fn notify(&self, text: &str, warning: bool) {
+        balloon(self.hwnd, text, warning);
+    }
+}
+
+fn balloon(hwnd: HWND, text: &str, warning: bool) {
+    let mut data = icon(hwnd);
+    data.uFlags = NIF_INFO;
+    data.dwInfoFlags = if warning { NIIF_WARNING } else { NIIF_INFO } | NIIF_NOSOUND;
+    wide_text(&mut data.szInfoTitle, "Reclip");
+    wide_text(&mut data.szInfo, text);
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &data);
     }
 }
 
@@ -417,6 +447,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     return 0;
                 }
                 return (RegisterHotKey(hwnd, wp as i32, MOD_NOREPEAT, wp as u32) != 0) as isize;
+            }
+            SHOW_SAVED => {
+                let pending = context.pending.lock().take();
+                if let Some(notice) = pending
+                    && !overlay::show(hwnd, notice)
+                {
+                    balloon(hwnd, "Clip saved", false);
+                }
+                return 0;
             }
             CLOSE => {
                 DestroyWindow(hwnd);

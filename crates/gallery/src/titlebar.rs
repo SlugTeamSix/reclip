@@ -12,18 +12,12 @@ use crate::{Gallery, Panel, collection::caption, theme::*};
 pub const HEIGHT: f32 = 42.;
 pub const CUSTOM: bool = cfg!(windows);
 
-pub fn native_handle(window: &Window) -> Option<std::num::NonZeroIsize> {
-    #[cfg(windows)]
-    {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        if let RawWindowHandle::Win32(handle) =
-            HasWindowHandle::window_handle(window).ok()?.as_raw()
-        {
-            return Some(handle.hwnd);
-        }
+#[cfg(windows)]
+fn native_handle(window: &Window) -> Option<std::num::NonZeroIsize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        return Some(handle.hwnd);
     }
-    #[cfg(not(windows))]
-    let _ = window;
     None
 }
 
@@ -221,21 +215,25 @@ impl Gallery {
                             .border_r_1()
                             .border_color(rgb(BORDER))
                     })
-                    .when(wide || clip.is_none(), |r| {
-                        r.child(
-                            row()
-                                .h_full()
-                                .gap(px(8.))
-                                .when(sidebar > 0., |b| b.flex_1())
-                                .when(CUSTOM, |b| b.window_control_area(WindowControlArea::Drag))
-                                .child(icon(Icon::Logo, 22.))
-                                .child(
-                                    title("Reclip")
-                                        .text_size(px(16.))
-                                        .font_weight(FontWeight::BOLD),
-                                ),
-                        )
-                    })
+                    .child(
+                        row()
+                            .h_full()
+                            .gap(px(7.))
+                            .whitespace_nowrap()
+                            .when(sidebar > 0., |b| b.flex_1())
+                            .when(CUSTOM, |b| b.window_control_area(WindowControlArea::Drag))
+                            .child(icon(Icon::Logo, 22.))
+                            .child(
+                                title("Reclip")
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::BOLD),
+                            )
+                            .child(
+                                muted(concat!("v", env!("CARGO_PKG_VERSION")))
+                                    .text_size(px(11.))
+                                    .mt(px(2.)),
+                            ),
+                    )
                     .when(clip.is_some(), |r| {
                         r.child(
                             control("library", "Back to clips (Ctrl+L)")
@@ -243,7 +241,7 @@ impl Gallery {
                                 .px(px(8.))
                                 .hover(|s| s.bg(rgb(HOVER)))
                                 .child(icon(Icon::Back, 17.))
-                                .child("Clips")
+                                .when(width >= 810., |b| b.child("Clips"))
                                 .tooltip(hint("Back to clips (Ctrl+L)"))
                                 .on_click(cx.listener(|app, _, _, cx| app.show_library(cx))),
                         )
@@ -298,7 +296,9 @@ impl Gallery {
                     .hover(|s| s.bg(rgb(HOVER)))
                     .tooltip(hint(format!("{status} · Recording settings")))
                     .child(dot(color))
-                    .child(div().min_w(px(0.)).truncate().child(status))
+                    .when(clip.is_none() || width >= 904., |b| {
+                        b.child(div().min_w(px(0.)).truncate().child(status))
+                    })
                     .on_click(cx.listener(|app, _, w, cx| {
                         let panel = if matches!(app.snapshot.state, State::Idle)
                             && !app.detecting_games()

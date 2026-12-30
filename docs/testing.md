@@ -16,7 +16,7 @@ Open **Settings → Recorder** while idle or paused. **Test with mic** saves fiv
 
 ## Check versions and reminders
 
-Starting with Preview 5, open **Settings → Updates**. Compare the installed version with **Properties → Details → Product version** for each executable. To read both versions in PowerShell without opening the gallery or starting the recorder, pipe the output from these Windows GUI programs.
+Open **Settings → Updates**. Compare the installed version with the one beside **Reclip** in the title bar and **Properties → Details → Product version** for each executable. To read both versions in PowerShell without opening the gallery or starting the recorder, pipe the output from these Windows GUI programs.
 
 ```powershell
 .\reclip.exe --version | Out-String
@@ -73,7 +73,8 @@ If the game fails to record, check whether the built-in test works, whether Wind
 ## Check detection, startup and feedback
 
 - Try an [included game](games.md) and one you add yourself. Verify that an edited Preview 6 list survives the upgrade. **Add missing games** should restore the defaults without duplicating the existing names.
-- In **Settings → Recorder** try each **On save** option with the gallery open and closed. Check the notification and short sound after a successful save. **Off** should leave errors visible.
+- In **Settings → Recorder**, choose **On save → Overlay**. Focus a windowed or borderless game. Save with the gallery closed, then minimized. Check for the [Reclip logo, Clip saved and the saved duration](save-overlay.png) near the top left of the game. Keep playing and click through it. The game should retain focus. Save again before it disappears and check for a single updated popup. Repeat on a second display at another scale. Check that a subsequent recording of the game excludes the popup.
+- With the gallery in front, the interactive **Show in folder** toast takes its place. **Sound** should play a tone alone, **Both** should include both cues and **Off** should suppress both. A failed write should still show an error without a success cue.
 - **Start with Windows** is optional. Enable it, sign out and sign back in. Only the tray should open. Turn it off and check the next login. The [startup entry](https://learn.microsoft.com/en-us/windows/win32/setupapi/run-and-runonce-registry-keys) uses the current user's Run key. Disable it before moving the portable folder.
 
 ## Check the gallery
@@ -83,6 +84,7 @@ If the game fails to record, check whether the built-in test works, whether Wind
 3. In **Settings → Recorder**, drag the replay slider to 120 seconds and press the left arrow once. Check for 119 seconds. Try the 20-second preset and confirm all controls remain reachable at minimum window size.
 4. Disable automatic detection and select a window manually. Pause and resume with that window open. Pause again and close the window. Resuming should leave Reclip idle. Restore automatic detection if desired.
 5. Drag the title bar and double-click its empty space. Try minimize, maximize, restore and close with the editor and with settings visible. On Windows 11 try snapping, then restoring across displays at different scales. Pressing the title bar buttons should leave the trim unchanged. Closing the gallery leaves the recorder in the tray.
+6. Use a clip with motion across the whole recording. Compare the middle of each of the 12 timeline cells with the picture at the playhead. Switch clips, minimize the window and try a rename while thumbnails are still loading. Frames from a previous clip must never fill the new strip. A scene that actually stays still can have matching thumbnails. The optional `all_twelve_timeline_cells_seek_independently_between_keyframes` test exercises 12 different pictures in one long group of frames. Windows uses individual frame requests to avoid [a reported problem with repeated batch thumbnails](https://github.com/microsoft/WindowsAppSDK/issues/5049).
 
 ### Find, favorite and rename
 
@@ -100,13 +102,19 @@ Use a separate local NTFS folder with disposable clips. Keep the Recycle Bin ena
 3. Close just the gallery. Check for the planned files in the Recycle Bin. Reopen the gallery and verify that protected files and the newest original are still playable. Restore a file from the bin, press **F5** and turn the limit off. Reclip never empties the bin.
 4. Try two different clips folders. Their stars and limits should stay independent. Try opening the same folder through a junction. Automatic cleanup should be unavailable on that route. If a drive goes offline, reconnect it and refresh before testing a new limit.
 
-### Deleting and restoring files
+### Manual deletion
 
-Use a disposable copy of the sample in a local NTFS clips folder. In the editor, press **Delete**, check the filename and size, then press **Esc**. The file and trim should remain intact. Repeat using the trash icon and select **Move to Recycle Bin**. Reclip should return to Clips or the empty state. Restore the MP4 from the Recycle Bin and press **F5**. Repeat using the trash icon on a thumbnail and then in list view. Confirm that using a thumbnail’s quick actions leaves the player closed.
+**Use disposable copies only.** On the current source build, manual deletion is permanent. The Preview 8 release ZIP still moves the clip to the Recycle Bin.
 
-Reclip checks the file, releases its playback and thumbnail readers and asks the [Windows shell](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperationprogresssink-postdeleteitem) to recycle it. The [Windows implementation](../crates/core/src/library/recycle.rs) creates a temporary hard link in the same directory to protect the original if Windows cannot confirm the move. Network paths, junctions, read-only files and drives without hard links are unsupported. If a move fails, read the dialog before closing it.
+1. Put two sample MP4s and a separate export in a local NTFS clips folder. Star one sample and trim it in the editor. Press **Delete** and check the [filename, size and warning](delete.png). Cancel with **Esc**. Both the MP4 and the trim should be intact.
+2. Reopen the dialog. Choose **Delete permanently**. The complete selected MP4 and its star should disappear, even after a refresh or restart. Check that the file never reached the Recycle Bin. The other sample and export should remain unchanged. Repeat from the grid and list with fresh copies.
+3. Replace a sample in Explorer while its confirmation is open. The [manual delete operation](../crates/core/src/library/delete.rs) should refuse to delete the replacement. Check read-only files, a locked clip and a junction too. Release the lock, refresh the gallery and try again.
 
-After a forced shutdown during a move, check the clips folder for a file named `.reclip-restore-*.mp4`. Reclip omits these recovery links from the gallery. If the original is missing, give the recovery link a new filename without the leading dot, then press **F5**. Keep it until you verify the original or a restored copy plays.
+### Recover a file from automatic cleanup
+
+Only the storage limit uses the [Recycle Bin operation](../crates/core/src/library/recycle.rs). Restore the MP4 in Explorer, press **F5** and star it before closing the gallery to protect it from the next cleanup. Reclip keeps a temporary hard link while waiting for the [Windows shell to confirm the move](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperationprogresssink-postdeleteitem).
+
+After a forced shutdown during an automatic move, check the clips folder for a file named `.reclip-restore-*.mp4`. Reclip omits these recovery links from the gallery. If the original is missing, give the recovery link a new filename without the leading dot, then press **F5**. Keep it until you verify the original or a restored copy plays.
 
 ## Check sharing
 
@@ -158,6 +166,7 @@ Run the Windows-only device checks on an interactive desktop with Reclip closed 
 ```powershell
 cargo test --locked -p reclip-video win:: -- --ignored --test-threads=1
 cargo test --locked -p reclip-recorder tray_hotkey_lifecycle -- --ignored
+cargo test --locked -p reclip-recorder save_overlay_replaces_the_previous_popup_and_expires -- --ignored
 cargo test --locked -p reclip-recorder restore_invalidates_cached_window -- --ignored
 ```
 
@@ -194,6 +203,14 @@ Non-Windows builds are a development environment for the gallery, media and repl
 - [The GPUI gallery](../crates/gallery/src) lives in its own process. It exchanges state and commands with the recorder over standard pipes. [Windows playback and editing](../crates/media/src/windows) use native media APIs. The grid and lists only render visible rows. Opening a clip starts its player and timeline. Going back drops those resources and keeps the last screen of thumbnails and recent edits in memory.
 
 ## Preview verification
+
+### Unreleased fixes after Preview 8
+
+The offline suites passed 226 tests on Linux and 221 Windows tests under Wine 11, including five separate graphics and desktop checks. The live update check passed on both. The executable versions are unchanged.
+
+- The Linux gallery showed all 12 numbered intervals of a 30.92-second, 58 fps clip with a single keyframe. Delaying each seek also exercised switching, renaming and permanently deleting a clip while its timeline was loading.
+- Under Wine, the Windows recorder saved prerecorded H.264 with the replay hotkey. The overlay stayed over the test game at 100% and 150% display scaling, let clicks through and disappeared after 2.7 seconds. A failed save produced no success message.
+- The Windows gallery used the same test-only compatibility changes as Preview 8. Cancelling a delete, replacing a file during confirmation and holding a lock that prevented deletion all left the file intact. Native Windows thumbnail decoding, exclusive fullscreen and capture exclusion still need a Windows PC.
 
 ### Preview 8
 

@@ -660,6 +660,21 @@ impl Store {
         })
     }
 
+    /// Forget a manually deleted file without dropping a newly saved clip
+    /// that reused the same filename while the catalog was locked.
+    pub fn deleted(&self, clip: &Clip) -> io::Result<()> {
+        if !self.path.try_exists()? {
+            return Ok(());
+        }
+        self.update(|catalog| {
+            if catalog.entry(clip).is_some() && !clip.path.try_exists()? {
+                catalog.files.remove(key(clip)?);
+            }
+            Ok(())
+        })
+        .map(drop)
+    }
+
     pub fn renamed(&self, old: &Clip, new: &Clip, game: Option<&str>) -> io::Result<Catalog> {
         self.update(|c| {
             self.validate(new)?;
@@ -903,6 +918,24 @@ mod tests {
         let clip = file(store, name, order);
         assert!(!store.recorded(&clip.path, "My Game", proof(&clip)).unwrap());
         clip
+    }
+
+    #[test]
+    fn a_manual_delete_forgets_the_star_and_preserves_reused_names() {
+        let (_dir, store) = library();
+        let clip = recording(&store, "favorite", 1);
+        store.set_favorite(&clip, true).unwrap();
+        let other = recording(&store, "another", 2);
+        store.deleted(&clip).unwrap();
+        assert!(store.load().unwrap().favorite(&clip));
+        fs::remove_file(&clip.path).unwrap();
+        store.deleted(&clip).unwrap();
+        let catalog = store.load().unwrap();
+        assert!(!catalog.files.contains_key(key(&clip).unwrap()));
+        assert!(catalog.eligible(&other));
+        let replacement = recording(&store, "favorite", 3);
+        store.deleted(&clip).unwrap();
+        assert!(store.load().unwrap().eligible(&replacement));
     }
 
     #[test]

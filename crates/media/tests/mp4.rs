@@ -88,6 +88,60 @@ fn fixture(dir: &Path, audio: Audio) -> Result<PathBuf> {
     Ok(path)
 }
 
+#[test]
+#[ignore = "needs FFmpeg with libx264 for fixture generation"]
+fn all_twelve_timeline_cells_seek_independently_between_keyframes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("Long GOP.mp4");
+    // Roughly 31 seconds at 58 fps with only one keyframe. Each twelfth
+    // of the clip is a distinct level of grey. A repeated tail would pass
+    // a check that merely compares the first two thumbnails.
+    let status = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "nullsrc=s=192x108:r=58,geq=lum='24+16*floor(12*N/1793)':cb=128:cr=128",
+            "-frames:v",
+            "1793",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "2",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "2000",
+            "-sc_threshold",
+            "0",
+            "-bf",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&path)
+        .status()?;
+    ensure!(status.success(), "Failed to generate timeline fixture");
+
+    let times: Vec<_> = (0..12).map(|i| 30_920 * (2 * i + 1) / 24).collect();
+    let frames = thumbnails(&path, &times, 176)?;
+    assert_eq!(frames.len(), 12);
+    for (index, frame) in frames.iter().enumerate() {
+        let center = ((frame.height / 2) * frame.width + frame.width / 2) as usize * 4;
+        let luma = frame.bgra[center + 1];
+        let expected = ((8 + 16 * index) * 255 / 219) as u8;
+        assert!(
+            luma.abs_diff(expected) <= 7,
+            "cell {index} at {} ms gave {luma}, expected about {expected}",
+            times[index]
+        );
+    }
+    Ok(())
+}
+
 fn check_audio_sync(path: &Path) -> Result<()> {
     let output = Command::new("ffmpeg")
         .args(["-v", "error", "-nostdin", "-i"])

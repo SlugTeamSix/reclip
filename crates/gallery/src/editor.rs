@@ -135,7 +135,7 @@ impl Editor {
         self.player.stop()
     }
 
-    // A failed recycle should not cost the user a careful trim or undo history.
+    // A failed deletion should not cost the user a careful trim or undo history.
     pub fn reopen(&mut self, volume: f32, muted: bool, cx: &mut Context<Gallery>) {
         let mut next = Self::open(self.clip.clone(), volume, muted, self.snapshot(), cx);
         next.frame = self.frame.take();
@@ -684,7 +684,7 @@ impl Gallery {
                     .h_full()
                     .bg(rgb(HOVER))
                     .overflow_hidden()
-                    .when_some(images.get(i), |cell, image| {
+                    .when_some(images.get(i).and_then(Option::as_ref), |cell, image| {
                         cell.child(img(image.clone()).size_full().object_fit(ObjectFit::Cover))
                     })
             }));

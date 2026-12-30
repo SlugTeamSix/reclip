@@ -1,8 +1,10 @@
 # Known games
 
-Since Preview 7, Reclip has included [277 Windows executable names](../crates/core/src/games.rs) with 258 distinct display labels. Reclip keeps this list locally. It does not send your running processes or window titles to a game database.
+Reclip includes [278 Windows executable names](../crates/core/src/games.rs) with 258 distinct display labels. Reclip keeps this list locally. It does not send your running processes or window titles to a game database.
 
 If your old list contains exactly the 34 original entries, the upgrade expands it. An edited or empty list stays as you left it. **Settings → Known games → Add missing games** adds absent defaults, including any you previously removed, and keeps your custom entries.
+
+Both `ReadyOrNot-Win64-Shipping.exe` and `ReadyOrNotSteam-Win64-Shipping.exe` now map to **Ready or Not**. If you already saved a Preview 7 or 8 list, use **Add missing games** to include the Steam variant or add its executable on its own. Saved lists and existing recordings stay unchanged.
 
 ## When a game is missing
 

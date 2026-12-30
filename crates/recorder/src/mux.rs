@@ -40,6 +40,7 @@ pub fn save_with_mix(
 pub struct Saved {
     pub path: PathBuf,
     pub recording: std::io::Result<Recording>,
+    pub duration_ms: u64,
 }
 
 pub fn save_recording(
@@ -79,7 +80,7 @@ pub fn save_recording(
         && mix.mic_level != 0
         && !clip.sounds.is_empty()
         && !clip.mic.is_empty();
-    {
+    let duration_ms = {
         let mut stream = BufWriter::with_capacity(256 * 1024, output.as_file_mut());
         let audio = if separate {
             RecordingMix {
@@ -90,9 +91,10 @@ pub fn save_recording(
         } else {
             mix
         };
-        mux_with_mix(&clip, &mut stream, audio)?;
+        let duration = mux_with_mix(&clip, &mut stream, audio)?;
         stream.flush()?;
-    }
+        duration
+    };
     let audio = if separate {
         let mut audio = tempfile::tempfile().context("Can't stage the audio tracks")?;
         let mut stream = BufWriter::with_capacity(64 * 1024, &mut audio);
@@ -143,7 +145,13 @@ pub fn save_recording(
             format!("{} ({index}).mp4", base.trim_end())
         });
         match output.persist_noclobber(&path) {
-            Ok(()) => return Ok(Saved { path, recording }),
+            Ok(()) => {
+                return Ok(Saved {
+                    path,
+                    recording,
+                    duration_ms,
+                });
+            }
             Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => output = e.path,
             Err(e) => return Err(e.error).context("Cannot publish the clip"),
         }
@@ -215,7 +223,7 @@ fn samples(delta: u64) -> u64 {
     (delta * u64::from(SAMPLE_RATE) + SECOND / 2) / SECOND
 }
 
-fn mux_with_mix(clip: &Clip, stream: &mut (impl Write + Seek), mix: RecordingMix) -> Result<()> {
+fn mux_with_mix(clip: &Clip, stream: &mut (impl Write + Seek), mix: RecordingMix) -> Result<u64> {
     let first = clip.pictures.first().context("The replay is empty")?;
     let last = clip.pictures.last().unwrap();
     let span = last
@@ -265,7 +273,9 @@ fn mux_with_mix(clip: &Clip, stream: &mut (impl Write + Seek), mix: RecordingMix
     }
     drop((audio, video));
     writer.write_end()?;
-    Ok(())
+    // Use the actual video span, including any keyframe alignment but
+    // excluding extra history that the precise trim will discard.
+    Ok((span + 5_000) / 10_000 - clip.trim_lead_ms)
 }
 
 fn mp4_config() -> Result<Mp4Config> {

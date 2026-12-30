@@ -201,31 +201,38 @@ fn decode(path: &Path, ms: u64, (w, h): (u32, u32), info: &Info) -> Command {
     cmd
 }
 
-pub(super) fn thumbnails(
-    path: &Path,
-    times: &[u64],
-    (width, height): (u32, u32),
-    info: &Info,
-    _keyframe: bool,
-) -> Result<Vec<Frame>> {
-    times
-        .iter()
-        .map(|&t| {
-            let output = decode(path, t, (width, height), info)
-                .args(["-frames:v", "1", "pipe:1"])
-                .output()?;
-            ensure!(
-                output.status.success() && output.stdout.len() == (width * height * 4) as usize,
-                "Can't decode frame at {t} ms. {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            Ok(Frame {
-                width,
-                height,
-                bgra: output.stdout,
-            })
-        })
-        .collect()
+pub(super) struct ThumbnailSource(Source);
+
+impl ThumbnailSource {
+    pub(super) fn new(source: Source) -> Result<Self> {
+        Ok(Self(source))
+    }
+
+    pub(super) fn read(
+        &self,
+        ms: u64,
+        size: (u32, u32),
+        info: &Info,
+        _keyframe: bool,
+    ) -> Result<Frame> {
+        thumbnail(&self.0, ms, size, info)
+    }
+}
+
+fn thumbnail(path: &Path, ms: u64, (width, height): (u32, u32), info: &Info) -> Result<Frame> {
+    let output = decode(path, ms, (width, height), info)
+        .args(["-frames:v", "1", "pipe:1"])
+        .output()?;
+    ensure!(
+        output.status.success() && output.stdout.len() == (width * height * 4) as usize,
+        "Can't decode frame at {ms} ms. {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(Frame {
+        width,
+        height,
+        bgra: output.stdout,
+    })
 }
 
 /// Select only the requested stems. Pan a mono mic to the center at its
@@ -592,7 +599,7 @@ pub(super) fn play(
         }
         if !cursor.playing {
             let frame = if first || seek {
-                thumbnails(&path, &[cursor.position], size, info, false)?.pop()
+                Some(thumbnail(&path, cursor.position, size, info)?)
             } else {
                 None
             };

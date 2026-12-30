@@ -109,6 +109,9 @@ mod development {
         pub fn publish(&mut self, _: &reclip_core::Snapshot, _: usize, _: bool) -> bool {
             false
         }
+        pub fn overlay(&self, _: (u64, u32), _: u64, _: Option<u32>) -> bool {
+            false
+        }
         pub fn notify(&self, text: &str, _: bool) {
             eprintln!("{text}");
         }

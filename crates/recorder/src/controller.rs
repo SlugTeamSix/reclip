@@ -17,7 +17,7 @@ use reclip_core::{
 use reclip_video::{BorderAccess, CaptureBorder};
 
 use crate::{
-    Input,
+    Input, SavedClip,
     audio_panel::AudioPanel,
     config::{self, Preferences},
     gallery::Gallery,
@@ -54,6 +54,7 @@ pub const MAX_PENDING_SAVES: usize = 2;
 
 struct Save {
     clip: Clip,
+    source: (u64, u32),
     mix: reclip_core::RecordingMix,
     folder: PathBuf,
     game: String,
@@ -196,7 +197,11 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
                         ))
                     })
                 });
-                let _ = sender.send(Input::Saved(Ok(saved.path)));
+                let _ = sender.send(Input::Saved(Ok(SavedClip {
+                    path: saved.path,
+                    source: job.source,
+                    duration_ms: saved.duration_ms,
+                })));
                 if !matches!(indexed, Ok(false)) {
                     let _ = sender.send(Input::Indexed(job.folder, indexed));
                 }
@@ -636,12 +641,22 @@ impl Controller {
             }
             Input::Saved(result) => {
                 self.saves = self.saves.saturating_sub(1);
-                let path = result.context("Could not save replay")?;
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                if self.state.settings.save_feedback.sound() {
+                let saved = result.context("Could not save replay")?;
+                let feedback = self.state.settings.save_feedback;
+                if feedback.sound() {
                     platform::save_sound();
                 }
-                if self.state.settings.save_feedback.notification() {
+                let path = saved.path;
+                // A minimized gallery cannot display its toast. When it's
+                // foreground, keep the existing interactive Show in folder action.
+                if feedback.notification()
+                    && !self.tray.overlay(
+                        saved.source,
+                        saved.duration_ms,
+                        self.gallery.as_ref().map(Gallery::pid),
+                    )
+                {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
                     self.notice(format!("Saved {name}"), false);
                 }
                 if path.parent() == Some(self.state.settings.folder.as_path()) {
@@ -677,6 +692,8 @@ impl Controller {
             .context("Waiting for fresh game frames")?;
         let job = Save {
             clip,
+            // The player can switch windows while this job is queued.
+            source: (session.window.hwnd, session.window.pid),
             mix: self.state.settings.mix,
             folder: self.state.settings.folder.clone(),
             game: selection::label(&session.window),
@@ -863,6 +880,12 @@ impl Controller {
             }
             Command::StorageChanged => {
                 self.storage.request(&settings.folder);
+                return Ok(());
+            }
+            Command::ClipDeleted(path) => {
+                if self.state.saved.as_ref() == Some(&path) {
+                    self.state.saved = None;
+                }
                 return Ok(());
             }
             Command::ClipRenamed { old, new } => {

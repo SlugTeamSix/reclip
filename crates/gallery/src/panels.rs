@@ -158,13 +158,6 @@ impl Gallery {
             .pr(px(14.))
             .h(px(if compact { 44. } else { 58. }))
             .child(title(heading).text_size(px(20.)))
-            .when(panel != Panel::Updates, |r| {
-                r.child(
-                    muted(format!("v{}", reclip_core::VERSION))
-                        .text_size(px(12.))
-                        .mt(px(4.)),
-                )
-            })
             .child(spacer())
             .child(
                 small("close-panel", "Close (Esc)", Icon::Close)
@@ -174,7 +167,7 @@ impl Gallery {
             .id("tabs")
             .role(Role::TabList)
             .px(px(24.))
-            .gap(px(18.))
+            .gap(px(24.))
             .flex_shrink_0()
             .children(
                 [
@@ -243,9 +236,10 @@ impl Gallery {
                     .role(Role::Dialog)
                     .aria_label(heading)
                     .occlude()
-                    .w(px(652.))
+                    .w(px(756.))
+                    .max_w(relative(0.94))
                     .h(px(
-                        (height - if compact { 16. } else { 40. }).clamp(320., 658.)
+                        (height - if compact { 16. } else { 40. }).clamp(320., 734.)
                     ))
                     .rounded(px(10.))
                     .bg(rgb(PANEL))
@@ -359,7 +353,7 @@ impl Gallery {
                             ("Find clips", "Ctrl+F"),
                             ("Favorite", "Ctrl+D"),
                             ("Rename clip", "F2"),
-                            ("Delete clip", "Delete"),
+                            ("Delete permanently", "Delete"),
                             ("Back to clips", "Ctrl+L"),
                             ("Clips folder", "Ctrl+O"),
                             ("Refresh list", "F5"),
@@ -553,14 +547,13 @@ impl Gallery {
             .child(divider())
             .child(self.mic_control(true, cx));
         let warning = self.warning();
-        let gap = match (compact, warning.is_some()) {
-            (true, _) => 3.,
-            (false, true) => 10.,
-            (false, false) => 12.,
-        };
+        // Use the available height for breathing room. Keep a small minimum
+        // between groups on shorter displays before switching to scrolling.
+        let gap = if compact { 3. } else { 7. };
         column()
             .id("options")
             .flex_1()
+            .justify_between()
             .min_h(px(0.))
             .overflow_y_scroll()
             .gap(px(gap))

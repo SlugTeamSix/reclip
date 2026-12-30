@@ -7,7 +7,9 @@ use std::{
 };
 
 pub mod catalog;
+mod delete;
 mod rename;
+pub use delete::DeleteTarget;
 pub use rename::{RenameTarget, rename_path};
 #[cfg(windows)]
 mod recycle;
@@ -153,8 +155,7 @@ fn check_recycle_target(clip: &Clip, folder: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Inspect one candidate before enabling the confirmation button. This is
-/// a single extra file lookup on Windows, never one per row during a scan.
+/// A candidate for automatic cleanup. Only this path can use the system bin.
 pub struct RecycleTarget {
     clip: Clip,
     folder: PathBuf,
