@@ -133,6 +133,29 @@ The [allocation measurements](measurements/save-heap.csv) exclude the replay and
 
 **Audio boundaries.** A loopback packet can straddle the replay's end. A marker placed only after the last selected sample affected seven of eight test outputs before the fix. Reclip now fills the unused part of the last AAC input block with silence. All eight paired outputs matched byte for byte with and without the out-of-range marker, and decoded tails were silent. The [regression tests](../crates/recorder/src/mux/tests.rs) cover packet overlap, priming, gaps and the last partial block.
 
+### Rolling replay tests
+
+A 30-second replay slides forward as new video arrives. The [buffer](../crates/recorder/src/replay.rs) snapshots references to compressed packets. Saving leaves those packets in the live buffer. Two snapshots taken four seconds apart normally share about 26 seconds of data.
+
+The troublesome case is an H.264 encoder that spaces its keyframes by the number of input pictures. Reclip requests a keyframe about once a second using [the encoder control](https://learn.microsoft.com/en-us/windows/win32/medfound/codecapi-avencvideoforcekeyframe). In a synthetic test with two pictures per second and one keyframe every 60 pictures, the next independent picture arrived 30 seconds later. At 34 seconds the old three-second alignment limit had already evicted the entire first group. Only **4.016 seconds** remained, even though capture never stopped.
+
+Reclip now keeps the preceding keyframe under the existing 352 MiB video and 16,000-picture limits, with a maximum of 60 seconds of extra video for decoding. Audio stays separately bounded. Up to three seconds of alignment uses the usual direct MP4 packaging path. A longer lead triggers a precise cut on the writer thread. This case costs a second encode and temporary disk space on save. Using the nominal capture rate for this cut preserved a 16 ms final picture that resampling at the average rate had dropped. The [regression test](../crates/recorder/src/mux/tests.rs) checks the decoded picture colors while ignoring MP4 edit lists, two audio cues and the absence of earlier excluded footage.
+
+| Local test | Result |
+| --- | --- |
+| 30 fps, saves at 30, 34, 60, 64, 90 and 94 seconds | All six MP4s contained 900 frames and decoded successfully |
+| Two updates per second, 60 pictures between keyframes, 60 Hz capture clock, saved at 34 seconds | 30.000 seconds after the cut, with the final green picture retained |
+| Gallery button, 30 fps, first write delayed eight seconds | 913 and 909 decoded frames, all matched the source. The second file included 793 shared frames and 116 new frames |
+| Gallery button, two updates per second, same write delay | The second file covered 30.000 seconds and ended on the source picture at 34 seconds |
+
+These runs used synthetic H.264 on Linux with FFmpeg. For the gallery test, a separate build fed the session 28 seconds of initial footage followed by live-paced packets. The Windows release uses the system media stack for the unusual long cut. These results establish the buffer behavior and the development export path. A genuine gap of more than three seconds without usable video still invalidates the old replay, as do session and encoder changes. Hard memory limits can shorten an unusually large replay.
+
+### Capture border and progress
+
+For the yellow window outline, Reclip follows the Windows capture session's [border request](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.isborderrequired). [OBS also sets this property](https://github.com/obsproject/obs-studio/blob/master/libobs-winrt/winrt-capture.cpp). Reclip requests access only when the user opts in or restarts with a previously granted preference. Microsoft's [Win32 guidance](https://github.com/microsoft/Windows.UI.Composition-Win32-Samples/issues/97#issuecomment-1015962518) recommends requesting consent even for unpackaged apps. Capture continues if the request fails. Changing the option uses the same capture session and leaves the replay in place.
+
+The [Windows renderer](../crates/media/src/windows/mod.rs) consumes native media progress reports. Only a change in integer percent needs to wake the UI. The gallery runs a one-second elapsed clock during a visible export and reports when the encoder stops sending updates. A full-file copy counts actual bytes. Validation and publication have separate stages so the interface can distinguish a finished encode from a file ready to share.
+
 ### Game capture and GPU work
 
 - [OBS's hardware encoder guide](https://obsproject.com/kb/Hardware-Encoding) recommends using a dedicated video engine to save CPU. Reclip tries available hardware paths before falling back to CPU encoding at up to 720p30. GPU capture, scaling, encoding and gaming can still compete for resources.
