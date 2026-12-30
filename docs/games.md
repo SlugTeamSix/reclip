@@ -1,6 +1,6 @@
 # Known games
 
-Reclip includes [278 Windows executable names](../crates/core/src/games.rs) with 258 distinct display labels. Reclip keeps this list locally. It does not send your running processes or window titles to a game database.
+Reclip includes [279 Windows executable names](../crates/core/src/games.rs) with 259 distinct display labels. Reclip keeps this list locally. It does not send your running processes or window titles to a game database.
 
 If your old list contains exactly the 34 original entries, the upgrade expands it. An edited or empty list stays as you left it. **Settings → Known games → Add missing games** adds absent defaults, including any you previously removed, and keeps your custom entries.
 
@@ -14,11 +14,11 @@ Both `ReadyOrNot-Win64-Shipping.exe` and `ReadyOrNotSteam-Win64-Shipping.exe` no
 
 ## Names that change
 
-Some games put a build number in the filename. FiveM runs as `FiveM_b3258_GTAProcess.exe` one month and with another number the next. In **Known games**, `*` stands for any text, including none. The built-in `FiveM_*GTAProcess.exe` covers every build and leaves out FiveM's launcher and helper programs.
+Some games put a build number in the filename. FiveM runs as `FiveM_b3258_GTAProcess.exe` one month and with another number the next. In **Known games**, `*` stands for any text, including none. The built-in `FiveM_*GTAProcess.exe` covers every build and leaves out FiveM's launcher and helper programs. RedM works the same way with `RedM_*GTAProcess.exe`.
 
 Add your own the same way, such as `Game_*.exe`. Keep the part that never changes as long as you can. A pattern needs at least three letters or digits besides the `*`, so `*.exe` can't record every program on your PC. Clips from your own patterns are named after the file that was running.
 
-Upgrading replaces a saved `FiveM_GTAProcess.exe` with the pattern. If you removed FiveM, it stays removed.
+Upgrading replaces a saved `FiveM_GTAProcess.exe` with the pattern. If you removed FiveM, it stays removed. RedM isn't added to a saved list on its own. **Add missing games** adds it.
 
 ## How matching works
 

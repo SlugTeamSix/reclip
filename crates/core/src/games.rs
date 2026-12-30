@@ -222,6 +222,7 @@ pub const DEFAULT_GAMES: &[(&str, &str)] = &[
     ("re9.exe", "Resident Evil Requiem"),
     ("ReadyOrNot-Win64-Shipping.exe", "Ready or Not"),
     ("ReadyOrNotSteam-Win64-Shipping.exe", "Ready or Not"),
+    ("RedM_*GTAProcess.exe", "RedM"),
     ("RelicCardinal.exe", "Age of Empires IV"),
     ("RimWorldWin.exe", "RimWorld"),
     ("RimWorldWin64.exe", "RimWorld"),
@@ -520,6 +521,10 @@ mod tests {
             for exe in builds {
                 assert!(game_lookup(&games)(exe), "{exe}");
                 assert_eq!(game_label(exe), "FiveM");
+            }
+            for exe in ["RedM_GTAProcess.exe", "RedM_b1491_GTAProcess.exe"] {
+                assert!(game_lookup(&games)(exe), "{exe}");
+                assert_eq!(game_label(exe), "RedM");
             }
             for exe in others {
                 assert!(!game_lookup(&games)(exe), "{exe}");
