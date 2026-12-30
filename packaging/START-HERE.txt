@@ -56,8 +56,8 @@ Record
   The overlay appears at the top left of your game. If exclusive
   fullscreen hides it, try borderless mode or use Both for a sound too.
   When the gallery has focus, look for Show in folder there instead.
-  Start with Windows is optional and starts in the tray. Turn it off
-  before moving the program. Known games has 279 filenames. Edited lists
+  Start with Windows is optional and starts in the tray. If you move the
+  program, turn it on again. Known games has 279 filenames. Edited lists
   stay intact on upgrade. Add missing games restores all missing defaults.
   To add a game, type its filename. Use * for a part that changes, such
   as Game_*.exe.
@@ -65,8 +65,9 @@ Record
   F1 shows shortcuts. Add several for saving, each with its own length,
   such as F8 for the full replay and Alt+F10 for 30 seconds. Middle and
   side mouse buttons and two or more Xbox controller buttons work too, but
-  the game also sees them. Closing the gallery leaves the recorder running. Right-click its tray icon to save, pause
-  or quit. Manage automatic recording in Settings > Known games.
+  the game also sees them. A save still works while you hold Shift or
+  Ctrl to sprint or crouch. Closing the gallery leaves the recorder
+  running. Right-click its tray icon to save, pause or quit. Manage automatic recording in Settings > Known games.
 
 Find and edit clips
   Clips opens newest first, grouped by month and day. Scroll through the
@@ -114,7 +115,7 @@ Share
 
   M only mutes playback. Choose Remove audio from exports for silent video.
   Copying an original MP4 includes every audio track. For imported files
-  with several tracks, re-encoding uses the first unless you remove audio.
+  with several tracks, re-encoding keeps one. Listen to the result.
 
   Open the menu next to Export MP4 for size limits and codec choices.
   Ctrl+E saves a separate MP4. Ctrl+Shift+E also copies it for pasting

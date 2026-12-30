@@ -4,5 +4,5 @@ contact_links:
     url: https://github.com/ihyajb/reclip/releases/latest
     about: Your problem may already be fixed. Settings → Updates shows the version you have.
   - name: Read the guide
-    url: https://github.com/ihyajb/reclip#readme
+    url: https://github.com/ihyajb/reclip/blob/main/docs/guide.md
     about: Setup, recording controls, sharing and troubleshooting.
