@@ -75,6 +75,11 @@ impl CaptureBorder {
 pub enum Event {
     /// This is the session's request, not proof of what Windows displayed.
     BorderChanged { hidden: bool, applied: bool },
+    /// Fullscreen OpenGL games are captured from their monitor while focused.
+    SourceChanged {
+        monitor: bool,
+        error: Option<String>,
+    },
     /// Discard packets from any previous stream, including after encoder fallback.
     Started {
         encoder: String,

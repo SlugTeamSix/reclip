@@ -1,5 +1,6 @@
 //! Free-threaded WGC. The callback posts bounded wakeups only. Checkout, resize,
-//! GPU submission and release all happen on one thread, in that order.
+//! GPU submission and release all happen on one thread, in that order. Fullscreen
+//! OpenGL games use [`Monitor`] instead while they have focus.
 
 use std::{
     sync::{
@@ -36,16 +37,17 @@ use windows::{
     core::{IInspectable, Interface, factory},
 };
 
+use super::monitor::{Monitor, Policy};
 use crate::{
     CaptureBorder, Event, Target,
-    timing::{SECOND, Size},
+    timing::{Cadence, SECOND, Size},
 };
 
 const BUFFERS: i32 = 2;
 const COLOR: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 
 impl Target {
-    fn handle(self) -> HWND {
+    pub(super) fn handle(self) -> HWND {
         HWND(self.hwnd as usize as *mut _)
     }
 
@@ -77,36 +79,102 @@ impl TryFrom<SizeInt32> for Size {
     }
 }
 
+enum Picture {
+    Window(Direct3D11CaptureFrame),
+    Monitor(ID3D11Texture2D),
+}
+
 pub(super) struct Frame {
-    inner: Direct3D11CaptureFrame,
+    inner: Picture,
     pub qpc: u64,
     pub size: Size,
 }
 
 impl Frame {
     pub fn texture(&self) -> Result<ID3D11Texture2D> {
-        let surface: IDirect3DDxgiInterfaceAccess = self.inner.Surface()?.cast()?;
-        Ok(unsafe { surface.GetInterface()? })
+        match &self.inner {
+            Picture::Window(frame) => {
+                let surface: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+                Ok(unsafe { surface.GetInterface()? })
+            }
+            Picture::Monitor(texture) => Ok(texture.clone()),
+        }
     }
 }
 
 impl Drop for Frame {
     fn drop(&mut self) {
-        let _ = self.inner.Close();
+        if let Picture::Window(frame) = &self.inner {
+            let _ = frame.Close();
+        }
     }
+}
+
+struct Window {
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    wakeups: Receiver<()>,
+    on_frame: i64,
+}
+
+impl Window {
+    fn new(item: &GraphicsCaptureItem, device: &IDirect3DDevice, size: SizeInt32) -> Result<Self> {
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(device, COLOR, BUFFERS, size)?;
+        let session = pool.CreateCaptureSession(item)?;
+        let (signal, wakeups) = sync_channel(BUFFERS as usize);
+        let on_frame = pool.FrameArrived(&TypedEventHandler::<
+            Direct3D11CaptureFramePool,
+            IInspectable,
+        >::new(move |_, _| {
+            let _ = signal.try_send(());
+            Ok(())
+        }))?;
+        Ok(Self {
+            pool,
+            session,
+            wakeups,
+            on_frame,
+        })
+    }
+
+    fn start(&self, fps: u32) -> Result<()> {
+        // On recent Windows builds ask the compositor to limit excess frames.
+        // Leave some scheduling headroom for non-integer display/capture ratios.
+        let _ = self.session.SetMinUpdateInterval(TimeSpan {
+            Duration: (SECOND / (2 * u64::from(fps))) as i64,
+        });
+        self.session
+            .StartCapture()
+            .context("Windows could not start window capture")
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        let _ = self.pool.RemoveFrameArrived(self.on_frame);
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+}
+
+/// Only one is ever open. A second WGC session would hide the mouse again.
+enum Source {
+    Window(Window),
+    Monitor(Box<Monitor>),
 }
 
 pub(super) struct Capture {
     target: Target,
     item: GraphicsCaptureItem,
-    pool: Direct3D11CaptureFramePool,
-    session: GraphicsCaptureSession,
+    source: Source,
+    policy: Policy,
     requested_hide: bool,
+    graphics: ID3D11Device,
     device: IDirect3DDevice,
     size: Size,
-    wakeups: Receiver<()>,
+    fps: u32,
+    cadence: Cadence,
     closed: Arc<AtomicBool>,
-    on_frame: i64,
     on_close: i64,
 }
 
@@ -131,18 +199,9 @@ impl Capture {
         let initial = item.Size()?;
         let size = initial.try_into()?;
         let dxgi: IDXGIDevice = device.cast()?;
+        let graphics = device.clone();
         let device = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
-        let pool =
-            Direct3D11CaptureFramePool::CreateFreeThreaded(&device, COLOR, BUFFERS, initial)?;
-        let session = pool.CreateCaptureSession(&item)?;
-        let (signal, wakeups) = sync_channel(BUFFERS as usize);
-        let on_frame = pool.FrameArrived(&TypedEventHandler::<
-            Direct3D11CaptureFramePool,
-            IInspectable,
-        >::new(move |_, _| {
-            let _ = signal.try_send(());
-            Ok(())
-        }))?;
+        let source = Source::Window(Window::new(&item, &device, initial)?);
         let closed = Arc::new(AtomicBool::new(false));
         let item_closed = closed.clone();
         let on_close = item.Closed(
@@ -154,14 +213,15 @@ impl Capture {
         Ok(Self {
             target,
             item,
-            pool,
-            session,
+            source,
+            policy: Policy::new(target),
             requested_hide: false,
+            graphics,
             device,
             size,
-            wakeups,
+            fps: 60,
+            cadence: Cadence::new(60),
             closed,
-            on_frame,
             on_close,
         })
     }
@@ -182,27 +242,105 @@ impl Capture {
         // A rejected change must not stop capture, discard replay data or
         // retry a failing COM call on every frame.
         self.requested_hide = hidden;
-        let applied = self
+        // Duplication has no border. The next window session picks this up.
+        let Source::Window(window) = &self.source else {
+            return;
+        };
+        let applied = window
             .session
             .SetIsBorderRequired(!hidden)
-            .and_then(|_| self.session.IsBorderRequired())
+            .and_then(|_| window.session.IsBorderRequired())
             .is_ok_and(|required| required != hidden);
         emit(Event::BorderChanged { hidden, applied });
     }
 
-    pub fn start(&self, fps: u32) -> Result<()> {
-        // On recent Windows builds ask the compositor to limit excess frames.
-        // Leave some scheduling headroom for non-integer display/capture ratios.
-        let _ = self.session.SetMinUpdateInterval(TimeSpan {
-            Duration: (SECOND / (2 * u64::from(fps))) as i64,
-        });
-        self.session
-            .StartCapture()
-            .context("Windows could not start window capture")
+    pub fn start(&mut self, fps: u32) -> Result<()> {
+        self.fps = fps;
+        self.cadence = Cadence::new(fps);
+        match &self.source {
+            Source::Window(window) => window.start(fps),
+            Source::Monitor(_) => Ok(()),
+        }
     }
 
-    pub fn next(&mut self) -> Result<Option<Frame>> {
-        if self
+    /// A new encoder can settle for another frame rate.
+    pub fn pace(&mut self, fps: u32, emit: &mut impl FnMut(Event)) -> Result<()> {
+        if self.fps == fps {
+            return Ok(());
+        }
+        self.fps = fps;
+        self.cadence = Cadence::new(fps);
+        // Its buffers were counted for the old rate. It comes back at once.
+        if matches!(self.source, Source::Monitor(_)) {
+            self.use_window(None, emit)?;
+        }
+        Ok(())
+    }
+
+    /// Move between the two sources without disturbing the encoder or replay.
+    fn choose_source(&mut self, emit: &mut impl FnMut(Event)) -> Result<()> {
+        let wanted = self.policy.wanted();
+        match (&self.source, wanted) {
+            (Source::Window(_), Some(monitor)) => {
+                let opened =
+                    Monitor::new(self.target, monitor, &self.graphics, self.size, self.fps);
+                match opened {
+                    Ok(monitor) => {
+                        self.source = Source::Monitor(Box::new(monitor));
+                        emit(Event::SourceChanged {
+                            monitor: true,
+                            error: None,
+                        });
+                    }
+                    Err(e) => {
+                        self.policy.failed();
+                        emit(Event::SourceChanged {
+                            monitor: false,
+                            error: Some(format!("{e:#}")),
+                        });
+                    }
+                }
+            }
+            (Source::Monitor(_), None) => self.use_window(None, emit)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn use_window(&mut self, error: Option<String>, emit: &mut impl FnMut(Event)) -> Result<()> {
+        let window = Window::new(&self.item, &self.device, self.item.Size()?)?;
+        if self.requested_hide {
+            let _ = window.session.SetIsBorderRequired(false);
+        }
+        window.start(self.fps)?;
+        self.source = Source::Window(window);
+        emit(Event::SourceChanged {
+            monitor: false,
+            error,
+        });
+        Ok(())
+    }
+
+    pub fn next(&mut self, emit: &mut impl FnMut(Event)) -> Result<Option<Frame>> {
+        self.choose_source(emit)?;
+        let window = match &mut self.source {
+            Source::Window(window) => window,
+            Source::Monitor(monitor) => {
+                return match monitor.next(&mut self.cadence) {
+                    Ok(picture) => Ok(picture.map(|(texture, qpc)| Frame {
+                        inner: Picture::Monitor(texture),
+                        qpc,
+                        size: self.size,
+                    })),
+                    Err(e) => {
+                        self.policy.failed();
+                        self.use_window(Some(format!("{e:#}")), emit)?;
+                        Ok(None)
+                    }
+                };
+            }
+        };
+        if window
             .wakeups
             .recv_timeout(Duration::from_millis(60))
             .is_err()
@@ -213,26 +351,31 @@ impl Capture {
         // If the encoder fell behind, submit only the most recent waiting frame.
         let mut newest = None;
         for index in 0..BUFFERS {
-            if index != 0 && self.wakeups.try_recv().is_err() {
+            if index != 0 && window.wakeups.try_recv().is_err() {
                 break;
             }
-            let frame = match self.pool.TryGetNextFrame() {
+            let frame = match window.pool.TryGetNextFrame() {
                 Ok(frame) => frame,
                 // Stale notification after Recreate. A null success result is
                 // projected by windows-rs as an empty error.
                 Err(e) if e.code().is_ok() => continue,
                 Err(e) => return Err(e.into()),
             };
-            newest = Some(Frame {
-                inner: frame,
-                qpc: 0,
-                size: self.size,
-            });
+            // Return the older surface before asking for another.
+            if let Some(older) = newest.replace(frame) {
+                let _ = older.Close();
+            }
         }
-        let Some(mut frame) = newest else {
+        let Some(frame) = newest else {
             return Ok(None);
         };
-        let size = frame.inner.ContentSize()?;
+        let size = frame.ContentSize()?;
+        let qpc = frame.SystemRelativeTime()?.Duration;
+        let mut frame = Frame {
+            inner: Picture::Window(frame),
+            qpc: 0,
+            size: self.size,
+        };
         if size.Width < 2 || size.Height < 2 || self.target.minimized() {
             return Ok(None);
         }
@@ -241,26 +384,18 @@ impl Capture {
             // Pixels beyond the content rect are undefined, so drop this
             // frame and have WGC allocate exactly sized surfaces for the next.
             drop(frame);
-            self.pool.Recreate(&self.device, COLOR, BUFFERS, size)?;
+            window.pool.Recreate(&self.device, COLOR, BUFFERS, size)?;
             self.size = content;
             return Ok(None);
         }
-        frame.qpc = frame
-            .inner
-            .SystemRelativeTime()?
-            .Duration
-            .try_into()
-            .context("Invalid compositor timestamp")?;
-        Ok(Some(frame))
+        frame.qpc = qpc.try_into().context("Invalid compositor timestamp")?;
+        Ok(self.cadence.accept(frame.qpc).then_some(frame))
     }
 }
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        let _ = self.pool.RemoveFrameArrived(self.on_frame);
         let _ = self.item.RemoveClosed(self.on_close);
-        let _ = self.session.Close();
-        let _ = self.pool.Close();
     }
 }
 
@@ -328,7 +463,7 @@ mod tests {
                 };
                 let _ = SetWindowTextW(window.0, title);
             }
-            let Some(frame) = capture.next()? else {
+            let Some(frame) = capture.next(&mut |_| {})? else {
                 continue;
             };
             assert!(frame.qpc > 0);

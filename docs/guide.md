@@ -211,6 +211,8 @@ Open **Settings → Updates** for the installed version, the last check and **Ch
 ## Limitations and troubleshooting
 
 - Reclip records one capturable window at a time, in SDR. Protected content and some exclusive fullscreen games may show black frames or block capture. Try borderless windowed mode.
+- Windows hides the mouse in some fullscreen OpenGL games while their window is captured. On NVIDIA cards, Reclip records the monitor instead while such a game has focus and fills the screen. Notifications that appear over the game can then end up in the clip, and the save overlay may stay hidden, so choose **Sound** or **Both** under **On save**.
+- On Windows 11 24H2 and newer, clips of fullscreen OpenGL games such as Minecraft Java can freeze on one picture. On NVIDIA cards, set **Vulkan/OpenGL present method** to **Prefer layered on DXGI Swapchain** and restart the game. It is under **Graphics → Global Settings** in the NVIDIA App, or **Manage 3D settings** in NVIDIA Control Panel. Running the game in a window also helps.
 - When switching games, allow a moment for the old encoder to close. Reclip waits an extra 250 ms to reduce [a crash reported on NVIDIA hardware](https://github.com/ihyajb/reclip/pull/2).
 - Something went wrong? Look for `recorder.log` and `gallery.log` in `%TEMP%\Reclip`. They list versions, encoder details, errors and crashes, and can include game names and file paths. They stay on your PC, never grow beyond about 1 MB each and may be cleaned up by Windows. Then [open an issue](https://github.com/ihyajb/reclip/issues/new/choose).
 - If a crash interrupts a save, Reclip removes the unfinished file from your clips folder on a later start, once it is at least an hour old.
