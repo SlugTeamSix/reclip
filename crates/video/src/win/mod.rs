@@ -2,6 +2,7 @@ mod capture;
 mod encoder;
 mod graphics;
 mod monitor;
+mod priority;
 mod samples;
 mod transform;
 
@@ -30,6 +31,7 @@ use crate::{
 };
 use capture::Capture;
 use encoder::Encoder;
+use priority::Priority;
 
 /// Keep the multithreaded apartment alive between captures. Otherwise the last
 /// RoUninitialize unloads GraphicsCapture.dll while one of its own threads can
@@ -145,6 +147,7 @@ pub(super) fn run(
     let mut attempt = |hardware, adapter| -> Result<()> {
         began.set(None);
         let device = graphics::device(adapter)?;
+        let mut priority = Priority::new(&device, &mut emit)?;
         let mut capture = Capture::new(target, item.clone(), &device)?;
         // The size asked for. An older video engine may have settled for less.
         let wanted = |size| Format::for_window(size, settings, hardware).size;
@@ -158,6 +161,7 @@ pub(super) fn run(
         }
         capture.sync_border(&border, &mut emit);
         capture.start(format.fps)?;
+        priority.ready(&mut emit);
         let mut waiting = Some(Instant::now());
         let mut resize = Resize::new(capture.size(), Instant::now());
         while !stop.load(Ordering::Acquire) && capture.running() {
@@ -178,6 +182,7 @@ pub(super) fn run(
                 }
             }
             encoder.pump(&mut emit)?;
+            priority.update(encoder.waited(), &mut emit);
             if let Some(frame) = frame {
                 encoder.frame(frame, &mut emit)?;
             }
@@ -189,6 +194,7 @@ pub(super) fn run(
                 // The capture stays open. Close the old encoder first, since
                 // some drivers allow only a few at once.
                 drop(encoder);
+                priority.setup(&mut emit);
                 chosen = wanted(size);
                 let opened = open_encoder(&device, size, settings, hardware)?;
                 encoder = opened.0;
@@ -199,6 +205,7 @@ pub(super) fn run(
                 )? {
                     return Ok(());
                 }
+                priority.ready(&mut emit);
                 // The earlier replay stays savable until the first new picture.
                 emit(encoder.started(hardware));
             }
@@ -320,7 +327,7 @@ mod tests {
                     (fresh, previous, last) = (false, pts_100ns, at);
                     packets += 1;
                 }
-                Event::BorderChanged { .. } | Event::SourceChanged { .. } => {}
+                Event::BorderChanged { .. } | Event::SourceChanged { .. } | Event::Priority(_) => {}
             }
         }
         println!("{sizes:?}, {packets} pictures, longest gap {gap:?}");
