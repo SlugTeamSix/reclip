@@ -14,6 +14,8 @@ struct Inventory {
     windows: Vec<GameWindow>,
     elsewhere: Vec<GameWindow>,
     minimized: Vec<u64>,
+    consoles: Vec<u64>,
+    forms: Vec<u64>,
 }
 
 fn cloaked(hwnd: HWND) -> u32 {
@@ -32,16 +34,20 @@ fn cloaked(hwnd: HWND) -> u32 {
 
 /// The shell also hides the frames of closed and suspended Store apps, so
 /// those can't tell a closed app from one on another virtual desktop.
-fn store_app(hwnd: HWND) -> bool {
+fn store_app(class: &str) -> bool {
+    ["ApplicationFrameWindow", "Windows.UI.Core.CoreWindow"].contains(&class)
+}
+
+fn class_name(hwnd: HWND) -> String {
     let mut class = [0u16; 64];
+    // SAFETY: The buffer outlives the call. A stale HWND returns zero.
     let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
-    let class = String::from_utf16_lossy(&class[..len.max(0) as usize]);
-    ["ApplicationFrameWindow", "Windows.UI.Core.CoreWindow"].contains(&class.as_str())
+    String::from_utf16_lossy(&class[..len.max(0) as usize])
 }
 
 fn process_names(filter: Option<&[String]>) -> io::Result<HashMap<u32, String>> {
     // Only the open window picker needs unrelated application titles.
-    let matches = filter.map(reclip_core::game_lookup);
+    let matches = filter.map(reclip_core::program_lookup);
     let mut names = HashMap::new();
     each_process(|process| {
         if matches.as_ref().is_none_or(|accepts| accepts(&process.exe)) {
@@ -126,9 +132,15 @@ unsafe extern "system" fn collect(hwnd: HWND, context: LPARAM) -> i32 {
         {
             return 1;
         }
+        let class = class_name(hwnd);
         let cloaked = cloaked(hwnd);
-        if cloaked != 0 && (cloaked != DWM_CLOAKED_SHELL || store_app(hwnd)) {
+        if cloaked != 0 && (cloaked != DWM_CLOAKED_SHELL || store_app(&class)) {
             return 1;
+        }
+        if class == "ConsoleWindowClass" {
+            inventory.consoles.push(hwnd as u64);
+        } else if class.starts_with("SunAwt") {
+            inventory.forms.push(hwnd as u64);
         }
         if minimized || cloaked != 0 {
             inventory.minimized.push(hwnd as u64);
@@ -163,6 +175,8 @@ pub fn desktop(filter: Option<&[String]>) -> io::Result<Desktop> {
         windows: Vec::new(),
         elsewhere: Vec::new(),
         minimized: Vec::new(),
+        consoles: Vec::new(),
+        forms: Vec::new(),
     };
     unsafe {
         if EnumWindows(Some(collect), (&raw mut inventory) as LPARAM) == 0 {
@@ -172,6 +186,8 @@ pub fn desktop(filter: Option<&[String]>) -> io::Result<Desktop> {
             windows: inventory.windows,
             elsewhere: inventory.elsewhere,
             minimized: inventory.minimized,
+            consoles: inventory.consoles,
+            forms: inventory.forms,
             foreground: GetForegroundWindow() as u64,
         })
     }
@@ -222,6 +238,81 @@ mod tests {
     use super::*;
     use std::ptr::null_mut;
     use windows_sys::core::w;
+
+    /// The other half of the test below. It stands in for a modded game.
+    #[test]
+    #[ignore = "helper process for a_shared_program_records_its_game_and_not_its_console"]
+    fn modded_game() {
+        use windows_sys::Win32::System::Console::{AllocConsole, FreeConsole, SetConsoleTitleW};
+        if std::env::var_os("RECLIP_TEST_GAME").is_none() {
+            return;
+        }
+        // SAFETY: The class is a system class and this thread owns the window.
+        unsafe {
+            FreeConsole();
+            assert_ne!(AllocConsole(), 0);
+            SetConsoleTitleW(w!("Minecraft mod log"));
+            let hwnd = CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("Minecraft 1.0 Reclip test"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                640,
+                480,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while std::time::Instant::now() < end {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "opens a window and a classic console on an interactive test desktop"]
+    fn a_shared_program_records_its_game_and_not_its_console() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("javaw.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let mut game = std::process::Command::new(&exe)
+            .args(["modded_game", "--ignored"])
+            .env("RECLIP_TEST_GAME", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let settings = reclip_core::Settings::default();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut found = None;
+        while found.is_none() && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let mut desktop = desktop(Some(&settings.games)).unwrap();
+            desktop.windows.retain(|w| w.pid == game.id());
+            if desktop.windows.len() == 2 {
+                found = Some(desktop);
+            }
+        }
+        let _ = game.kill();
+        let _ = game.wait();
+        let mut desktop = found.expect("Both windows should belong to the program");
+        let console = desktop.windows.iter().find(|w| w.title.contains("log"));
+        let console = console.unwrap().hwnd;
+        assert_eq!(desktop.consoles, [console]);
+        desktop.foreground = console;
+        let chosen = desktop.choose(&settings, false, None, None).unwrap();
+        assert_eq!(chosen.title, "Minecraft 1.0 Reclip test");
+        assert_eq!(crate::selection::label(chosen), "Minecraft");
+    }
 
     #[test]
     #[ignore = "opens a window on an interactive test desktop"]

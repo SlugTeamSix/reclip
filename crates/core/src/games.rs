@@ -2,9 +2,12 @@
 
 /// Process image filenames sorted by ASCII case-insensitive name. `*` stands
 /// for any text. A running game can have several images depending on the store
-/// or graphics API.
+/// or graphics API. Programs that many games or apps share also need a window
+/// title, after `|`.
 pub const DEFAULT_GAMES: &[(&str, &str)] = &[
     ("7DaysToDie.exe", "7 Days to Die"),
+    ("AbioticFactor-Win64-Shipping.exe", "Abiotic Factor"),
+    ("aces.exe", "War Thunder"),
     ("ACMirage.exe", "Assassin's Creed Mirage"),
     ("ACOdyssey.exe", "Assassin's Creed Odyssey"),
     ("ACOrigins.exe", "Assassin's Creed Origins"),
@@ -22,6 +25,7 @@ pub const DEFAULT_GAMES: &[(&str, &str)] = &[
     ("Astro-Win64-Shipping.exe", "Astroneer"),
     ("B1-Win64-Shipping.exe", "Black Myth Wukong"),
     ("Back4Blood.exe", "Back 4 Blood"),
+    ("Backrooms-Win64-Shipping.exe", "Escape the Backrooms"),
     ("Balatro.exe", "Balatro"),
     ("Bannerlord.exe", "Mount & Blade II Bannerlord"),
     ("BattleBit.exe", "BattleBit Remastered"),
@@ -46,17 +50,26 @@ pub const DEFAULT_GAMES: &[(&str, &str)] = &[
     ("Brawlhalla.exe", "Brawlhalla"),
     ("BrawlhallaGame.exe", "Brawlhalla"),
     ("Celeste.exe", "Celeste"),
+    ("Chivalry2-Win64-Shipping.exe", "Chivalry 2"),
     ("Cities2.exe", "Cities Skylines II"),
     ("Civ7_win64_dx12_finalrelease.exe", "Civilization VII"),
     ("CivilizationVI.exe", "Civilization VI"),
     ("CivilizationVI_DX12.exe", "Civilization VI"),
     ("ck3.exe", "Crusader Kings III"),
+    (
+        "Client-Win64-Shipping.exe|Wuthering Waves*",
+        "Wuthering Waves",
+    ),
+    ("cod*-cod.exe", "Call of Duty"),
     ("cod.exe", "Call of Duty"),
     ("Content Warning.exe", "Content Warning"),
     ("CoreKeeper.exe", "Core Keeper"),
     ("cs2.exe", "Counter-Strike 2"),
     ("csgo.exe", "Counter-Strike Global Offensive"),
+    ("cstrike.exe", "Counter-Strike Source"),
+    ("cstrike_win64.exe", "Counter-Strike Source"),
     ("Cult Of The Lamb.exe", "Cult of the Lamb"),
+    ("Cuphead.exe", "Cuphead"),
     ("Cyberpunk2077.exe", "Cyberpunk 2077"),
     ("D2R.exe", "Diablo II Resurrected"),
     ("DarkSoulsII.exe", "Dark Souls II"),
@@ -67,6 +80,7 @@ pub const DEFAULT_GAMES: &[(&str, &str)] = &[
     ("DeadByDaylight-EGS-Shipping.exe", "Dead by Daylight"),
     ("DeadByDaylight-Win64-Shipping.exe", "Dead by Daylight"),
     ("deadcells.exe", "Dead Cells"),
+    ("DeadIsland-Win64-Shipping.exe", "Dead Island 2"),
     ("deadlock.exe", "Deadlock"),
     ("DeltaForceClient-Win64-Shipping.exe", "Delta Force"),
     ("DELTARUNE.exe", "Deltarune"),
@@ -75,14 +89,27 @@ pub const DEFAULT_GAMES: &[(&str, &str)] = &[
     ("Diablo IV.exe", "Diablo IV"),
     ("Discovery-d.exe", "THE FINALS"),
     ("Discovery-e.exe", "THE FINALS"),
+    ("dod.exe", "Day of Defeat Source"),
+    ("dod_win64.exe", "Day of Defeat Source"),
     ("dontstarve_steam.exe", "Don't Starve"),
     ("DOOMEternalx64vk.exe", "DOOM Eternal"),
     ("DOOMx64.exe", "DOOM"),
     ("dota2.exe", "Dota 2"),
+    ("dotnet.exe|Terraria*", "Terraria"),
+    ("dotnet.exe|tModLoader*", "Terraria"),
     ("DragonAgeInquisition.exe", "Dragon Age Inquisition"),
+    ("DuneSandbox-Win64-Shipping.exe", "Dune Awakening"),
     ("Dungeons-Win64-Shipping.exe", "Minecraft Dungeons"),
+    ("DyingLightGame.exe", "Dying Light"),
+    (
+        "DyingLightGame_TheBeast_x64_rwdi.exe",
+        "Dying Light The Beast",
+    ),
+    ("DyingLightGame_x64_rwdi.exe", "Dying Light 2"),
     ("eFootball.exe", "eFootball"),
     ("eldenring.exe", "Elden Ring"),
+    ("Endfield.exe", "Arknights Endfield"),
+    ("Enlisted.exe", "Enlisted"),
     ("Enshrouded.exe", "Enshrouded"),
     ("EscapeFromTarkov.exe", "Escape from Tarkov"),
     ("EscapeFromTarkovArena.exe", "Escape from Tarkov Arena"),
@@ -109,15 +136,15 @@ pub const DEFAULT_GAMES: &[(&str, &str)] = &[
     ("ff7rebirth_.exe", "Final Fantasy VII Rebirth"),
     ("ff7remake_.exe", "Final Fantasy VII Remake"),
     ("ffxiv_dx11.exe", "Final Fantasy XIV"),
-    // Its name includes the game build and a second client, such as
-    // FiveM_b3258_GTAProcess.exe or FiveM_cl2_b3258_GTAProcess.exe.
     ("FiveM_*GTAProcess.exe", "FiveM"),
     ("FlightSimulator.exe", "Microsoft Flight Simulator"),
     ("FlightSimulator2024.exe", "Microsoft Flight Simulator 2024"),
+    ("fm.exe", "Football Manager"),
     ("FortniteClient-Win64-Shipping.exe", "Fortnite"),
     ("ForzaHorizon4.exe", "Forza Horizon 4"),
     ("ForzaHorizon5.exe", "Forza Horizon 5"),
     ("ForzaHorizon6.exe", "Forza Horizon 6"),
+    ("FragPunk.exe", "FragPunk"),
     ("FSD-Win64-Shipping.exe", "Deep Rock Galactic"),
     ("Gang Beasts.exe", "Gang Beasts"),
     ("GenshinImpact.exe", "Genshin Impact"),
@@ -126,10 +153,13 @@ pub const DEFAULT_GAMES: &[(&str, &str)] = &[
     ("gmod.exe", "Garry's Mod"),
     ("GoW.exe", "God of War"),
     ("GoWR.exe", "God of War Ragnarök"),
+    ("Grounded2-WinGDK-Shipping.exe", "Grounded 2"),
     ("GTA5.exe", "GTA V"),
     ("GTA5_Enhanced.exe", "GTA V Enhanced"),
+    ("gta_sa.exe", "GTA San Andreas"),
     ("GTAIV.exe", "GTA IV"),
     ("Gw2-64.exe", "Guild Wars 2"),
+    ("GZWClientSteam-Win64-Shipping.exe", "Gray Zone Warfare"),
     ("Hades.exe", "Hades"),
     ("Hades2.exe", "Hades II"),
     ("HaloInfinite.exe", "Halo Infinite"),
@@ -137,24 +167,38 @@ pub const DEFAULT_GAMES: &[(&str, &str)] = &[
     ("helldivers2.exe", "Helldivers 2"),
     ("HeroesOfTheStorm_x64.exe", "Heroes of the Storm"),
     ("HITMAN3.exe", "HITMAN World of Assassination"),
+    ("hl.exe", "Half-Life"),
+    ("hl2.exe|Half-Life 2*", "Half-Life 2"),
+    ("hl2.exe|Portal*", "Portal"),
+    ("hl2mp.exe", "Half-Life 2 Deathmatch"),
+    ("hl2mp_win64.exe", "Half-Life 2 Deathmatch"),
     ("HLL-Win64-Shipping.exe", "Hell Let Loose"),
+    ("HLLEpicGamesStore-Win64-Shipping.exe", "Hell Let Loose"),
+    ("hlvr.exe", "Half-Life Alyx"),
     ("HogwartsLegacy.exe", "Hogwarts Legacy"),
     ("hoi4.exe", "Hearts of Iron IV"),
     ("Hollow Knight Silksong.exe", "Hollow Knight Silksong"),
     ("hollow_knight.exe", "Hollow Knight"),
     ("HorizonForbiddenWest.exe", "Horizon Forbidden West"),
     ("HorizonZeroDawn.exe", "Horizon Zero Dawn"),
+    ("HTGame.exe", "Neverness to Everness"),
     ("HuntGame.exe", "Hunt Showdown 1896"),
+    ("HytaleClient.exe", "Hytale"),
     (
         "InsurgencyClient-Win64-Shipping.exe",
         "Insurgency Sandstorm",
     ),
+    ("inZOI-Win64-Shipping.exe", "inZOI"),
     ("iRacingSim64.exe", "iRacing"),
     ("iRacingSim64DX11.exe", "iRacing"),
     ("isaac-ng.exe", "The Binding of Isaac Rebirth"),
     ("ItTakesTwo.exe", "It Takes Two"),
+    ("iw3mp.exe", "Call of Duty 4"),
     ("iw4mp.exe", "Modern Warfare 2"),
     ("iw5mp.exe", "Modern Warfare 3"),
+    ("java*.exe|Badlion*", "Minecraft"),
+    ("java*.exe|Lunar Client*", "Minecraft"),
+    ("java*.exe|Minecraft*", "Minecraft"),
     ("KFGame.exe", "Killing Floor 2"),
     ("KingdomCome.exe", "Kingdom Come Deliverance"),
     ("KSP_x64.exe", "Kerbal Space Program"),
@@ -165,11 +209,14 @@ pub const DEFAULT_GAMES: &[(&str, &str)] = &[
     ("LimbusCompany.exe", "Limbus Company"),
     ("LOP-Win64-Shipping.exe", "Lies of P"),
     ("LOSTARK.exe", "Lost Ark"),
+    ("M1-Win64-Shipping.exe", "The First Descendant"),
     ("Maine-Win64-Shipping.exe", "Grounded"),
     ("MapleStory.exe", "MapleStory"),
     ("Marvel-Win64-Shipping.exe", "Marvel Rivals"),
     ("MasterDuel.exe", "Yu-Gi-Oh! Master Duel"),
     ("MCC-Win64-Shipping.exe", "Halo The Master Chief Collection"),
+    ("MechaBREAK.exe", "Mecha BREAK"),
+    ("Megabonk.exe", "Megabonk"),
     ("mgsvtpp.exe", "Metal Gear Solid V"),
     ("MilesMorales.exe", "Spider-Man Miles Morales"),
     ("Minecraft.Windows.exe", "Minecraft"),
@@ -178,6 +225,8 @@ pub const DEFAULT_GAMES: &[(&str, &str)] = &[
     ("MonsterHunterRise.exe", "Monster Hunter Rise"),
     ("MonsterHunterWilds.exe", "Monster Hunter Wilds"),
     ("MonsterHunterWorld.exe", "Monster Hunter World"),
+    ("Mordhau-Win64-Shipping.exe", "Mordhau"),
+    ("mp*-cod.exe", "Call of Duty"),
     ("NarakaBladepoint.exe", "Naraka Bladepoint"),
     ("NBA2K25.exe", "NBA 2K25"),
     ("NBA2K26.exe", "NBA 2K26"),
@@ -189,6 +238,12 @@ pub const DEFAULT_GAMES: &[(&str, &str)] = &[
         "OblivionRemastered-Win64-Shipping.exe",
         "Oblivion Remastered",
     ),
+    (
+        "OblivionRemastered-WinGDK-Shipping.exe",
+        "Oblivion Remastered",
+    ),
+    ("Once_Human.exe", "Once Human"),
+    ("osclient.exe", "Old School RuneScape"),
     ("osu!.exe", "osu!"),
     ("OuterWilds.exe", "Outer Wilds"),
     ("Overwatch.exe", "Overwatch"),
@@ -203,10 +258,12 @@ pub const DEFAULT_GAMES: &[(&str, &str)] = &[
     ("PathOfExileSteam.exe", "Path of Exile"),
     ("payday2_win32_release.exe", "PAYDAY 2"),
     ("PAYDAY3Client-Win64-Shipping.exe", "PAYDAY 3"),
+    ("PEAK.exe", "PEAK"),
     ("Phasmophobia.exe", "Phasmophobia"),
     ("PioneerGame.exe", "ARC Raiders"),
     ("Polaris-Win64-Shipping.exe", "Tekken 8"),
     ("portal2.exe", "Portal 2"),
+    ("PortalWars2Client-Win64-Shipping.exe", "Splitgate 2"),
     ("ProjectZomboid64.exe", "Project Zomboid"),
     ("r5apex.exe", "Apex Legends"),
     ("r5apex_dx12.exe", "Apex Legends"),
@@ -216,6 +273,7 @@ pub const DEFAULT_GAMES: &[(&str, &str)] = &[
     ("RainbowSixGame.exe", "Rainbow Six Siege"),
     ("RDR2.exe", "Red Dead Redemption 2"),
     ("re2.exe", "Resident Evil 2"),
+    ("re3.exe", "Resident Evil 3"),
     ("re4.exe", "Resident Evil 4"),
     ("re7.exe", "Resident Evil 7"),
     ("re8.exe", "Resident Evil Village"),
@@ -224,19 +282,25 @@ pub const DEFAULT_GAMES: &[(&str, &str)] = &[
     ("ReadyOrNotSteam-Win64-Shipping.exe", "Ready or Not"),
     ("RedM_*GTAProcess.exe", "RedM"),
     ("RelicCardinal.exe", "Age of Empires IV"),
+    ("Remnant2-Win64-Shipping.exe", "Remnant II"),
+    ("REPO.exe", "REPO"),
     ("RimWorldWin.exe", "RimWorld"),
     ("RimWorldWin64.exe", "RimWorld"),
     ("Risk of Rain 2.exe", "Risk of Rain 2"),
     ("RobloxPlayerBeta.exe", "Roblox"),
     ("RocketLeague.exe", "Rocket League"),
+    ("RuneLite.exe", "Old School RuneScape"),
     ("RuneScape.exe", "RuneScape"),
     ("RustClient.exe", "Rust"),
     ("SandFall-Win64-Shipping.exe", "Clair Obscur Expedition 33"),
     ("SandFall-WinGDK-Shipping.exe", "Clair Obscur Expedition 33"),
+    ("SB-Win64-Shipping.exe", "Stellar Blade"),
     ("SC2_x64.exe", "StarCraft II"),
     ("Schedule I.exe", "Schedule I"),
     ("ScrapMechanic.exe", "Scrap Mechanic"),
     ("sekiro.exe", "Sekiro"),
+    ("ShooterGame.exe|ARK*", "ARK Survival Evolved"),
+    ("skate.exe", "skate"),
     ("SkyrimSE.exe", "Skyrim Special Edition"),
     ("SkyrimVR.exe", "Skyrim VR"),
     ("SlayTheSpire.exe", "Slay the Spire"),
@@ -245,14 +309,17 @@ pub const DEFAULT_GAMES: &[(&str, &str)] = &[
     ("Smite.exe", "SMITE"),
     ("SonsOfTheForest.exe", "Sons of the Forest"),
     ("SoTGame.exe", "Sea of Thieves"),
+    ("sp*-cod.exe", "Call of Duty"),
     ("SpaceEngineers.exe", "Space Engineers"),
     ("Spider-Man.exe", "Spider-Man Remastered"),
     ("Spider-Man2.exe", "Spider-Man 2"),
+    ("SplitFiction.exe", "Split Fiction"),
     ("SquadGame.exe", "Squad"),
     ("Stalker2-Win64-Shipping.exe", "STALKER 2"),
     ("starbound.exe", "Starbound"),
     ("StarCitizen.exe", "Star Citizen"),
     ("Stardew Valley.exe", "Stardew Valley"),
+    ("StardewModdingAPI.exe", "Stardew Valley"),
     ("Starfield.exe", "Starfield"),
     ("StarRail.exe", "Honkai Star Rail"),
     ("starwarsbattlefrontii.exe", "Star Wars Battlefront II"),
@@ -268,13 +335,18 @@ pub const DEFAULT_GAMES: &[(&str, &str)] = &[
     ("tf_win64.exe", "Team Fortress 2"),
     ("TheDivision2.exe", "The Division 2"),
     ("TheForest.exe", "The Forest"),
+    ("TheIsleClient-Win64-Shipping.exe", "The Isle"),
     ("Titanfall2.exe", "Titanfall 2"),
+    ("TL.exe", "Throne and Liberty"),
     ("tlou-i.exe", "The Last of Us Part I"),
     ("tlou-ii.exe", "The Last of Us Part II"),
+    ("TOTClient-Win64-Shipping.exe", "The Outlast Trials"),
     ("Trackmania.exe", "Trackmania"),
     ("TS4_DX9_x64.exe", "The Sims 4"),
     ("TS4_x64.exe", "The Sims 4"),
     ("TslGame.exe", "PUBG"),
+    ("ULTRAKILL.exe", "ULTRAKILL"),
+    ("UmamusumePrettyDerby.exe", "Umamusume Pretty Derby"),
     ("UNDERTALE.exe", "Undertale"),
     ("Unturned.exe", "Unturned"),
     ("valheim.exe", "Valheim"),
@@ -293,6 +365,7 @@ pub const DEFAULT_GAMES: &[(&str, &str)] = &[
     ("WorldOfWarships.exe", "World of Warships"),
     ("Wow.exe", "World of Warcraft"),
     ("WowClassic.exe", "World of Warcraft Classic"),
+    ("wwm.exe", "Where Winds Meet"),
     ("ZenlessZoneZero.exe", "Zenless Zone Zero"),
 ];
 
@@ -345,11 +418,99 @@ pub fn upgrade_default_games(games: &mut Vec<String>) -> bool {
     {
         return false;
     }
-    *games = DEFAULT_GAMES
-        .iter()
-        .map(|(file, _)| (*file).to_owned())
-        .collect();
+    *games = default_games();
     true
+}
+
+/// Added after 0.4.0. Anyone who still has the exact list from before gets them.
+const ADDED_IN_3: &[&str] = &[
+    "AbioticFactor-Win64-Shipping.exe",
+    "aces.exe",
+    "Backrooms-Win64-Shipping.exe",
+    "Chivalry2-Win64-Shipping.exe",
+    "Client-Win64-Shipping.exe|Wuthering Waves*",
+    "cod*-cod.exe",
+    "cstrike.exe",
+    "cstrike_win64.exe",
+    "Cuphead.exe",
+    "DeadIsland-Win64-Shipping.exe",
+    "dod.exe",
+    "dod_win64.exe",
+    "dotnet.exe|Terraria*",
+    "dotnet.exe|tModLoader*",
+    "DuneSandbox-Win64-Shipping.exe",
+    "DyingLightGame.exe",
+    "DyingLightGame_TheBeast_x64_rwdi.exe",
+    "DyingLightGame_x64_rwdi.exe",
+    "Endfield.exe",
+    "Enlisted.exe",
+    "fm.exe",
+    "FragPunk.exe",
+    "Grounded2-WinGDK-Shipping.exe",
+    "gta_sa.exe",
+    "GZWClientSteam-Win64-Shipping.exe",
+    "hl.exe",
+    "hl2.exe|Half-Life 2*",
+    "hl2.exe|Portal*",
+    "hl2mp.exe",
+    "hl2mp_win64.exe",
+    "HLLEpicGamesStore-Win64-Shipping.exe",
+    "hlvr.exe",
+    "HTGame.exe",
+    "HytaleClient.exe",
+    "inZOI-Win64-Shipping.exe",
+    "iw3mp.exe",
+    "java*.exe|Badlion*",
+    "java*.exe|Lunar Client*",
+    "java*.exe|Minecraft*",
+    "M1-Win64-Shipping.exe",
+    "MechaBREAK.exe",
+    "Megabonk.exe",
+    "Mordhau-Win64-Shipping.exe",
+    "mp*-cod.exe",
+    "OblivionRemastered-WinGDK-Shipping.exe",
+    "Once_Human.exe",
+    "osclient.exe",
+    "PEAK.exe",
+    "PortalWars2Client-Win64-Shipping.exe",
+    "re3.exe",
+    "Remnant2-Win64-Shipping.exe",
+    "REPO.exe",
+    "RuneLite.exe",
+    "SB-Win64-Shipping.exe",
+    "ShooterGame.exe|ARK*",
+    "skate.exe",
+    "sp*-cod.exe",
+    "SplitFiction.exe",
+    "StardewModdingAPI.exe",
+    "TheIsleClient-Win64-Shipping.exe",
+    "TL.exe",
+    "TOTClient-Win64-Shipping.exe",
+    "ULTRAKILL.exe",
+    "UmamusumePrettyDerby.exe",
+    "wwm.exe",
+];
+
+/// Bring a list nobody edited up to date. Leave every other list alone.
+pub fn add_new_defaults(games: &mut Vec<String>) -> bool {
+    let mut before = DEFAULT_GAMES
+        .iter()
+        .map(|(entry, _)| *entry)
+        .filter(|entry| !ADDED_IN_3.contains(entry));
+    if games.len() != DEFAULT_GAMES.len() - ADDED_IN_3.len()
+        || !before.all(|old| games.iter().any(|game| game.eq_ignore_ascii_case(old)))
+    {
+        return false;
+    }
+    *games = default_games();
+    true
+}
+
+fn default_games() -> Vec<String> {
+    DEFAULT_GAMES
+        .iter()
+        .map(|(entry, _)| (*entry).to_owned())
+        .collect()
 }
 
 // Compare the original bytes without allocating lowercase strings.
@@ -406,7 +567,10 @@ fn matches(pattern: &str, exe: &str) -> bool {
 /// so manually ordered preferences still match without sorting on every poll.
 pub fn game_lookup(games: &[String]) -> impl Fn(&str) -> bool + '_ {
     let sorted = games.is_sorted_by(|a, b| compare(a, b).is_le());
-    let patterns: Vec<_> = games.iter().filter(|game| game.contains('*')).collect();
+    let patterns: Vec<_> = games
+        .iter()
+        .filter(|game| game.contains('*') && titled(game).is_none())
+        .collect();
     move |exe| {
         let listed = match games {
             [only] => only.eq_ignore_ascii_case(exe),
@@ -415,6 +579,44 @@ pub fn game_lookup(games: &[String]) -> impl Fn(&str) -> bool + '_ {
         };
         listed || patterns.iter().any(|pattern| matches(pattern, exe))
     }
+}
+
+/// An entry such as `java*.exe|Minecraft*` is a program and a window title.
+/// Windows filenames can't contain the separator.
+fn titled(entry: &str) -> Option<(&str, &str)> {
+    entry.split_once('|')
+}
+
+/// Whether any window of this program could count, so the others can be skipped
+/// without reading their titles.
+pub fn program_lookup(games: &[String]) -> impl Fn(&str) -> bool + '_ {
+    let listed = game_lookup(games);
+    let programs: Vec<_> = games.iter().filter_map(|game| titled(game)).collect();
+    move |exe| listed(exe) || programs.iter().any(|(program, _)| matches(program, exe))
+}
+
+/// Whether a window with this program and title belongs to a listed game.
+pub fn window_lookup(games: &[String]) -> impl Fn(&str, &str) -> bool + '_ {
+    let listed = game_lookup(games);
+    let windows: Vec<_> = games.iter().filter_map(|game| titled(game)).collect();
+    move |exe, title| {
+        listed(exe)
+            || windows
+                .iter()
+                .any(|(program, name)| matches(program, exe) && matches(name, title))
+    }
+}
+
+/// Name a window's game. The title only picks a built-in name and is never
+/// part of the result.
+pub fn window_label<'a>(exe: &'a str, title: &str) -> &'a str {
+    DEFAULT_GAMES
+        .iter()
+        .find(|(entry, _)| {
+            titled(entry)
+                .is_some_and(|(program, name)| matches(program, exe) && matches(name, title))
+        })
+        .map_or_else(|| game_label(exe), |(_, label)| label)
 }
 
 /// Show the same title in game detection, live status and clip filenames.
@@ -454,8 +656,11 @@ mod tests {
         for &(exe, label) in DEFAULT_GAMES {
             let folded = exe.to_ascii_lowercase();
             assert!(folded > previous, "duplicate or unsorted image {exe}");
-            assert!(folded.ends_with(".exe") && folded.len() > 4);
+            assert_eq!(game_label(&exe.to_ascii_uppercase()), label);
+            let (exe, title) = titled(exe).unwrap_or((exe, "Any title"));
+            assert!(exe.to_ascii_lowercase().ends_with(".exe") && exe.len() > 4);
             assert!(exe.is_ascii() && exe.len() <= 255);
+            assert!(title.chars().filter(|c| c.is_alphanumeric()).count() >= 3);
             assert!(!label.is_empty() && label.chars().count() <= 64);
             for value in [exe, label] {
                 assert_eq!(value.trim_matches([' ', '.']), value);
@@ -467,7 +672,6 @@ mod tests {
                         .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
                 );
             }
-            assert_eq!(game_label(&exe.to_ascii_uppercase()), label);
             previous = folded;
         }
         for previous in PREVIEW_6 {
@@ -546,6 +750,81 @@ mod tests {
         old.remove(1);
         replace_fivem_entry(&mut old);
         assert_eq!(old, ["b.exe", "a.exe"]);
+    }
+
+    #[test]
+    fn shared_programs_need_the_games_window_title() {
+        let mut games = crate::Settings::default().games;
+        for _ in 0..2 {
+            for (exe, title, label) in [
+                ("javaw.exe", "Minecraft 1.21.4", "Minecraft"),
+                ("java.exe", "Minecraft* 1.20.1 - Singleplayer", "Minecraft"),
+                ("javaw.exe", "Lunar Client 1.21.11 (v26.108)", "Minecraft"),
+                ("JAVAW.EXE", "Badlion Minecraft Client", "Minecraft"),
+                ("dotnet.exe", "Terraria: Dig Peon, Dig!", "Terraria"),
+                ("hl2.exe", "HALF-LIFE 2 - Direct3D 9", "Half-Life 2"),
+                (
+                    "Client-Win64-Shipping.exe",
+                    "Wuthering Waves  ",
+                    "Wuthering Waves",
+                ),
+                ("cs2.exe", "Any title", "Counter-Strike 2"),
+            ] {
+                assert!(program_lookup(&games)(exe), "{exe}");
+                assert!(window_lookup(&games)(exe, title), "{exe} {title}");
+                assert_eq!(window_label(exe, title), label);
+            }
+            for (exe, title) in [
+                ("javaw.exe", "IntelliJ IDEA"),
+                ("javaw.exe", "Notes about Minecraft"),
+                ("javaw.exe", ""),
+                ("dotnet.exe", "My tool"),
+                ("chrome.exe", "Minecraft 1.21.4"),
+            ] {
+                assert!(!window_lookup(&games)(exe, title), "{exe} {title}");
+                assert_eq!(window_label(exe, title), game_label(exe));
+            }
+            assert!(!program_lookup(&games)("chrome.exe"));
+            assert!(!game_lookup(&games)("javaw.exe"));
+            games.reverse();
+        }
+        // Removing the entry opts out. Listing only the program takes any title.
+        games.retain(|game| !game.starts_with("java"));
+        assert!(!window_lookup(&games)("javaw.exe", "Minecraft 1.21.4"));
+        games.push("javaw.exe".into());
+        assert!(window_lookup(&games)("javaw.exe", "Anything"));
+    }
+
+    #[test]
+    fn every_call_of_duty_program_has_a_name() {
+        let games = crate::Settings::default().games;
+        for exe in ["cod.exe", "cod25-cod.exe", "sp25-cod.exe", "mp24-cod.exe"] {
+            assert!(game_lookup(&games)(exe), "{exe}");
+            assert_eq!(game_label(exe), "Call of Duty");
+        }
+    }
+
+    #[test]
+    fn new_defaults_reach_only_an_unedited_list() {
+        for entry in ADDED_IN_3 {
+            assert!(DEFAULT_GAMES.iter().any(|(exe, _)| exe == entry), "{entry}");
+        }
+        let mut old = default_games();
+        old.retain(|game| !ADDED_IN_3.contains(&game.as_str()));
+        old.reverse();
+        let mut upgraded = old.clone();
+        assert!(add_new_defaults(&mut upgraded));
+        assert_eq!(upgraded, default_games());
+        assert!(!add_new_defaults(&mut upgraded));
+        let mut added = old.clone();
+        added.push("Custom.exe".into());
+        let mut swapped = old.clone();
+        swapped[0] = "Custom.exe".into();
+        for mut edited in [Vec::new(), old[1..].to_vec(), added, swapped] {
+            let before = edited.clone();
+            assert!(!add_new_defaults(&mut edited));
+            assert_eq!(edited, before);
+        }
     }
 
     #[test]

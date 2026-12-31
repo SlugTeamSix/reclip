@@ -129,7 +129,7 @@ If the game fails to record, check whether the built-in test works, whether Wind
 5. Drag the title bar and double-click its empty space. Try minimize, maximize, restore and close with the editor and with settings visible. On Windows 11 try snapping, then restoring across displays at different scales. Pressing the title bar buttons should leave the trim unchanged. Closing the gallery leaves the recorder in the tray.
 6. Use a clip with motion across the whole recording. Compare the middle of each of the 12 timeline cells with the picture at the playhead. Switch clips, minimize the window and try a rename while thumbnails are still loading. Frames from a previous clip must never fill the new strip. A scene that actually stays still can have matching thumbnails. The optional `all_twelve_timeline_cells_seek_independently_between_keyframes` test exercises 12 different pictures in one long group of frames. Windows uses individual frame requests to avoid [a reported problem with repeated batch thumbnails](https://github.com/microsoft/WindowsAppSDK/issues/5049).
 
-7. Record a game that has no icon yet, then refresh. Check that its own icon replaces the controller on clips, headings and [**Filters**](filters.png). Pick a game by pattern in **Settings → Known games**, such as `Game_*.exe`, and confirm it starts buffering.
+7. Record a game that has no icon yet, then refresh. Check that its own icon replaces the controller on clips, headings and [**Filters**](filters.png). Pick a game by pattern in **Settings → Known games**, such as `Game_*.exe`, and confirm it starts buffering. Open Minecraft Java Edition next to another Java app and check that only Minecraft records and that its clip is named Minecraft.
 
 ### Fullscreen playback and waveforms
 

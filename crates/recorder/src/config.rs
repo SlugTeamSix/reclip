@@ -21,7 +21,7 @@ pub struct Preferences {
 }
 
 /// Raise this when a saved game list needs a one-time change.
-pub const CATALOG_VERSION: u8 = 2;
+pub const CATALOG_VERSION: u8 = 3;
 
 /// Versions before 0.2 stored one save key, or Off.
 #[derive(Deserialize)]
@@ -88,7 +88,7 @@ pub fn load(path: &Path) -> Result<Preferences> {
     );
     let mut games: Vec<String> = Vec::new();
     for entry in &settings.games {
-        let name = executable(entry)?;
+        let name = game(entry)?;
         if !games.iter().any(|g| g.eq_ignore_ascii_case(&name)) {
             games.push(name);
         }
@@ -98,6 +98,7 @@ pub fn load(path: &Path) -> Result<Preferences> {
     }
     if config.catalog_version < CATALOG_VERSION {
         reclip_core::replace_fivem_entry(&mut games);
+        reclip_core::add_new_defaults(&mut games);
         config.catalog_version = CATALOG_VERSION;
     }
     settings.games = games;
@@ -164,6 +165,21 @@ pub fn sound_app(input: &str) -> Result<String> {
         "{name} starts other programs, so it can't be recorded on its own"
     );
     Ok(name)
+}
+
+/// A program, or a program and window title such as `java*.exe|Minecraft*`.
+pub fn game(input: &str) -> Result<String> {
+    let Some((exe, title)) = input.split_once('|') else {
+        return executable(input);
+    };
+    let (exe, title) = (executable(exe)?, title.trim());
+    ensure!(
+        title.encode_utf16().count() <= 255
+            && !title.chars().any(|c| c.is_control() || c == '|')
+            && title.chars().filter(|c| c.is_alphanumeric()).count() >= 3,
+        "Enter a window title after |, such as javaw.exe|Minecraft*"
+    );
+    Ok(format!("{exe}|{title}"))
 }
 
 pub fn executable(input: &str) -> Result<String> {
@@ -253,6 +269,24 @@ mod tests {
         assert_eq!(old.catalog_version, CATALOG_VERSION);
         store(&path, &old).unwrap();
         assert_eq!(load(&path).unwrap(), old);
+    }
+
+    #[test]
+    fn games_can_name_a_window_title() {
+        assert_eq!(game("cs2.exe").unwrap(), "cs2.exe");
+        assert_eq!(
+            game(" javaw.exe | My Pack* ").unwrap(),
+            "javaw.exe|My Pack*"
+        );
+        for bad in ["javaw.exe|", "javaw.exe|*", "javaw|Pack", "a.exe|Pack|2"] {
+            assert!(game(bad).is_err(), "{bad}");
+        }
+        assert!(sound_app("javaw.exe|Minecraft*").is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let pref = Preferences::default();
+        store(&path, &pref).unwrap();
+        assert_eq!(load(&path).unwrap(), pref);
     }
 
     #[test]

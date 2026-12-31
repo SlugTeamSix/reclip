@@ -881,7 +881,8 @@ impl Gallery {
     }
 
     fn window_row(&self, target: &GameWindow, cx: &mut Context<Self>) -> Div {
-        let known = reclip_core::game_lookup(&self.snapshot.settings.games)(&target.exe);
+        let known =
+            reclip_core::window_lookup(&self.snapshot.settings.games)(&target.exe, &target.title);
         let name = target.exe.clone();
         let selected = target.clone();
         row()
@@ -1047,6 +1048,9 @@ pub(super) enum Pick {
 
 fn with_extension(name: &str) -> Option<String> {
     let name = name.trim();
+    if let Some((exe, title)) = name.split_once('|') {
+        return Some(format!("{}|{}", with_extension(exe)?, title.trim()));
+    }
     if name.is_empty() {
         None
     } else if name.to_ascii_lowercase().ends_with(".exe") {
@@ -1058,6 +1062,7 @@ fn with_extension(name: &str) -> Option<String> {
 
 fn game_row(exe: &str, cx: &mut Context<Gallery>) -> Div {
     let game = exe.to_owned();
+    let shown = game.replace('|', "  ·  ");
     row()
         .w_full()
         .h(px(42.))
@@ -1073,12 +1078,12 @@ fn game_row(exe: &str, cx: &mut Context<Gallery>) -> Div {
                 .child(reclip_core::game_label(exe).to_owned()),
         )
         .child(
-            figures(game.clone())
+            figures(shown.clone())
                 .text_color(rgb(MUTED))
                 .max_w(px(276.))
                 .truncate()
                 .id((ElementId::from("exe-name"), game.clone()))
-                .tooltip(hint(game.clone())),
+                .tooltip(hint(shown)),
         )
         .child(
             small(
@@ -1120,6 +1125,8 @@ mod tests {
         assert_eq!(with_extension("  "), None);
         assert_eq!(with_extension(" Game_* ").unwrap(), "Game_*.exe");
         assert_eq!(with_extension("cs2.EXE").unwrap(), "cs2.EXE");
+        assert_eq!(with_extension("javaw | Pack*").unwrap(), "javaw.exe|Pack*");
+        assert_eq!(with_extension(" |Pack*"), None);
     }
 
     #[test]

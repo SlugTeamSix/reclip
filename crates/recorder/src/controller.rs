@@ -1326,7 +1326,7 @@ impl Controller {
                 self.settings_issue = None;
             }
             Command::AddGame(input) => {
-                let exe = config::executable(&input)?;
+                let exe = config::game(&input)?;
                 if !settings.games.iter().any(|s| s.eq_ignore_ascii_case(&exe)) {
                     ensure!(settings.games.len() < MAX_GAMES, "The game list is full");
                     settings.games.push(exe);

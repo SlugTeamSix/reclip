@@ -158,7 +158,8 @@ impl Default for Settings {
 
 mod games;
 pub use games::{
-    DEFAULT_GAMES, game_label, game_lookup, known_label, replace_fivem_entry, upgrade_default_games,
+    DEFAULT_GAMES, add_new_defaults, game_label, game_lookup, known_label, program_lookup,
+    replace_fivem_entry, upgrade_default_games, window_label, window_lookup,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
