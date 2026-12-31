@@ -99,6 +99,37 @@ impl Format {
     }
 }
 
+/// Notice when a window has settled at a size its recording doesn't suit. Games
+/// often open in a small window that the player then maximizes.
+pub(crate) struct Resize {
+    seen: Size,
+    since: Instant,
+}
+
+impl Resize {
+    /// Dragging a border passes through many sizes. Wait for the last one.
+    const SETTLE: Duration = Duration::from_secs(1);
+
+    pub fn new(size: Size, now: Instant) -> Self {
+        Self {
+            seen: size,
+            since: now,
+        }
+    }
+
+    /// `current` is the picture size chosen for the recording and `wanted` the
+    /// one this window size would get. Restarting begins a new replay, so small
+    /// changes, such as hiding the title bar, only scale the picture.
+    pub fn settled(&mut self, size: Size, current: Size, wanted: Size, now: Instant) -> bool {
+        if size != self.seen {
+            *self = Self::new(size, now);
+        }
+        let differs = |a: u32, b: u32| a.abs_diff(b) * 16 > a.max(b);
+        (differs(current.width, wanted.width) || differs(current.height, wanted.height))
+            && now.duration_since(self.since) >= Self::SETTLE
+    }
+}
+
 /// Select one capture per target frame interval. Derive the slot from the
 /// absolute clock so a 144 Hz game doesn't collapse to 48 fps at a 60 fps cap.
 /// Keep the actual capture PTS, including gaps on minimize or overload.
@@ -406,6 +437,32 @@ mod tests {
                 height: 2
             }
         );
+    }
+
+    #[test]
+    fn a_new_window_size_counts_once_it_settles() {
+        let size = |width, height| Size { width, height };
+        let (small, large) = (size(856, 512), size(1920, 1080));
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut resize = Resize::new(small, start);
+        assert!(!resize.settled(small, small, small, at(5_000)));
+        // Dragging keeps starting the wait again.
+        for ms in (5_000..8_000).step_by(100) {
+            let dragged = size(856 + ms as u32 / 10, 700);
+            assert!(!resize.settled(dragged, small, dragged, at(ms)));
+        }
+        assert!(!resize.settled(large, small, large, at(8_000)));
+        assert!(!resize.settled(large, small, large, at(8_900)));
+        assert!(resize.settled(large, small, large, at(9_000)));
+        // The recording now suits the window, with or without its title bar.
+        assert!(!resize.settled(large, large, large, at(20_000)));
+        let bar = size(1920, 1040);
+        assert!(!resize.settled(bar, large, bar, at(21_000)));
+        assert!(!resize.settled(bar, large, bar, at(30_000)));
+        // Going back to a small window counts too.
+        assert!(!resize.settled(small, large, small, at(31_000)));
+        assert!(resize.settled(small, large, small, at(32_000)));
     }
 
     #[test]

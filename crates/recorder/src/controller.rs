@@ -773,16 +773,23 @@ impl Controller {
                 };
             }
             Input::Started(id, state) if self.active(id) => {
-                if let State::Recording {
-                    hardware: false, ..
-                } = &state
-                {
+                // A resized window starts again too. Mention the CPU only once.
+                let software = |state: &State| {
+                    matches!(
+                        state,
+                        State::Recording {
+                            hardware: false,
+                            ..
+                        }
+                    )
+                };
+                if software(&state) && !software(&self.state.state) {
                     self.notice(
                         "Hardware encoding unavailable. Using CPU at up to 720p30.".into(),
                         true,
                     );
                 }
-                // A fallback encoder starts again. Once per session is enough.
+                // A fallback encoder also starts again. Once is enough.
                 if !matches!(self.state.state, State::Recording { .. }) {
                     self.remember_icon();
                 }
