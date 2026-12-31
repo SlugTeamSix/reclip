@@ -60,6 +60,7 @@ enum Panel {
     Shortcuts,
     Appearance,
     Updates,
+    Update,
     Export,
     Balance,
     Delete,
@@ -142,6 +143,7 @@ struct Gallery {
     encoders: presets::Encoders,
     exporting: Option<ActiveExport>,
     deletion: Option<delete::Deletion>,
+    update: Option<updates::Request>,
     close_when_idle: bool,
     toast: Option<Toast>,
 }
@@ -312,6 +314,7 @@ impl Gallery {
             encoders: presets::Encoders::Unknown,
             exporting: None,
             deletion: None,
+            update: None,
             close_when_idle: false,
             toast: None,
         }
@@ -455,6 +458,7 @@ impl Gallery {
         if self.panel == Some(Panel::Rename) {
             self.rename = None;
         }
+        self.update = None;
         if self.panel == Some(Panel::Delete) && self.deletion.is_some() {
             self.deletion = None;
         }

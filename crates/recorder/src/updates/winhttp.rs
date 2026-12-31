@@ -1,5 +1,5 @@
-//! One synchronous HTTPS GET on a short-lived worker. Use the Windows proxy
-//! configuration and certificate store. No update binaries or browser session.
+//! Synchronous HTTPS GET requests on a short-lived helper process. Use the
+//! Windows proxy configuration and certificate store. No browser session.
 use std::{
     ffi::c_void,
     ptr::{null, null_mut},
@@ -31,6 +31,10 @@ static AVAILABLE: LazyLock<bool> = LazyLock::new(|| {
     )
     .is_ok()
 });
+
+/// Builds for testing updates ask a local server over plain HTTP instead of
+/// GitHub, such as `127.0.0.1:8765`. Release.ps1 never makes one of those.
+const TEST_SERVER: Option<&str> = option_env!("RECLIP_TEST_SERVER");
 
 struct Handle(*mut c_void);
 
@@ -82,18 +86,33 @@ fn entity_tag(request: &Handle) -> Option<String> {
     String::from_utf16(text.get(..len as usize / 2)?).ok()
 }
 
-pub(super) fn get(etag: Option<&str>) -> Outcome {
+pub(super) struct Request<'a> {
+    pub host: &'a str,
+    pub path: &'a str,
+    pub headers: &'a str,
+    /// Release files live on another host. WinHTTP never follows a redirect
+    /// from HTTPS to plain HTTP.
+    pub redirects: bool,
+    pub limit: u64,
+    pub time: Duration,
+}
+
+/// Return the status code and entity tag. Only a 200 response has its body
+/// read, in pieces. The body's reader can stop the transfer with its own error.
+pub(super) fn fetch<E: From<Failure>>(
+    ask: &Request,
+    mut body: impl FnMut(&[u8]) -> Result<(), E>,
+) -> Result<(u32, Option<String>), E> {
     if !*AVAILABLE {
-        return Err(Failure::Unavailable);
+        return Err(Failure::Unavailable.into());
     }
-    let mut headers = String::from("Accept: application/vnd.github+json\r\n");
-    if let Some(tag) = etag {
-        headers.push_str(&format!("If-None-Match: {tag}\r\n"));
-    }
-    let headers: Vec<_> = headers.encode_utf16().chain([0]).collect();
-    let host: Vec<_> = HOST.encode_utf16().chain([0]).collect();
-    let path: Vec<_> = PATH.encode_utf16().chain([0]).collect();
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain([0]).collect() };
+    let (host, port, secure) = match TEST_SERVER.and_then(|server| server.split_once(':')) {
+        Some((host, port)) => (host, port.parse().map_err(|_| Failure::Unavailable)?, 0),
+        None => (ask.host, INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_FLAG_SECURE),
+    };
+    let (host, path, headers) = (wide(host), wide(ask.path), wide(ask.headers));
+    let deadline = Instant::now() + ask.time;
     // SAFETY: This is a synchronous session. Strings are NUL-terminated and all
     // buffers live through the call using them. Child handles close first.
     unsafe {
@@ -105,12 +124,7 @@ pub(super) fn get(etag: Option<&str>) -> Outcome {
             0,
         ))?;
         check(WinHttpSetTimeouts(session.0, 4000, 5000, 5000, 6000))?;
-        let connection = Handle::new(WinHttpConnect(
-            session.0,
-            host.as_ptr(),
-            INTERNET_DEFAULT_HTTPS_PORT,
-            0,
-        ))?;
+        let connection = Handle::new(WinHttpConnect(session.0, host.as_ptr(), port, 0))?;
         let request = Handle::new(WinHttpOpenRequest(
             connection.0,
             w!("GET"),
@@ -118,10 +132,12 @@ pub(super) fn get(etag: Option<&str>) -> Outcome {
             null(),
             null(),
             null(),
-            WINHTTP_FLAG_SECURE,
+            secure,
         ))?;
-        let disabled =
-            WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION | WINHTTP_DISABLE_REDIRECTS;
+        let mut disabled = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
+        if !ask.redirects {
+            disabled |= WINHTTP_DISABLE_REDIRECTS;
+        }
         check(WinHttpSetOption(
             request.0,
             WINHTTP_OPTION_DISABLE_FEATURE,
@@ -149,13 +165,13 @@ pub(super) fn get(etag: Option<&str>) -> Outcome {
             null_mut(),
         ))?;
         if code != 200 {
-            return response(code, &[], None, etag.is_some());
+            return Ok((code, None));
         }
-        let mut body = Vec::new();
-        let mut buffer = [0u8; 16 * 1024];
+        let mut total = 0;
+        let mut buffer = [0u8; 64 * 1024];
         loop {
             if Instant::now() >= deadline {
-                return Err(Failure::Unavailable);
+                return Err(Failure::Unavailable.into());
             }
             let mut read = 0;
             check(WinHttpReadData(
@@ -165,12 +181,34 @@ pub(super) fn get(etag: Option<&str>) -> Outcome {
                 &mut read,
             ))?;
             if read == 0 {
-                return response(code, &body, entity_tag(&request), etag.is_some());
+                return Ok((code, entity_tag(&request)));
             }
-            if body.len() + read as usize > MAX_BODY {
-                return Err(Failure::Unavailable);
+            total += u64::from(read);
+            if total > ask.limit {
+                return Err(Failure::Unavailable.into());
             }
-            body.extend_from_slice(&buffer[..read as usize]);
+            body(&buffer[..read as usize])?;
         }
     }
+}
+
+pub(super) fn get(etag: Option<&str>) -> Outcome {
+    let mut headers = String::from("Accept: application/vnd.github+json\r\n");
+    if let Some(tag) = etag {
+        headers.push_str(&format!("If-None-Match: {tag}\r\n"));
+    }
+    let mut body = Vec::new();
+    let request = Request {
+        host: HOST,
+        path: PATH,
+        headers: &headers,
+        redirects: false,
+        limit: MAX_BODY as u64,
+        time: Duration::from_secs(20),
+    };
+    let (code, tag) = fetch(&request, |bytes| {
+        body.extend_from_slice(bytes);
+        Ok::<_, Failure>(())
+    })?;
+    response(code, &body, tag, etag.is_some())
 }

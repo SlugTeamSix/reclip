@@ -1,5 +1,6 @@
 //! Release metadata shared between the recorder and gallery. No executable
 //! paths, release bodies, asset URLs or instructions come across this pipe.
+//! The recorder downloads and checks an update on its own.
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
@@ -50,7 +51,7 @@ impl Release {
         format!("{RELEASES_PAGE}/tag/{}", self.tag())
     }
 
-    fn tag(&self) -> String {
+    pub fn tag(&self) -> String {
         let prefix = if self.prefixed { "v" } else { "" };
         format!("{prefix}{}", self.version)
     }
@@ -85,6 +86,35 @@ pub struct UpdateInfo {
     pub available: Option<Release>,
     pub last_checked: Option<String>,
     pub dismissed: bool,
+    #[serde(default)]
+    pub install: Install,
+    /// Recording waits for the update check that runs when Reclip opens.
+    #[serde(default)]
+    pub holding: bool,
+}
+
+/// What this copy of Reclip can do about a newer release.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Install {
+    /// Not installed by the setup program. The user replaces it by hand.
+    #[default]
+    Portable,
+    Ready,
+    /// Percent of the setup program that has arrived.
+    Downloading(u8),
+    Restarting,
+    Failed(String),
+}
+
+impl UpdateInfo {
+    /// An update that is under way or needs attention, even without reminders.
+    pub fn active(&self) -> bool {
+        self.holding || !matches!(self.install, Install::Portable | Install::Ready)
+    }
+
+    pub fn installing(&self) -> bool {
+        matches!(self.install, Install::Downloading(_) | Install::Restarting)
+    }
 }
 
 impl Snapshot {

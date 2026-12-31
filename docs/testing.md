@@ -23,10 +23,29 @@ Open **Settings → Updates**. Compare the installed version with the one beside
 .\reclip-gallery.exe --version | Out-String
 ```
 
-1. Press **Check now**. A current build should show the check time and **No newer release found**. With an older build, **View on GitHub** should open the matching release page only when clicked. No ZIP should appear until you choose to download it yourself.
+1. Press **Check now**. A current build should show the check time and **No newer release found**. With an older installed build, **Update** should appear, and **What's new** should open the matching release page. A portable copy should show **View on GitHub** instead. Nothing should download until you choose it.
 2. Close the banner and reopen Reclip. The same version stays quiet, even after another check. The release is still accessible from **Settings → Updates**. A new version can show a fresh reminder.
 3. Turn off **Update reminders** and restart. Check that the box stays unchecked, the tray and gallery stay quiet and no automatic request goes to `api.github.com`. **Check now** should still work. Try it offline to verify the error message. A failed check preserves the last successful check time.
 4. While recording, switch the setting on or off and try a manual check. Confirm the active encoder and replay length stay intact. Automatic checks wait for recording, shutdown of the capture session and replay writes to finish.
+
+### Test an update
+
+An installed copy updates in three steps. A [helper](../crates/recorder/src/updates/download.rs) downloads the setup and its signed description, and checks the [signature, version, size and hash](../crates/recorder/src/updates/package.rs). The recorder then starts a copy of itself from `%LOCALAPPDATA%\Reclip\update` and closes. That [updater](../crates/recorder/src/updates/apply.rs) keeps both old programs, runs the setup silently and starts the new version with `--after-update`. If it doesn't print `ready` within a minute, the old programs return. `updater.log` and `setup.log` in `%TEMP%\Reclip` record each step.
+
+Test builds can use a local server and a throwaway key, so nothing has to be published. Set both variables only for the build. `Release.ps1` refuses to run with either one.
+
+```powershell
+$env:RECLIP_TEST_SERVER = '127.0.0.1:8765'
+$env:RECLIP_TEST_KEY = '<128 hexadecimal digits of a test public key>'
+cargo build --locked --workspace
+```
+
+Serve the release list at `/repos/ihyajb/reclip/releases` and the files at `/ihyajb/reclip/releases/download/<tag>/`. Try these cases with an installed copy:
+
+1. Update from the gallery and from the tray. The new version should open the same way. Update while recording and right after pressing **F8**. The clip should be complete.
+2. Turn on **Update when Reclip opens**. Start a known game first, then Reclip. It should restart before it records. Repeat offline and with a slow server. Recording should begin after the wait, or at once with **Skip and record**.
+3. Change one byte of the setup, reuse an older signed description or remove a file from the server. Nothing should be installed.
+4. Offer a build that exits or hangs with `--after-update`. The earlier version should return, say so and leave that release alone at the next start.
 
 ### Preparing a version
 
@@ -39,9 +58,11 @@ Run the [release script](../tools/Release.ps1) twice, with a real game test in b
 
 The first run raises the version if the current one is already released and commits that change. Use `-Version 0.1.0` to choose one yourself. The [Windows resources](../assets/windows/build.rs), command line, gallery and recorder use that same version. Publishing the draft creates the matching tag, such as `v0.1.0-preview.9` for `0.1.0-preview.9`. A Git tag alone won't trigger a reminder.
 
-The script needs a clean checkout and the MSVC toolchain. It runs the format, lint and test checks, builds both programs and writes the ZIP, source, sample, checksums and draft notes to `dist`. It stops if a program has the wrong version, contains local folder names or needs the Visual C++ runtime, or if the [notices](../packaging/THIRD-PARTY-NOTICES.txt) miss a crate.
+The script needs a clean checkout, the MSVC toolchain, [Inno Setup 6](https://jrsoftware.org/isinfo.php) and the private update key. It runs the format, lint and test checks, builds both programs and writes the [setup](../packaging/setup.iss), its signed description, the ZIP, source, sample, checksums and draft notes to `dist`. It stops if a program has the wrong version, contains local folder names or needs the Visual C++ runtime, or if the [notices](../packaging/THIRD-PARTY-NOTICES.txt) miss a crate.
 
-Extract the ZIP, test it and edit `NOTES.md` beside it. **-Draft** needs the [GitHub CLI](https://cli.github.com/). It pushes `main` and uploads the same files as a draft. Review and publish the draft on GitHub soon after, since the README download link points to the new version as soon as `main` is pushed.
+[New-UpdateKey.ps1](../tools/New-UpdateKey.ps1) made that key once. It lives in `.reclip` in the maintainer's user folder, never in the repository, and needs a backup. The [public half](../packaging/update-key.txt) is built into Reclip. **Without the private key, installed copies can't accept another update** and everyone has to run a new setup by hand.
+
+Test the setup and the ZIP, then edit `NOTES.md` beside them. **-Draft** needs the [GitHub CLI](https://cli.github.com/). It pushes `main` and uploads the same files as a draft. Review and publish the draft on GitHub soon after, since the README download link points to the new version as soon as `main` is pushed.
 
 The [checker](../crates/recorder/src/updates.rs) compares [semantic versions](https://semver.org/) in the first 100 public [GitHub releases](https://docs.github.com/en/rest/releases/releases#list-releases). It skips drafts and invalid tags. A preview accepts stable and prerelease versions. A stable build skips both prerelease tags and releases marked as prereleases on GitHub. The highest eligible version wins regardless of publication order. The [release link](../crates/core/src/updates.rs) is built from the validated tag and a fixed repository URL.
 

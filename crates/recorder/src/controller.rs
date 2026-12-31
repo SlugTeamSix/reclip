@@ -11,13 +11,15 @@ use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{DateTime, Local};
 use reclip_core::{
     AppSound, AppStatus, BorderStatus, Command, GameWindow, MAX_APPS, MAX_SECONDS, MIN_SECONDS,
-    MicStatus, Quality, Settings, Snapshot, State, library, log, valid_shortcuts,
+    MicStatus, Quality, Settings, Snapshot, State, library, log,
+    updates::{Install, UpdateInfo},
+    valid_shortcuts,
 };
 
 use reclip_video::{BorderAccess, CaptureBorder};
 
 use crate::{
-    Input, SavedClip, apps,
+    Input, Launch, SavedClip, apps,
     audio_panel::AudioPanel,
     config::{self, Preferences},
     gallery::Gallery,
@@ -26,10 +28,24 @@ use crate::{
     replay::{Clip, Replay},
     selection::{self, Desktop},
     session::Session,
-    updates::Checker,
+    updates::{Checker, install::Updater},
 };
 
 const MAX_GAMES: usize = 1024;
+
+/// How long recording may wait at startup for the release check, and then for
+/// the download of an update.
+const CHECK_HOLD: Duration = Duration::from_secs(12);
+const DOWNLOAD_HOLD: Duration = Duration::from_secs(90);
+/// Windows can start Reclip before the network is up.
+const CHECK_AGAIN: Duration = Duration::from_secs(3);
+
+/// Recording waits for an automatic update that runs when Reclip opens.
+struct Hold {
+    until: Instant,
+    check: Option<Instant>,
+    background: bool,
+}
 
 /// How often to look for chosen apps that started or closed during a game.
 const APP_SCAN: Duration = Duration::from_secs(4);
@@ -169,9 +185,14 @@ struct Controller {
     logged: (String, Option<String>),
     saves: usize,
     releases: Checker,
+    updater: Updater,
+    hold: Option<Hold>,
+    /// The updater is waiting for Reclip to close.
+    leaving: bool,
 }
 
-pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool) -> Result<()> {
+pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, launch: Launch) -> Result<()> {
+    let background = launch.background;
     let path = config::location()?;
     let (pref, mut settings_issue) = match config::load(&path) {
         Ok(pref) => (pref, None),
@@ -260,7 +281,18 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
                 }
             }
         })?;
-    let releases = Checker::load(&path);
+    let mut releases = Checker::load(&path);
+    let opened_by_updater = launch.updated || launch.broken.is_some();
+    let auto = pref.settings.auto_update && !opened_by_updater;
+    let mut updater = Updater::load(&path);
+    if let Some(release) = launch.broken {
+        updater.fail(format!(
+            "Reclip {} didn't start, so {} was restored.",
+            release.version(),
+            reclip_core::VERSION
+        ));
+        releases.mark_broken(release);
+    }
     let mut app = Controller {
         tx,
         writer,
@@ -281,10 +313,12 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
         state: Snapshot {
             settings: pref.settings,
             start_on_login: platform::start_on_login(),
-            updates: releases.info(),
             ..Default::default()
         },
         releases,
+        updater,
+        hold: None,
+        leaving: false,
         border: CaptureBorder::default(),
         paused: pref.paused,
         manual: None,
@@ -307,6 +341,25 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
     if !background {
         app.open()?;
     }
+    if launch.updated {
+        app.tray.notify(
+            &format!("Updated to Reclip {}", reclip_core::VERSION),
+            false,
+        );
+    } else if let Install::Failed(message) = app.updater.state() {
+        app.tray.notify(&message, true);
+    }
+    // Only an installed copy can update itself. Look before the first tick,
+    // so nothing is recording when Reclip restarts.
+    if auto && app.updater.supported() {
+        app.hold = Some(Hold {
+            until: Instant::now() + CHECK_HOLD,
+            check: None,
+            background,
+        });
+        app.check_releases();
+    }
+    app.show_updates();
     // Persist only the user's preference. A new process must obtain its
     // own permission. Never ask on a default installation.
     if app.state.settings.hide_capture_border && app.request_border_access().is_err() {
@@ -314,6 +367,15 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
     }
     app.tick();
     app.publish();
+    #[cfg(windows)]
+    if launch.updated {
+        crate::updates::apply::announce();
+    }
+    // An update stored earlier is only useful to an automatic one. The one
+    // that just finished must stay until the updater knows this copy works.
+    if !auto {
+        app.updater.clean();
+    }
     let mut scan_at = Instant::now() + app.interval();
     loop {
         let wake = app.audio.deadline(app.session.is_some(), scan_at);
@@ -322,6 +384,9 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
             Ok(input) => {
                 if let Err(error) = app.handle(input) {
                     app.notice(format!("{error:#}"), true);
+                }
+                if app.leaving {
+                    break;
                 }
                 if app.gallery.is_none()
                     && let Err(error) = app.storage.start_next(&app.tx)
@@ -343,6 +408,7 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, background: bool)
             }
             Err(RecvTimeoutError::Timeout) => {}
         }
+        app.check_hold();
         if Instant::now() >= scan_at {
             app.timer();
             if app.app_scan.elapsed() >= APP_SCAN {
@@ -391,6 +457,7 @@ impl Controller {
             return Duration::from_millis(80);
         }
         if self.watch_windows
+            || self.hold.is_some()
             || self.state.notice.is_some()
             || self.session.is_some()
             || (!self.paused && self.manual.is_some())
@@ -410,7 +477,8 @@ impl Controller {
     // Evaluate after the desktop scan so a game starting on the same tick
     // always gets priority. No extra wakeups or persistent network thread.
     fn check_if_idle(&mut self) {
-        if self.state.settings.update_reminders
+        if (self.state.settings.update_reminders || self.auto_update())
+            && self.hold.is_none()
             && self.session.is_none()
             && self.stopping.is_none()
             && self.saves == 0
@@ -665,8 +733,26 @@ impl Controller {
                 self.command(cmd)?
             }
             Input::UpdateChecked(id, result) => {
-                self.releases.finish(id, result);
-                self.state.updates = self.releases.info();
+                if self.releases.finish(id, result) {
+                    self.follow_check();
+                }
+                self.show_updates();
+            }
+            Input::Update(id, event) => {
+                let prepared = self.updater.handle(id, event, self.hold.is_some());
+                self.show_updates();
+                if let Some(prepared) = prepared {
+                    self.publish();
+                    match prepared.go(self.gallery.is_some()) {
+                        Ok(()) => self.leaving = true,
+                        Err(error) => {
+                            self.updater.abandoned(error);
+                            self.release_hold();
+                        }
+                    }
+                } else if !self.updater.busy() {
+                    self.release_hold();
+                }
             }
             Input::BorderAccess(access) if self.state.border == BorderStatus::Requesting => {
                 self.border_result(access);
@@ -932,7 +1018,63 @@ impl Controller {
 
     fn check_releases(&mut self) {
         self.releases.start(self.tx.clone());
-        self.state.updates = self.releases.info();
+        self.show_updates();
+    }
+
+    fn show_updates(&mut self) {
+        self.state.updates = UpdateInfo {
+            install: self.updater.state(),
+            holding: self.hold.is_some(),
+            ..self.releases.info()
+        };
+    }
+
+    fn auto_update(&self) -> bool {
+        self.state.settings.auto_update && self.updater.supported()
+    }
+
+    /// At startup an automatic update goes ahead at once. Later on it is only
+    /// stored, so nothing closes while someone may be playing.
+    fn follow_check(&mut self) {
+        let release = self.releases.installable().cloned();
+        match release {
+            _ if !self.auto_update() => self.release_hold(),
+            // After a failed check, an update stored earlier still works.
+            Some(release) => {
+                if let Some(hold) = &mut self.hold {
+                    hold.until = Instant::now() + DOWNLOAD_HOLD;
+                    self.updater.start(release, true, self.tx.clone());
+                } else if self.session.is_none() && !self.updater.busy() {
+                    self.updater.start(release, false, self.tx.clone());
+                }
+            }
+            None => match &mut self.hold {
+                Some(hold) if hold.background && self.releases.failed() => {
+                    hold.check = Some(Instant::now() + CHECK_AGAIN);
+                }
+                _ => self.release_hold(),
+            },
+        }
+    }
+
+    fn check_hold(&mut self) {
+        let Some(hold) = &mut self.hold else { return };
+        let now = Instant::now();
+        if now >= hold.until {
+            log::write("Skipped the update at startup. It took too long");
+            self.updater.cancel();
+            self.release_hold();
+        } else if hold.check.is_some_and(|time| now >= time) {
+            hold.check = None;
+            self.check_releases();
+        }
+    }
+
+    fn release_hold(&mut self) {
+        if self.hold.take().is_some() {
+            self.show_updates();
+            self.tick();
+        }
     }
 
     fn store_preferences(&mut self) {
@@ -969,6 +1111,7 @@ impl Controller {
                 | Command::SetSaveFeedback(_)
                 | Command::SetHideCaptureBorder(_)
                 | Command::SetUpdateReminders(_)
+                | Command::SetAutoUpdate(_)
                 | Command::SetAccent(_)
         );
         let old = self.state.settings.clone();
@@ -1003,10 +1146,32 @@ impl Controller {
             }
             Command::SetUpdateReminders(enabled) => {
                 settings.update_reminders = enabled;
-                if !enabled {
+                if !enabled && self.hold.is_none() {
                     self.releases.disable();
-                    self.state.updates = self.releases.info();
+                    self.show_updates();
                 }
+            }
+            Command::SetAutoUpdate(enabled) => {
+                ensure!(
+                    !enabled || self.updater.supported(),
+                    "This copy of Reclip wasn't installed, so it can't update itself."
+                );
+                settings.auto_update = enabled;
+            }
+            Command::InstallUpdate(release) => {
+                ensure!(
+                    self.releases.available() == Some(&release),
+                    "That release is no longer the newest. Check again."
+                );
+                self.updater.start(release, true, self.tx.clone());
+                self.show_updates();
+                return Ok(());
+            }
+            Command::CancelUpdate => {
+                self.updater.cancel();
+                self.release_hold();
+                self.show_updates();
+                return Ok(());
             }
             Command::CheckForUpdates => {
                 self.check_releases();
@@ -1014,7 +1179,7 @@ impl Controller {
             }
             Command::DismissUpdate(release) => {
                 self.releases.dismiss(&release);
-                self.state.updates = self.releases.info();
+                self.show_updates();
                 return Ok(());
             }
             Command::SetAuto(enabled) => settings.auto = enabled,
@@ -1301,6 +1466,14 @@ impl Controller {
         {
             session.join();
         }
+        if self.hold.is_some() {
+            self.state.state = if self.paused {
+                State::Paused
+            } else {
+                State::Idle
+            };
+            return;
+        }
 
         match inventory(
             self.watch_windows,
@@ -1505,6 +1678,9 @@ mod tests {
             listening: false,
             sent: None,
             releases: Checker::load(&path),
+            updater: Updater::load(&temp.path().join("settings.json")),
+            hold: None,
+            leaving: false,
             config_path: path,
             muted_checks: None,
             state: Snapshot {

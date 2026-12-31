@@ -1,5 +1,6 @@
-//! Read-only GitHub release checks. The controller already wakes for window
-//! detection, so there is no resident updater, new timer or network runtime.
+//! GitHub release checks and updates of an installed copy. The controller
+//! already wakes for window detection, so there is no resident updater, new
+//! timer or network runtime.
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -21,6 +22,15 @@ use crate::{Input, config};
 #[cfg_attr(not(windows), path = "updates/development.rs")]
 mod transport;
 
+#[cfg_attr(not(windows), path = "updates/portable.rs")]
+pub(crate) mod install;
+
+#[cfg(windows)]
+pub(crate) mod apply;
+#[cfg(windows)]
+pub(crate) mod download;
+#[cfg(windows)]
+pub(crate) mod package;
 #[cfg(windows)]
 pub(crate) mod query;
 
@@ -110,6 +120,9 @@ struct Cache {
     etag: Option<String>,
     available: Option<Release>,
     dismissed_through: Option<Release>,
+    /// A release that was installed but didn't start. Never retry it unasked.
+    #[serde(default)]
+    broken: Option<Release>,
     status: CheckStatus,
 }
 
@@ -122,6 +135,7 @@ impl Default for Cache {
             etag: None,
             available: None,
             dismissed_through: None,
+            broken: None,
             status: CheckStatus::Idle,
         }
     }
@@ -212,6 +226,8 @@ impl Checker {
             },
             available: self.cache.available.clone(),
             dismissed: self.cache.dismissed(),
+            install: Default::default(),
+            holding: false,
             last_checked: self
                 .cache
                 .checked
@@ -243,7 +259,8 @@ impl Checker {
         #[cfg(windows)]
         let request = {
             let Ok((cancel, request)) = query::prepare(etag) else {
-                return self.finish(id, Err(Failure::Unavailable));
+                self.finish(id, Err(Failure::Unavailable));
+                return;
             };
             self.cancel = Some(cancel);
             request
@@ -273,9 +290,10 @@ impl Checker {
         self.cancel.take();
     }
 
-    pub fn finish(&mut self, id: u64, result: Outcome) {
+    /// Returns false for the late result of a cancelled check.
+    pub fn finish(&mut self, id: u64, result: Outcome) -> bool {
         if !self.pending || id != self.generation {
-            return;
+            return false;
         }
         self.disable();
         // The completed worker no longer needs a join handle.
@@ -296,6 +314,27 @@ impl Checker {
             Err(Failure::RateLimited) => CheckStatus::RateLimited,
         };
         // A read-only profile can still use checks and dismissals in memory.
+        let _ = config::store_json(&self.path, &self.cache);
+        true
+    }
+
+    /// The newer release to install without asking.
+    pub fn installable(&self) -> Option<&Release> {
+        let available = self.cache.available.as_ref()?;
+        let broken = self.cache.broken.as_ref();
+        (broken.is_none_or(|broken| available.newer_than(broken))).then_some(available)
+    }
+
+    pub fn available(&self) -> Option<&Release> {
+        self.cache.available.as_ref()
+    }
+
+    pub fn failed(&self) -> bool {
+        self.cache.status != CheckStatus::Idle
+    }
+
+    pub fn mark_broken(&mut self, release: Release) {
+        self.cache.broken = Some(release);
         let _ = config::store_json(&self.path, &self.cache);
     }
 

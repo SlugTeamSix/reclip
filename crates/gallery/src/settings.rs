@@ -2,6 +2,8 @@
 //! use, so a replay can still be saved from here.
 use gpui::{Context, Div, FontWeight, Role, Window, div, prelude::*, px, rgb, rgba};
 
+use reclip_core::updates::Install;
+
 use crate::{Gallery, Panel, theme::*};
 
 /// Keeps long rows readable on a wide screen.
@@ -31,9 +33,12 @@ impl Panel {
             Panel::Storage => ("Storage", Icon::Folder),
             Panel::Appearance => ("Appearance", Icon::Drop),
             Panel::Updates => ("Updates", Icon::Refresh),
-            Panel::Export | Panel::Balance | Panel::Delete | Panel::Filters | Panel::Rename => {
-                return None;
-            }
+            Panel::Export
+            | Panel::Balance
+            | Panel::Delete
+            | Panel::Filters
+            | Panel::Rename
+            | Panel::Update => return None,
         })
     }
 
@@ -161,6 +166,9 @@ impl Gallery {
         let note = match panel {
             Panel::Shortcuts if self.snapshot.shortcut_conflict() => Some(ALERT),
             Panel::Storage if self.library_error.is_some() => Some(ALERT),
+            Panel::Updates if matches!(self.snapshot.updates.install, Install::Failed(_)) => {
+                Some(ALERT)
+            }
             Panel::Updates if self.snapshot.update_reminder().is_some() => Some(GOOD),
             _ => None,
         };

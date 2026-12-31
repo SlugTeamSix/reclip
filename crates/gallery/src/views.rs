@@ -644,8 +644,8 @@ impl Render for Gallery {
                 && (self.library_error.is_none() || !self.clips.files.is_empty())
             {
                 content = content.child(self.banner(message, cx));
-            } else if let Some(release) = self.snapshot.update_reminder() {
-                content = content.child(self.update_banner(release, cx));
+            } else {
+                content = content.children(self.update_banner(cx));
             }
             content = match &self.editor {
                 Some(editor) => content.child(self.clips_view(editor, sidebar, compact, cx)),

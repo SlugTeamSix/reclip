@@ -1,8 +1,10 @@
-Reclip   /   Windows 11 x64   /   0.2.2
+Reclip   /   Windows 11 x64   /   0.3.0
 
-Extract the entire ZIP. Keep both programs together and open reclip.exe.
-Reclip is portable and unsigned. To upgrade, quit Reclip in the tray
-before replacing both programs. Your settings and clips live separately.
+Installed with Reclip-Setup.exe? Open Reclip from the Start menu.
+Using the ZIP? Extract all of it, keep both programs together and open
+reclip.exe. To upgrade the ZIP version, quit Reclip in the tray before
+replacing both programs. Your settings and clips live separately.
+Reclip has no Windows code signature, so Windows may warn you first.
 Windows 11 N needs the Media Feature Pack in Optional features and a restart.
 
 Check your mic
@@ -130,8 +132,11 @@ Updates
   Find the version beside Reclip in the title bar. Reclip checks GitHub
   once a day while idle. Turn off Update reminders in Settings > Updates
   to stop automatic checks and reminders. Check now still works.
-  Reclip never downloads or installs updates. Use View on GitHub
-  to get the latest release.
+  Installed copies: choose Update to download and install it. Reclip
+  closes and reopens, even while recording. Save your replay first.
+  Turn on Update when Reclip opens to install new releases at startup,
+  before anything records. It is off by default.
+  ZIP copies: use View on GitHub to get the latest release.
 
 If something goes wrong
   Type %TEMP%\Reclip in the File Explorer address bar. recorder.log and

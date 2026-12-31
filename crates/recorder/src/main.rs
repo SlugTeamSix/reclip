@@ -41,6 +41,7 @@ enum Input {
     Started(u64, State),
     BorderAccess(reclip_video::BorderAccess),
     UpdateChecked(u64, updates::Outcome),
+    Update(u64, updates::install::Event),
     BorderChanged(u64, bool, bool),
     Audio(u64, Option<String>),
     Microphone(
@@ -61,6 +62,32 @@ enum Input {
     TestEnded(u64, Result<()>),
 }
 
+/// How this run of the recorder began.
+#[derive(Default)]
+struct Launch {
+    /// Start in the tray without opening the gallery.
+    background: bool,
+    /// The updater installed this version and waits to hear that it works.
+    updated: bool,
+    /// The updater put this version back after this release didn't work.
+    broken: Option<reclip_core::updates::Release>,
+}
+
+impl Launch {
+    fn read(args: &[std::ffi::OsString]) -> Self {
+        let has = |name: &str| args.iter().any(|arg| arg == name);
+        Self {
+            background: has("--tray"),
+            updated: has("--after-update"),
+            broken: args
+                .iter()
+                .skip_while(|arg| *arg != "--update-failed")
+                .nth(1)
+                .and_then(|tag| reclip_core::updates::Release::parse(tag.to_str()?)),
+        }
+    }
+}
+
 fn run() -> Result<()> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     if args.iter().any(|arg| arg == "--version" || arg == "-V") {
@@ -74,6 +101,27 @@ fn run() -> Result<()> {
             updates::query::serve(args.get(1).and_then(|s| s.to_str()));
             return Ok(());
         }
+        if args
+            .first()
+            .is_some_and(|arg| arg == updates::download::FLAG)
+        {
+            updates::download::serve(&args[1..]);
+            return Ok(());
+        }
+        if args.first().is_some_and(|arg| arg == updates::apply::FLAG) {
+            updates::apply::serve(&args[1..]);
+            return Ok(());
+        }
+        if args
+            .first()
+            .is_some_and(|arg| arg == updates::package::CHECK)
+        {
+            updates::package::check(
+                args.get(1)
+                    .map_or(std::path::Path::new("."), |s| s.as_ref()),
+            );
+            return Ok(());
+        }
         reclip_core::log::start("recorder");
         let test = args.iter().any(|arg| arg == "--check");
         if test || !exit {
@@ -83,18 +131,27 @@ fn run() -> Result<()> {
             return check::run(args.iter().any(|arg| arg == "--with-mic"));
         }
     }
-    let background = args.iter().any(|a| a == "--tray");
+    let launch = Launch::read(&args);
     let (tx, rx) = mpsc::channel();
-    let Some(tray) = platform::Tray::start(tx.clone(), exit, background)? else {
+    let Some(tray) = platform::Tray::start(tx.clone(), exit, launch.background)? else {
+        // Someone opened the new version before the updater did.
+        #[cfg(windows)]
+        if launch.updated {
+            updates::apply::announce();
+        }
         return Ok(());
     };
-    controller::run(tx, rx, tray, background)
+    controller::run(tx, rx, tray, launch)
 }
 
 fn main() -> std::process::ExitCode {
     if let Err(error) = run() {
         reclip_core::log::write(format_args!("Reclip stopped: {error:#}"));
-        platform::show_error(&format!("{error:#}"));
+        // The updater restores the earlier version instead. A message would
+        // keep this one running until someone closes it.
+        if !std::env::args_os().any(|arg| arg == "--after-update") {
+            platform::show_error(&format!("{error:#}"));
+        }
         return std::process::ExitCode::FAILURE;
     }
     std::process::ExitCode::SUCCESS

@@ -6,7 +6,7 @@ Everything Reclip can do, in more detail than the [README](../README.md). New he
 
 ## First clip
 
-1. Extract the entire ZIP. Keep the two programs together and open **reclip.exe**. **Windows 11 N** also needs Microsoft's [Media Feature Pack](https://support.microsoft.com/en-us/windows/experience/platform-variants/media-feature-pack-for-windows-n) and a restart.
+1. Run **Reclip-Setup.exe** and open Reclip. With the portable ZIP, extract all of it, keep the two programs together and open **reclip.exe**. **Windows 11 N** also needs Microsoft's [Media Feature Pack](https://support.microsoft.com/en-us/windows/experience/platform-variants/media-feature-pack-for-windows-n) and a restart.
 2. For a quick hardware check, click the gear and choose **Test with mic**. Keep the test window visible and speak for five seconds. Play the resulting clip to check your voice and a quiet test tone. **Test recording** skips the microphone when it's off. With **Audio → Off**, the test is silent.
 3. Launch a game. Reclip starts buffering when it sees a [known executable](games.md). For another game, go to **Settings → Open windows**. Use **+** to remember its executable or **Record** to capture this window once.
 4. Press **F8** while playing. The default replay is **30 seconds**. Pressing early saves what's available. To change F8 or add more shortcuts, press **F1** in the gallery. **Save replay** also works in the gallery and tray.
@@ -185,9 +185,15 @@ The change applies right away and keeps the replay. Text on the buttons switches
 
 Reclip checks GitHub once a day while the recorder is idle. A small banner and the tray menu let you know about a newer release. Close the banner to skip that version. Checks request the public release list and compare versions on your PC. Your clips, game names and settings stay local.
 
-**Updates are always manual.** Select **View on GitHub**, download the Windows ZIP, quit Reclip from the tray and replace both programs together. Your settings and clips stay in place.
+**Click Update to install it.** Reclip downloads the new setup, then closes and reopens by itself. **This stops the app even if it's recording**, so save any replay you want to keep first. A save that is already being written finishes. If the new version doesn't start, the earlier one comes back and tells you. Your settings and clips stay in place.
 
-Open **Settings → Updates** for the installed version, the last check and **Check now**. Turn off **Update reminders** to stop background checks and hide both reminders. **Check now** still works.
+Turn on **Update when Reclip opens** to skip the click. Reclip then looks for a newer release each time it opens and installs it before anything records. It waits about 12 seconds for the check and 90 seconds for the download at most, then starts recording and tries again next time. **Skip and record** ends the wait early. Reclip never closes by itself later on. This is off by default.
+
+Every setup is signed with a key that only the developer has. Reclip refuses a download that doesn't match, even one from the right GitHub page.
+
+**The portable ZIP can't update itself.** Select **View on GitHub**, download the ZIP, quit Reclip from the tray and replace both programs together. To switch to the installed version, run **Reclip-Setup.exe**. It finds your settings and clips, and you can delete the old folder. If Reclip started with Windows, the installed one does from then on. To uninstall, use **Settings → Apps → Installed apps** in Windows. That also leaves your settings and clips.
+
+Open **Settings → Updates** for the installed version, the last check and **Check now**. Turn off **Update reminders** to hide both reminders. That also stops the daily check, unless **Update when Reclip opens** is on. **Check now** still works.
 
 ## Limitations and troubleshooting
 

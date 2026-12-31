@@ -146,6 +146,26 @@ fn dismissals_survive_restarts_and_errors_but_only_for_the_current_release() {
 }
 
 #[test]
+fn a_release_that_did_not_start_is_never_installed_unasked_again() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("settings.json");
+    let mut checker = Checker::load(&path);
+    let bad = release("v800.0.1");
+    let id = checker.begin().unwrap();
+    assert!(checker.finish(id, checked(Some(bad.clone()))));
+    assert!(!checker.finish(id, checked(None)));
+    assert_eq!(checker.installable(), Some(&bad));
+    checker.mark_broken(bad.clone());
+    let mut checker = Checker::load(&path);
+    assert_eq!(checker.installable(), None);
+    // It is still offered, and the next release is installed again.
+    assert_eq!(checker.available(), Some(&bad));
+    let id = checker.begin().unwrap();
+    checker.finish(id, checked(Some(release("v800.0.2"))));
+    assert_eq!(checker.installable(), Some(&release("v800.0.2")));
+}
+
+#[test]
 fn withdrawing_or_retagging_a_release_cannot_revive_an_old_reminder() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("settings.json");

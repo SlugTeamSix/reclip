@@ -162,6 +162,7 @@ impl Gallery {
             Panel::Balance => self.balance_dialog(cx),
             Panel::Export => self.export_menu(cx),
             Panel::Delete => self.delete_dialog(cx),
+            Panel::Update => self.update_dialog(cx),
             _ => return None,
         })
     }

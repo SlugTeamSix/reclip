@@ -9,7 +9,7 @@
 Press a key to keep the last 30 seconds of your game, then trim it and send it to a friend.<br>
 No account, no uploads, no ads.
 
-[**Download 0.2.2 for Windows**](https://github.com/ihyajb/reclip/releases/download/v0.2.2/reclip-windows-x64.zip) · [What's new](https://github.com/ihyajb/reclip/releases/tag/v0.2.2) · [Guide](docs/guide.md) · [Report a problem](https://github.com/ihyajb/reclip/issues/new/choose)
+[**Download 0.3.0 for Windows**](https://github.com/ihyajb/reclip/releases/download/v0.3.0/Reclip-Setup.exe) · [What's new](https://github.com/ihyajb/reclip/releases/tag/v0.3.0) · [Guide](docs/guide.md) · [Report a problem](https://github.com/ihyajb/reclip/issues/new/choose)
 
 </div>
 
@@ -30,7 +30,7 @@ No account, no uploads, no ads.
 
 ## Get started
 
-1. [Download the ZIP](https://github.com/ihyajb/reclip/releases/download/v0.2.2/reclip-windows-x64.zip), extract all of it and open **reclip.exe**. There is nothing to install. Keep both programs in the same folder.
+1. [Download the setup](https://github.com/ihyajb/reclip/releases/download/v0.3.0/Reclip-Setup.exe) and run it. It installs for your account only and needs no administrator rights. Prefer not to install? Get the [portable ZIP](https://github.com/ihyajb/reclip/releases/download/v0.3.0/reclip-windows-x64.zip), extract all of it and open **reclip.exe**.
 2. Start a game. Reclip begins recording when it recognizes one. For anything else, go to **Settings → Open windows**.
 3. Press **F8** when something good happens.
 4. Open the clip, drag the timeline handles and press **Ctrl+Shift+E**. The finished MP4 is on your clipboard, ready to paste into a chat.
@@ -38,7 +38,7 @@ No account, no uploads, no ads.
 > [!IMPORTANT]
 > **The microphone is on by default.** Turn it off or pick another input in [Settings → Audio](docs/audio.png), from the title bar or from the tray icon.
 
-**You need** a 64-bit PC with Windows 11. Windows 11 N also needs Microsoft's [Media Feature Pack](https://support.microsoft.com/en-us/windows/experience/platform-variants/media-feature-pack-for-windows-n). Reclip isn't code signed yet, so Windows may ask you to confirm the first launch.
+**You need** a 64-bit PC with Windows 11. Windows 11 N also needs Microsoft's [Media Feature Pack](https://support.microsoft.com/en-us/windows/experience/platform-variants/media-feature-pack-for-windows-n). Reclip isn't code signed yet, so Windows may warn you about the setup.
 
 ## Recording quality
 
@@ -73,7 +73,7 @@ There are [more in the guide](docs/guide.md#shortcuts).
 
 ## Privacy
 
-Reclip has no account, telemetry or cloud service. Clips, settings and logs stay on your PC. Its only network request is a daily check for a newer release on GitHub, which you can turn off in **Settings → Updates**. It never downloads or installs anything by itself.
+Reclip has no account, telemetry or cloud service. Clips, settings and logs stay on your PC. Its only network requests go to GitHub, for a daily release check that you can turn off and for updates. It installs an update only when you click **Update** or turn on **Update when Reclip opens** in **Settings → Updates**.
 
 ## Good to know
 
@@ -81,7 +81,7 @@ Reclip has no account, telemetry or cloud service. Clips, settings and logs stay
 - **Recording is SDR**, one window at a time.
 - **Deleting a clip is permanent.** It skips the Recycle Bin, so Reclip always asks first.
 - **Closing the window keeps recording.** Right-click the tray icon to pause or quit.
-- **To update,** quit Reclip from the tray and replace both programs. Your clips and settings stay.
+- **To update,** click **Update** when Reclip offers a new version. It closes and reopens, even while recording. With the portable ZIP, quit Reclip from the tray and replace both programs. Your clips and settings stay either way.
 
 Still stuck? Check [troubleshooting](docs/guide.md#limitations-and-troubleshooting) or [open an issue](https://github.com/ihyajb/reclip/issues/new/choose).
 

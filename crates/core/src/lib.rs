@@ -51,6 +51,8 @@ pub struct Settings {
     pub shortcuts: Vec<Shortcut>,
     pub hide_capture_border: bool,
     pub update_reminders: bool,
+    /// Install a newer release when Reclip opens, before anything records.
+    pub auto_update: bool,
     /// Main buttons and selections in the gallery.
     pub accent: Color,
 }
@@ -121,6 +123,7 @@ impl Default for Settings {
             shortcuts: vec![Shortcut::default()],
             hide_capture_border: false,
             update_reminders: true,
+            auto_update: false,
             accent: Color::default(),
         }
     }
@@ -351,6 +354,11 @@ pub enum Command {
     SetAccent(Color),
     CheckForUpdates,
     DismissUpdate(updates::Release),
+    SetAutoUpdate(bool),
+    /// Download this release, then close and reopen Reclip.
+    InstallUpdate(updates::Release),
+    /// Stop a download, or skip the wait for updates at startup.
+    CancelUpdate,
     SetQuality(Quality),
     /// Also switches to the custom quality.
     SetCustomQuality(CustomQuality),

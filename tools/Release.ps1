@@ -1,8 +1,11 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-Prepare, check, build and package a Windows release, then upload it as a draft.
+Prepare, check, build, sign and package a Windows release, then upload it as a draft.
 .DESCRIPTION
+Needs Inno Setup 6 and the update key from New-UpdateKey.ps1. Set
+RECLIP_UPDATE_KEY if the key is not in .reclip in your user folder.
+
 The first command raises the version if the current one is already released,
 commits that change and writes the release files to dist\v<version>. Test them
 on a real game and edit NOTES.md there if you like. The second pushes main and
@@ -32,6 +35,9 @@ $ErrorActionPreference = 'Stop'
 $repository = 'ihyajb/reclip'
 $target = 'x86_64-pc-windows-msvc'
 $programs = @('reclip.exe', 'reclip-gallery.exe')
+# Installed copies download these two by name.
+$setupName = 'Reclip-Setup.exe'
+$updateName = 'reclip-update.txt'
 $root = Split-Path -Parent $PSScriptRoot
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 
@@ -144,8 +150,9 @@ function Get-Notes {
         Where-Object { $_ -notmatch '^Prepare (Preview )?\d' } | ForEach-Object { "- $_" }
     $url = "https://github.com/$repository"
     return (@(
-            "[**Download Reclip $(Get-Label $Version) for Windows x64**]($url/releases/download/v$Version/reclip-windows-x64.zip)", '',
-            'Quit Reclip from the tray, extract the whole ZIP and open **reclip.exe**. Keep both programs together. Your settings and clips live separately. This portable build is unsigned.', '',
+            "[**Download Reclip $(Get-Label $Version) for Windows x64**]($url/releases/download/v$Version/$setupName)", '',
+            "Run **$setupName**. It needs no administrator rights and keeps your settings and clips. It has no Windows code signature, so Windows may warn you first. Installed copies can update from inside Reclip.", '',
+            "To run it without installing, use the [portable ZIP]($url/releases/download/v$Version/reclip-windows-x64.zip). Quit Reclip from the tray and extract the whole ZIP. Keep both programs together.", '',
             '## What changed', '') + $changes + @('', "[All changes]($url/compare/$Previous...v$Version)", '')) -join "`n"
 }
 
@@ -230,9 +237,65 @@ function Assert-Program {
     }
 }
 
+function Get-InnoSetup {
+    $command = Get-Command iscc -ErrorAction SilentlyContinue
+    if ($command) { return $command.Source }
+    foreach ($base in @("$env:LOCALAPPDATA\Programs", ${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
+        $path = Join-Path $base 'Inno Setup 6\ISCC.exe'
+        if (Test-Path -LiteralPath $path) { return $path }
+    }
+    throw 'Install Inno Setup 6 with "winget install JRSoftware.InnoSetup".'
+}
+
+# The private key has to match the public one that is built into Reclip.
+function Get-UpdateKey {
+    $path = if ($env:RECLIP_UPDATE_KEY) { $env:RECLIP_UPDATE_KEY } else { Join-Path $env:USERPROFILE '.reclip\update-key.pem' }
+    if (-not (Test-Path -LiteralPath $path)) { throw "The update key is not at $path. Restore your backup. Installed copies accept no other key." }
+    $text = (Get-Content -LiteralPath $path | Where-Object { $_ -notmatch '^-' }) -join ''
+    $key = [System.Security.Cryptography.CngKey]::Import([Convert]::FromBase64String($text), [System.Security.Cryptography.CngKeyBlobFormat]::Pkcs8PrivateBlob)
+    $blob = $key.Export([System.Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)
+    $public = -join ($blob[8..71] | ForEach-Object { $_.ToString('x2') })
+    if ($public -ne [System.IO.File]::ReadAllText((Join-Path $root 'packaging\update-key.txt')).Trim()) {
+        throw "$path does not match packaging\update-key.txt."
+    }
+    return $key
+}
+
+# Describe the setup program for installed copies, which check this signature
+# before they run anything.
+function New-UpdateFile {
+    param([string]$Setup, [string]$Version, [string]$Output, [System.Security.Cryptography.CngKey]$Key)
+    $lines = @('reclip-update 1', "version $Version", "file $(Split-Path -Leaf $Setup)",
+        "size $((Get-Item -LiteralPath $Setup).Length)", "sha256 $(Get-Sha256 $Setup)")
+    $text = ($lines -join "`n") + "`n"
+    $signer = New-Object System.Security.Cryptography.ECDsaCng $Key
+    try {
+        $signer.HashAlgorithm = [System.Security.Cryptography.CngAlgorithm]::Sha256
+        $signature = $signer.SignData($utf8.GetBytes($text))
+    }
+    finally { $signer.Dispose() }
+    $hex = -join ($signature | ForEach-Object { $_.ToString('x2') })
+    [System.IO.File]::WriteAllText($Output, "${text}signature $hex`n", $utf8)
+}
+
+function New-Setup {
+    param([string]$Version, [string]$Stage, [string]$Output)
+    if ($Version -notmatch '^(\d+\.\d+\.\d+)(?:-preview\.(\d+))?$') { throw "Cannot number $Version." }
+    $numeric = "$($Matches[1]).$([int]$Matches[2])"
+    [void](Invoke-Native (Get-InnoSetup) @('/Q', "/DVersion=$Version", "/DNumeric=$numeric", "/DStage=$Stage", "/DOutput=$Output",
+            "/DIcon=$(Join-Path $root 'assets\windows\reclip.ico')", (Join-Path $root 'packaging\setup.iss')))
+    $setup = Join-Path $Output $setupName
+    $resource = "$((Get-Item -LiteralPath $setup).VersionInfo.ProductVersion)".Trim()
+    if ($resource -ne $Version) { throw "$setupName has product version '$resource', expected $Version." }
+    return $setup
+}
+
 function New-Package {
     param([string]$Version, [string]$Commit, [string]$Output, [string]$Sample, [string]$Previous)
     $dist = Split-Path -Parent $Output
+    # Find both before the long build.
+    [void](Get-InnoSetup)
+    $key = Get-UpdateKey
     # Private to this run, so it cannot collide with or remove anything else.
     $work = Join-Path $dist ".work-$PID"
     [void](New-Item -ItemType Directory -Path $work)
@@ -267,7 +330,10 @@ function New-Package {
         $zip = Join-Path $release 'reclip-windows-x64.zip'
         $contents = @($programs) + @($documents.Keys) | ForEach-Object { Join-Path $stage $_ }
         Compress-Archive -LiteralPath $contents -DestinationPath $zip
-        $assets = @($zip)
+        $setup = New-Setup -Version $Version -Stage $stage -Output $release
+        $update = Join-Path $release $updateName
+        New-UpdateFile -Setup $setup -Version $Version -Output $update -Key $key
+        $assets = @($setup, $zip, $update)
 
         $copy = Join-Path $release 'reclip-sample.mp4'
         Copy-Item -LiteralPath $Sample -Destination $copy
@@ -287,6 +353,10 @@ function New-Package {
         }
         foreach ($name in $programs) { Assert-Program -Path (Join-Path $extracted $name) -Version $Version }
 
+        # Ask the new recorder itself whether installed copies would accept it.
+        $answer = (& (Join-Path $extracted 'reclip.exe') --check-update-file $release | Out-String).Trim()
+        if ($answer -ne 'accepted') { throw "The signed update was $answer" }
+
         # A long build leaves time to edit. The source must still match.
         if ((Invoke-Native git @('rev-parse', 'HEAD')) -ne $Commit -or (Invoke-Native git @('status', '--porcelain'))) {
             throw 'The source changed during the build. Commit it and run this again.'
@@ -298,6 +368,7 @@ function New-Package {
         Move-Item -LiteralPath $release -Destination $Output
     }
     finally {
+        $key.Dispose()
         Remove-Item -LiteralPath $work -Recurse -Force
     }
 }
@@ -354,6 +425,8 @@ try {
     }
 
     if (-not ((Invoke-Native rustc @('-vV')) -contains "host: $target")) { throw "Use the $target Rust toolchain." }
+    # These make builds that trust a test server and key.
+    if ($env:RECLIP_TEST_SERVER -or $env:RECLIP_TEST_KEY) { throw 'Clear RECLIP_TEST_SERVER and RECLIP_TEST_KEY first.' }
     # Either variable would silently replace the flags in .cargo\config.toml.
     if ($env:RUSTFLAGS -or $env:CARGO_ENCODED_RUSTFLAGS) { throw 'Clear RUSTFLAGS and CARGO_ENCODED_RUSTFLAGS first.' }
     Assert-Notices -Path (Join-Path $root 'packaging\THIRD-PARTY-NOTICES.txt')
@@ -384,7 +457,7 @@ try {
     New-Package -Version $next -Commit $commit -Output $output -Sample $Sample -Previous $previous
     Get-ChildItem -LiteralPath $output | Select-Object Name, Length | Format-Table -AutoSize | Out-Host
     Write-Host "Ready in $output"
-    Write-Host 'Next, quit any running Reclip, extract the ZIP and test it with a real game.'
+    Write-Host "Next, run $setupName or extract the ZIP and test it with a real game."
     Write-Host 'Edit NOTES.md there if you like, then run .\tools\Release.ps1 -Draft'
 }
 finally {
