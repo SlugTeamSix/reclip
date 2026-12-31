@@ -111,6 +111,7 @@ If the game fails to record, check whether the built-in test works, whether Wind
 5. Try **Test with mic** in the Recorder tab with a steady fan. Include a pause, a soft first syllable and normal speech. Compare suppression off and on. Add a gate at −45 dB, raise it until the pauses sound clean and lower it again if words cut out. The meters show the raw input. Listen to saved clips for the result of the filters.
 6. Save with both sources audible and **Keep separate audio tracks** on. Verify that the original opens on its combined track in your normal player. In Reclip choose **Adjust audio → Game only**, check the preview and export both a full clip and a cut. Both copies should contain just game audio, including when you choose **Source** or a size limit. Try **Mic only**, a custom mix, both sliders at 0% and **Remove audio from exports**. The last two should have no audio streams.
 7. Change the recording volumes in an active session and verify that the new settings apply to the entire next save. Check that 0% mic volume omits the mic track even if separate tracks are on. Restoring the level can bring back buffered input. **Mic off** discards that input instead.
+8. Open a clip with one audio track. The note above the timeline should match your settings: separate tracks off, on with one source, or on with two. Close it and restart Reclip. It should stay hidden until you turn separate tracks off and on. Silent clips should never show it.
 
 ## Check detection, startup and feedback
 

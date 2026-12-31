@@ -616,6 +616,9 @@ impl Gallery {
             .px(px(if compact { 12. } else { 16. }))
             .flex_shrink_0()
             .when(info.split_audio, |p| p.child(self.mix_bar(editor.mix, cx)))
+            .when(info.audio_tracks == 1, |p| {
+                p.children(self.one_track_note(cx))
+            })
             .when(!info.split_audio && info.audio_tracks > 1, |panel| {
                 let plan = self.export_options.estimate(info, trim.start, trim.end);
                 panel.child(self.track_notice(info.audio_tracks, plan, cx))

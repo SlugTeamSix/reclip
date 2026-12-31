@@ -79,6 +79,8 @@ With **Audio source** on **Game**, click **Add app** in **Settings → Audio** a
 
 By default, clips have one stereo mix. Turn on **Keep separate audio tracks** before saving to keep a playable mix, the game and your mic in one MP4. The apps you add share a fourth track. At least two of these need recorded audio at nonzero volume. The extra tracks add about 1 MB per 30 seconds on disk. They use the same replay buffer.
 
+Clips with one audio track have no **Adjust audio** button. A note above the timeline explains why and links to the setting. Close the note to hide it. It returns if you turn separate tracks on again. Clips you've already saved keep their single track.
+
 In the editor, click **Adjust audio → Game only → Apply and play**. You can also choose **Mic only** or **Apps only**, or adjust the sliders. Check the result and use **Export MP4** to share one mix. **Copying the original MP4 includes every track**, even when you have turned down the mic in the editor.
 
 ## Browse your clips

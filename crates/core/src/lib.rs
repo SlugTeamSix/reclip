@@ -53,6 +53,8 @@ pub struct Settings {
     pub update_reminders: bool,
     /// Install a newer release when Reclip opens, before anything records.
     pub auto_update: bool,
+    /// Explain in the editor why a clip's audio can't be adjusted.
+    pub audio_tip: bool,
     /// Main buttons and selections in the gallery.
     pub accent: Color,
 }
@@ -76,6 +78,30 @@ impl Settings {
         self.apps
             .iter()
             .filter(|app| app.enabled && self.audio == Audio::Game)
+    }
+
+    pub fn set_mix(&mut self, mix: RecordingMix) {
+        // Older clips keep one track, which is worth explaining again.
+        self.audio_tip |= mix.separate_tracks && !self.mix.separate_tracks;
+        self.mix = mix.clamped();
+    }
+
+    /// Sounds that can have their own track: the game or all apps, the
+    /// microphone, and the listed apps together.
+    pub fn sound_sources(&self) -> usize {
+        let game = match self.audio {
+            Audio::Off => false,
+            Audio::System => true,
+            Audio::Game => self.game_sound,
+        };
+        [
+            game && self.mix.game_level != 0,
+            self.mic_enabled() && self.mix.mic_level != 0,
+            self.recorded_apps().any(|app| app.level != 0),
+        ]
+        .into_iter()
+        .filter(|&used| used)
+        .count()
     }
 
     /// Nominal payload of the unsaved replay. The extra keyframe and any GPU
@@ -124,6 +150,7 @@ impl Default for Settings {
             hide_capture_border: false,
             update_reminders: true,
             auto_update: false,
+            audio_tip: true,
             accent: Color::default(),
         }
     }
@@ -352,6 +379,8 @@ pub enum Command {
     SetHideCaptureBorder(bool),
     SetUpdateReminders(bool),
     SetAccent(Color),
+    /// Stays hidden until separate audio tracks are turned on again.
+    HideAudioTip,
     CheckForUpdates,
     DismissUpdate(updates::Release),
     SetAutoUpdate(bool),
@@ -380,6 +409,50 @@ pub enum Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turning_on_separate_tracks_brings_back_the_audio_tip() {
+        let mut settings = Settings {
+            audio_tip: false,
+            ..Default::default()
+        };
+        let mut mix = settings.mix;
+        mix.mic_level = 80;
+        settings.set_mix(mix);
+        assert!(!settings.audio_tip && settings.mix.mic_level == 80);
+        mix.separate_tracks = true;
+        settings.set_mix(mix);
+        assert!(settings.audio_tip);
+        settings.audio_tip = false;
+        mix.mic_level = 90;
+        settings.set_mix(mix);
+        assert!(!settings.audio_tip);
+    }
+
+    #[test]
+    fn only_audible_sources_can_have_their_own_track() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.sound_sources(), 2);
+        settings.apps = vec![AppSound {
+            exe: "Discord.exe".into(),
+            enabled: true,
+            level: 100,
+        }];
+        assert_eq!(settings.sound_sources(), 3);
+        settings.apps[0].level = 0;
+        settings.mix.mic_level = 0;
+        assert_eq!(settings.sound_sources(), 1);
+        settings.game_sound = false;
+        assert_eq!(settings.sound_sources(), 0);
+        // All apps already includes the game and the listed ones.
+        settings.apps[0].level = 100;
+        settings.audio = Audio::System;
+        assert_eq!(settings.sound_sources(), 1);
+        settings.mix.mic_level = 100;
+        assert_eq!(settings.sound_sources(), 2);
+        settings.audio = Audio::Off;
+        assert_eq!(settings.sound_sources(), 0);
+    }
 
     #[test]
     fn a_busy_writer_can_accept_one_more_live_replay() {

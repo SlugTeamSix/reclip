@@ -2,7 +2,8 @@
 //! separate lifetimes, so lowering a saved voice never changes future clips.
 use gpui::{Context, Div, Role, div, prelude::*, px, relative, rgb, rgba};
 use reclip_core::{
-    AppSound, AppStatus, Audio, AudioLevels, Command, MAX_APPS, RecordingMix, SaveFeedback, State,
+    AppSound, AppStatus, Audio, AudioLevels, Command, MAX_APPS, RecordingMix, SaveFeedback,
+    Settings, State,
 };
 use reclip_media::TrackMix;
 
@@ -30,6 +31,22 @@ pub(super) fn app_name(exe: &str) -> String {
             first.into_iter().chain(chars).collect()
         }
         _ => name.into(),
+    }
+}
+
+/// What to say about a clip with one audio track, and whether the settings
+/// can change that for new clips.
+fn one_track_text(settings: &Settings) -> (&'static str, bool) {
+    if !settings.mix.separate_tracks {
+        let note = "One audio track. To adjust game and mic in new clips, turn on Keep separate audio tracks.";
+        (note, true)
+    } else if settings.sound_sources() < 2 {
+        let note = "One audio track. Separate tracks need two sounds, such as game and mic.";
+        (note, true)
+    } else {
+        let note =
+            "This clip was saved with one audio track. New clips can keep game and mic separate.";
+        (note, false)
     }
 }
 
@@ -880,6 +897,46 @@ impl Gallery {
             )
     }
 
+    /// Why a clip with one audio track has no Adjust audio button.
+    pub(super) fn one_track_note(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let settings = &self.snapshot.settings;
+        if !settings.audio_tip {
+            return None;
+        }
+        let (note, fix) = one_track_text(settings);
+        Some(
+            row()
+                .h(px(36.))
+                .gap(px(10.))
+                .border_b_1()
+                .border_color(rgb(BORDER))
+                .child(icon(Icon::Info, 15.).text_color(rgb(MUTED)))
+                .child(
+                    muted(note)
+                        .text_size(px(12.))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate(),
+                )
+                .when(fix, |r| {
+                    r.child(
+                        action("one-track", "Open audio settings", false)
+                            .h(px(26.))
+                            .text_size(px(12.))
+                            .child("Audio settings")
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.change_panel(Some(Panel::Audio), window, cx)
+                            })),
+                    )
+                })
+                .child(
+                    small("hide-one-track", "Don’t show this again", Icon::Close)
+                        .size(px(26.))
+                        .on_click(cx.listener(|app, _, _, cx| app.send(Command::HideAudioTip, cx))),
+                ),
+        )
+    }
+
     pub(super) fn balance_dialog(&self, cx: &mut Context<Self>) -> Div {
         let balance = self.audio.balance;
         let apps = balance.apps.is_some();
@@ -978,6 +1035,20 @@ impl Gallery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_one_track_note_says_what_to_change() {
+        let mut settings = Settings::default();
+        let (note, fix) = one_track_text(&settings);
+        assert!(fix && note.contains("turn on Keep separate audio tracks"));
+        settings.mix.separate_tracks = true;
+        let (note, fix) = one_track_text(&settings);
+        assert!(!fix && note.contains("New clips"));
+        settings.microphone = false;
+        let (note, fix) = one_track_text(&settings);
+        assert!(fix && note.contains("two sounds"));
+    }
+
     #[test]
     fn audio_knobs_reach_every_value_and_clamp_mouse_positions() {
         for knob in [
