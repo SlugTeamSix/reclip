@@ -1,6 +1,7 @@
 mod capture;
 mod encoder;
 mod graphics;
+mod monitor;
 mod samples;
 mod transform;
 
@@ -25,7 +26,7 @@ use windows::Win32::{
 
 use crate::{
     BorderAccess, CaptureBorder, EncoderSettings, Event, Target,
-    timing::{Cadence, Format, Resize, Size},
+    timing::{Format, Resize, Size},
 };
 use capture::Capture;
 use encoder::Encoder;
@@ -149,7 +150,6 @@ pub(super) fn run(
         let wanted = |size| Format::for_window(size, settings, hardware).size;
         let mut chosen = wanted(capture.size());
         let (mut encoder, format) = open_encoder(&device, capture.size(), settings, hardware)?;
-        let mut cadence = Cadence::new(format.fps);
         if !encoder.ready_to_start(
             || !stop.load(Ordering::Acquire) && capture.running(),
             &mut emit,
@@ -162,7 +162,7 @@ pub(super) fn run(
         let mut resize = Resize::new(capture.size(), Instant::now());
         while !stop.load(Ordering::Acquire) && capture.running() {
             capture.sync_border(&border, &mut emit);
-            let frame = capture.next()?;
+            let frame = capture.next(&mut emit)?;
             if stop.load(Ordering::Acquire) {
                 break;
             }
@@ -178,9 +178,7 @@ pub(super) fn run(
                 }
             }
             encoder.pump(&mut emit)?;
-            if let Some(frame) = frame
-                && cadence.accept(frame.qpc)
-            {
+            if let Some(frame) = frame {
                 encoder.frame(frame, &mut emit)?;
             }
             let size = capture.size();
@@ -194,7 +192,7 @@ pub(super) fn run(
                 chosen = wanted(size);
                 let opened = open_encoder(&device, size, settings, hardware)?;
                 encoder = opened.0;
-                cadence = Cadence::new(opened.1.fps);
+                capture.pace(opened.1.fps, &mut emit)?;
                 if !encoder.ready_to_start(
                     || !stop.load(Ordering::Acquire) && capture.running(),
                     &mut emit,
@@ -322,7 +320,7 @@ mod tests {
                     (fresh, previous, last) = (false, pts_100ns, at);
                     packets += 1;
                 }
-                Event::BorderChanged { .. } => {}
+                Event::BorderChanged { .. } | Event::SourceChanged { .. } => {}
             }
         }
         println!("{sizes:?}, {packets} pictures, longest gap {gap:?}");

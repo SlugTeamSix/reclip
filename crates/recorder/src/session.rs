@@ -9,7 +9,9 @@ use crate::{
 };
 use anyhow::{Result, anyhow};
 use parking_lot::Mutex;
-use reclip_core::{AppSound, AppStatus, Audio, GameWindow, MAX_APPS, MicStatus, Settings, State};
+use reclip_core::{
+    AppSound, AppStatus, Audio, GameWindow, MAX_APPS, MicStatus, Settings, State, log,
+};
 use reclip_video::{CaptureBorder, EncoderSettings, Event, Target};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
@@ -105,6 +107,15 @@ impl Session {
                     match event {
                         Event::BorderChanged { hidden, applied } => {
                             let _ = control.send(Input::BorderChanged(id, hidden, applied));
+                        }
+                        Event::SourceChanged { monitor, error } => {
+                            let source = if monitor { "monitor" } else { "window" };
+                            match error {
+                                None => log::write(format_args!("Capturing the {source}")),
+                                Some(e) => {
+                                    log::write(format_args!("Capturing the {source}: {e}"));
+                                }
+                            }
                         }
                         Event::Started {
                             encoder,

@@ -9,6 +9,11 @@ use crate::EncoderSettings;
 
 pub(crate) const SECOND: u64 = 10_000_000;
 
+/// Convert a raw performance counter to the 100 ns clock WGC and WASAPI use.
+pub(crate) fn qpc_ticks(counter: u64, frequency: u64) -> u64 {
+    (u128::from(counter) * u128::from(SECOND) / u128::from(frequency.max(1))) as u64
+}
+
 /// Wait only at startup. Cancellation or a closed window ends the session,
 /// while a timeout or driver error lets the caller try another encoder.
 pub(crate) fn wait_for_input(
@@ -222,6 +227,18 @@ mod tests {
         fps: 60,
         bitrate: 12_000_000,
     };
+
+    #[test]
+    fn counters_convert_to_the_capture_clock_without_overflow() {
+        assert_eq!(qpc_ticks(123_456_789, SECOND), 123_456_789);
+        assert_eq!(qpc_ticks(3_000_000, 3_000_000), SECOND);
+        // A year of uptime on a CPU that exposes a 3 GHz counter.
+        let year = 365 * 24 * 60 * 60;
+        assert_eq!(
+            qpc_ticks(year * 3_000_000_000, 3_000_000_000),
+            year * SECOND
+        );
+    }
 
     #[test]
     fn startup_polls_for_input_before_capture_begins() {
