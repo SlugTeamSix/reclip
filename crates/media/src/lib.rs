@@ -13,10 +13,12 @@ use anyhow::{Context, Result, ensure};
 #[cfg_attr(not(windows), path = "ffmpeg.rs")]
 mod backend;
 
+mod chapters;
 mod export;
 mod player;
 mod rate;
 mod split;
+pub use chapters::bookmarks;
 mod waveform;
 
 pub use export::{

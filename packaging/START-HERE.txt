@@ -70,7 +70,13 @@ Record
   To add a game, type its filename. Use * for a part that changes, such
   as Game_*.exe.
 
-  F1 shows shortcuts. Add several for saving, each with its own length,
+  To record everything, press Alt+F8 and press it again to stop. Record in
+  the title bar does the same. The replay pauses meanwhile and F8 adds a
+  bookmark instead. The video goes straight to your clips folder, about
+  5.5 GB an hour on Balanced. After a crash Reclip repairs it at the next
+  start. Automatic cleanup never touches these recordings.
+
+  F1 shows keybinds. Add several for saving, each with its own length,
   such as F8 for the full replay and Alt+F10 for 30 seconds. Middle and
   side mouse buttons and two or more Xbox controller buttons work too, but
   the game also sees them. A save still works while you hold Shift or
@@ -96,6 +102,10 @@ Find and edit clips
   or use I and O at the playhead to mark a cut. Ctrl+Z undoes, Ctrl+Y
   redoes and R resets the trim. Esc or Ctrl+L returns to Clips. Reclip
   remembers edits for up to 32 clips while the gallery stays open.
+
+  For long recordings, B and Shift+B jump between your bookmarks. Scroll
+  over the timeline to zoom in and hold Shift to move sideways. + and -
+  zoom too, and 0 shows the whole clip again.
 
   Double-click the picture or press F or F11 for fullscreen playback.
   Move the mouse to show controls. Esc returns to the same edit.

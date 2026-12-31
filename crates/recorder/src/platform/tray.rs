@@ -13,10 +13,12 @@ use std::{
 };
 
 use super::buttons::Buttons;
-use crate::{Input, controller::MAX_PENDING_SAVES};
+use crate::{Input, Notice, controller::MAX_PENDING_SAVES};
 use anyhow::{Context as _, Result, bail};
 use parking_lot::Mutex;
-use reclip_core::{Audio, Command, MicStatus, Modifiers, Shortcut, Snapshot, State, Trigger, log};
+use reclip_core::{
+    Action, Audio, Bind, Command, MicStatus, Modifiers, Snapshot, State, Trigger, log,
+};
 use windows_sys::{
     Win32::{
         Foundation::*,
@@ -34,7 +36,7 @@ const OPEN: u32 = WM_APP + 2;
 const EXIT: u32 = WM_APP + 3;
 const CLOSE: u32 = WM_APP + 4;
 const ARM_HOTKEYS: u32 = WM_APP + 5;
-const SHOW_SAVED: u32 = WM_APP + 6;
+const SHOW_NOTICE: u32 = WM_APP + 6;
 
 /// The registration ID names the combination itself. That recognizes stale
 /// posted messages from before a rebind, pause, or capture stop.
@@ -59,7 +61,7 @@ fn hotkey(trigger: Trigger) -> Option<(i32, HOT_KEY_MODIFIERS, u32)> {
 /// Windows only reports an exact combination, so F8 alone stays silent while
 /// a player sprints with Shift or crouches with Ctrl. List the combinations to
 /// claim for that, each with the most specific shortcut it belongs to.
-fn while_moving(active: &[Shortcut], wanted: &[Shortcut]) -> Vec<(Trigger, Trigger)> {
+fn while_moving(active: &[Bind], wanted: &[Bind]) -> Vec<(Trigger, Trigger)> {
     let mut extra: Vec<(Trigger, Trigger)> = Vec::new();
     let mut owners: Vec<_> = active
         .iter()
@@ -107,9 +109,9 @@ fn unregister(hwnd: HWND, trigger: Trigger) {
 
 #[derive(Default)]
 struct Hotkeys {
-    wanted: Vec<Shortcut>,
+    wanted: Vec<Bind>,
     /// The ones Windows accepted, in the same order.
-    active: Vec<Shortcut>,
+    active: Vec<Bind>,
     /// Accepted combinations with Shift or Ctrl held, and their shortcuts.
     /// One that another program has is left alone and isn't a conflict.
     moving: Vec<(Trigger, Trigger)>,
@@ -119,9 +121,8 @@ impl Hotkeys {
     /// Only the window's own thread can register its keys. Release old ones
     /// first, and try a busy one again each time.
     fn apply(&mut self, hwnd: HWND) {
-        let holds = |list: &[Shortcut], entry: &Shortcut| {
-            list.iter().any(|other| other.trigger == entry.trigger)
-        };
+        let holds =
+            |list: &[Bind], entry: &Bind| list.iter().any(|other| other.trigger == entry.trigger);
         for (pressed, _) in self.moving.drain(..) {
             unregister(hwnd, pressed);
         }
@@ -140,7 +141,7 @@ impl Hotkeys {
     }
 
     /// None for a late message from a key that was released since.
-    fn pressed(&self, id: usize) -> Option<&Shortcut> {
+    fn pressed(&self, id: usize) -> Option<&Bind> {
         let is = |trigger| hotkey(trigger).is_some_and(|(known, ..)| known as usize == id);
         let owner = self
             .moving
@@ -159,6 +160,10 @@ struct Status {
     paused: bool,
     active: bool,
     savable: bool,
+    /// A full recording is running, or could start.
+    recording: bool,
+    recordable: bool,
+    record_key: Option<String>,
     update: bool,
     key: Option<String>,
     mic: Option<bool>,
@@ -169,7 +174,7 @@ struct Context {
     taskbar_created: u32,
     status: Arc<Mutex<Status>>,
     hotkeys: Arc<Mutex<Hotkeys>>,
-    pending: Mutex<Option<overlay::Notice>>,
+    pending: Mutex<Option<overlay::Popup>>,
 }
 
 static CONTEXT: OnceLock<Context> = OnceLock::new();
@@ -263,10 +268,10 @@ impl Tray {
         }))
     }
 
-    /// Hold the shortcuts only while there is something to save. Returns the
-    /// ones another program already has.
-    fn arm(&mut self, shortcuts: &[Shortcut]) -> Vec<Trigger> {
-        let (polled, keys): (Vec<_>, Vec<_>) = shortcuts.iter().partition(|s| s.trigger.polled());
+    /// Hold the shortcuts only while there is something to save or record.
+    /// Returns the ones another program already has.
+    fn arm(&mut self, binds: &[Bind]) -> Vec<Trigger> {
+        let (polled, keys): (Vec<_>, Vec<_>) = binds.iter().partition(|s| s.trigger.polled());
         let mut hotkeys = self.hotkeys.lock();
         if hotkeys.active != keys {
             hotkeys.wanted.clone_from(&keys);
@@ -280,7 +285,7 @@ impl Tray {
             .map(|key| key.trigger)
             .collect();
         drop(hotkeys);
-        if self.buttons.as_ref().map_or(&[][..], |b| &b.shortcuts) != polled {
+        if self.buttons.as_ref().map_or(&[][..], |b| &b.binds) != polled {
             self.buttons = None;
             if !polled.is_empty() {
                 match Buttons::watch(polled, self.tx.clone()) {
@@ -308,19 +313,26 @@ impl Tray {
         // A busy key is retried at the next publication. Never leave an old
         // key active after a change. Footage from an ended capture still
         // needs its keys.
-        let armed: &[Shortcut] = if (active || savable) && !listening {
-            &snapshot.settings.shortcuts
+        let recording = snapshot.recording.is_some();
+        let armed = if (active || savable || recording) && !listening {
+            snapshot.settings.binds()
         } else {
-            &[]
+            Vec::new()
         };
-        let busy = self.arm(armed);
-        let key = armed
-            .iter()
-            .find(|s| s.seconds.is_none() && !busy.contains(&s.trigger))
-            .map(|s| s.trigger.to_string());
+        let busy = self.arm(&armed);
+        let key = |action| {
+            armed
+                .iter()
+                .find(|bind| bind.action == action && !busy.contains(&bind.trigger))
+                .map(|bind| bind.trigger.to_string())
+        };
+        let (key, record_key) = (key(Action::Save(None)), key(Action::Record));
         let mut tip = match state {
             State::Suspended { game } => format!("Reclip · {game} minimized"),
             State::Paused => "Reclip · Paused".into(),
+            State::Recording { game, .. } if recording => {
+                format!("Reclip · Recording all of {game}")
+            }
             State::Idle => "Reclip · Idle".into(),
             State::Starting { game } => format!("Reclip · Starting {game}"),
             State::Recording { game, .. } if !savable || snapshot.held => {
@@ -355,7 +367,10 @@ impl Tray {
             update,
             paused: matches!(state, State::Paused),
             active,
-            savable: savable && saves < MAX_PENDING_SAVES,
+            savable: recording || (savable && saves < MAX_PENDING_SAVES),
+            recording,
+            recordable: recording || snapshot.can_record(),
+            record_key,
             key,
         };
         let mut old = self.status.lock();
@@ -367,9 +382,9 @@ impl Tray {
         busy
     }
 
-    /// The taskbar thread owns the popup. Only the latest completed save
-    /// needs a confirmation if Explorer is still processing a tray click.
-    pub fn overlay(&self, source: (u64, u32), duration_ms: u64, gallery: Option<u32>) -> bool {
+    /// The taskbar thread owns the popup. Only the latest confirmation
+    /// matters if Explorer is still processing a tray click.
+    pub fn overlay(&self, source: (u64, u32), notice: Notice, gallery: Option<u32>) -> bool {
         let Some(context) = CONTEXT.get() else {
             return false;
         };
@@ -377,11 +392,8 @@ impl Tray {
             return false;
         }
         let mut pending = context.pending.lock();
-        *pending = Some(overlay::Notice {
-            source,
-            duration_ms,
-        });
-        if unsafe { PostMessageW(self.hwnd, SHOW_SAVED, 0, 0) } == 0 {
+        *pending = Some(overlay::Popup { source, notice });
+        if unsafe { PostMessageW(self.hwnd, SHOW_NOTICE, 0, 0) } == 0 {
             *pending = None;
             return false;
         }
@@ -518,12 +530,29 @@ fn menu(hwnd: HWND, context: &Context) {
         AppendMenuW(popup, MF_STRING, 1, open.as_ptr());
         let flags = if status.savable { MF_STRING } else { MF_GRAYED };
         let mut save = [0u16; 64];
-        let label = match &status.key {
-            Some(key) => format!("Save replay\t{key}"),
-            None => "Save replay".into(),
+        let with_key = |label: &str, key: &Option<String>| match key {
+            Some(key) => format!("{label}\t{key}"),
+            None => label.into(),
         };
-        wide_text(&mut save, &label);
+        let label = if status.recording {
+            "Add bookmark"
+        } else {
+            "Save replay"
+        };
+        wide_text(&mut save, &with_key(label, &status.key));
         AppendMenuW(popup, flags, 2, save.as_ptr());
+        let flags = if status.recordable {
+            MF_STRING
+        } else {
+            MF_GRAYED
+        };
+        let label = if status.recording {
+            "Stop recording"
+        } else {
+            "Start recording"
+        };
+        wide_text(&mut save, &with_key(label, &status.record_key));
+        AppendMenuW(popup, flags, 7, save.as_ptr());
         let mic_flags = if status.mic.is_some() {
             MF_STRING
         } else {
@@ -571,6 +600,7 @@ fn menu(hwnd: HWND, context: &Context) {
             4 => Input::Folder,
             5 => Input::Quit,
             6 => Input::Command(Command::SetMicrophone(!status.mic.unwrap_or_default())),
+            7 => Input::Command(Command::ToggleRecording),
             _ => return,
         };
         let _ = context.tx.send(input);
@@ -588,7 +618,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             WM_HOTKEY => {
                 let hotkeys = context.hotkeys.lock();
                 match hotkeys.pressed(wp) {
-                    Some(shortcut) => Input::Command(Command::Save(shortcut.seconds)),
+                    Some(bind) => Input::Command(bind.action.command()),
                     None => return 0,
                 }
             }
@@ -604,12 +634,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 context.hotkeys.lock().apply(hwnd);
                 return 0;
             }
-            SHOW_SAVED => {
+            SHOW_NOTICE => {
                 let pending = context.pending.lock().take();
-                if let Some(notice) = pending
-                    && !overlay::show(hwnd, notice)
+                if let Some(popup) = pending
+                    && !overlay::show(hwnd, &popup)
                 {
-                    balloon(hwnd, "Clip saved", false);
+                    balloon(hwnd, popup.notice.title(), false);
                 }
                 return 0;
             }
@@ -652,6 +682,7 @@ pub fn show_error(error: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reclip_core::Shortcut;
     use std::sync::mpsc::channel;
 
     #[test]
@@ -669,6 +700,15 @@ mod tests {
             trigger: text.parse().unwrap(),
             seconds,
         }
+    }
+
+    fn binds(list: &[Shortcut]) -> Vec<Bind> {
+        let settings = reclip_core::Settings {
+            shortcuts: list.to_vec(),
+            record_key: None,
+            ..Default::default()
+        };
+        settings.binds()
     }
 
     #[test]
@@ -691,6 +731,7 @@ mod tests {
             entry("Alt+F9", None),
             entry("Ctrl+S", None),
         ];
+        let list = binds(&list);
         let extra = while_moving(&list, &list);
         let owner = |text: &str| {
             let pressed: Trigger = text.parse().unwrap();
@@ -735,6 +776,7 @@ mod tests {
                 ..Default::default()
             };
             snapshot.settings.shortcuts = keys.to_vec();
+            snapshot.settings.record_key = None;
             tray.publish(&snapshot, saves, saves == 1, false)
         };
         // Another program's claim on this thread, by an ID of its own.
@@ -749,6 +791,7 @@ mod tests {
             unsafe { SendMessageW(tray.hwnd, WM_HOTKEY, id as usize, 0) };
             match rx.try_recv() {
                 Ok(Input::Command(Command::Save(seconds))) => Some(seconds),
+                Ok(Input::Command(Command::ToggleRecording)) => Some(Some(0)),
                 Err(_) => None,
                 Ok(_) => panic!("unexpected input"),
             }
@@ -761,6 +804,7 @@ mod tests {
             microphone: MicStatus::Live,
             ..Default::default()
         };
+        audio.settings.record_key = None;
         tray.publish(&audio, 0, false, false);
         assert!(tray.status.lock().tip.contains("Mic live"));
         assert_eq!(tray.status.lock().mic, Some(true));
@@ -847,5 +891,21 @@ mod tests {
         assert!(owned(&tray, 1));
         publish(&mut tray, &State::Idle, &f8, false, 1);
         assert!(owned(&tray, 0));
+
+        // A recording has its own key, which also works while minimized.
+        let mut full = Snapshot {
+            state: active,
+            ..Default::default()
+        };
+        full.settings.record_key = Some("Alt+F9".parse().unwrap());
+        assert!(tray.publish(&full, 0, false, false).is_empty());
+        assert!(owned(&tray, 2) && !tray.status.lock().recording);
+        assert_eq!(press(&tray, "Alt+F9"), Some(Some(0)));
+        full.state = minimized;
+        full.recording = Some(Default::default());
+        tray.publish(&full, 0, false, false);
+        assert!(owned(&tray, 2) && tray.status.lock().recording);
+        assert_eq!(tray.status.lock().record_key.as_deref(), Some("Alt+F9"));
+        assert_eq!(press(&tray, "Alt+F9"), Some(Some(0)));
     }
 }

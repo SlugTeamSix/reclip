@@ -9,7 +9,7 @@ use crate::{
     presets::{size_hint, size_label},
     sliders::{RULER_HEIGHT, Track},
     theme::*,
-    timeline::{History, Marker, Timeline, precise, tick_label, tick_step},
+    timeline::{History, Marker, Timeline, View, next_bookmark, precise, tick_label, tick_step},
     workers::{CELLS, Picture, picture},
 };
 
@@ -71,6 +71,11 @@ pub struct Editor {
     pub info: Option<Info>,
     pub error: Option<String>,
     pub trim: Timeline,
+    /// What the timeline shows, and the part its pictures were asked for.
+    pub view: View,
+    pub pictured: View,
+    /// Marked during a full recording, in milliseconds and in order.
+    pub bookmarks: Vec<u64>,
     pub history: History,
     pub playing: bool,
     pub mix: reclip_media::TrackMix,
@@ -82,7 +87,9 @@ pub struct Editor {
     preview_width: u32,
     pub(super) before_video_click: Option<BeforeVideoClick>,
     resize: Option<Task<()>>,
+    settle: Option<Task<()>>,
     _watch: Task<()>,
+    _bookmarks: Task<()>,
 }
 
 impl Editor {
@@ -108,12 +115,32 @@ impl Editor {
             // Also surface an error if the backend couldn't start its worker.
             let _ = view.update(cx, |app, cx| app.read_player(cx));
         });
+        let path = clip.path.clone();
+        let marks = cx
+            .background_executor()
+            .spawn(async move { reclip_media::bookmarks(&path).unwrap_or_default() });
+        let marks = cx.spawn(async move |view, cx| {
+            let list = marks.await;
+            if list.is_empty() {
+                return;
+            }
+            // This task ends with its editor, so the list is for this clip.
+            let _ = view.update(cx, |app, cx| {
+                if let Some(editor) = &mut app.editor {
+                    editor.bookmarks = list;
+                    cx.notify();
+                }
+            });
+        });
         Self {
             clip,
             frame: None,
             info: None,
             error: None,
             trim: Timeline::default(),
+            view: View::default(),
+            pictured: View::default(),
+            bookmarks: vec![],
             history: History::default(),
             playing: false,
             mix,
@@ -125,7 +152,9 @@ impl Editor {
             preview_width: PREVIEW_MAX,
             before_video_click: None,
             resize: None,
+            settle: None,
             _watch: watch,
+            _bookmarks: marks,
         }
     }
 
@@ -155,6 +184,9 @@ impl Editor {
     pub fn reopen(&mut self, volume: f32, muted: bool, cx: &mut Context<Gallery>) {
         let mut next = Self::open(self.clip.clone(), volume, muted, self.snapshot(), cx);
         next.frame = self.frame.take();
+        next.view = self.view;
+        next.pictured = self.pictured;
+        next.bookmarks = std::mem::take(&mut self.bookmarks);
         *self = next;
     }
 
@@ -274,6 +306,21 @@ impl Editor {
         self.seek();
     }
 
+    /// A press this close to a bookmark means the bookmark.
+    pub fn bookmark_near(&self, x: f32, width: f32) -> Option<u64> {
+        let away = |ms: u64| (self.view.offset(ms) * width - x).abs();
+        let near = self
+            .bookmarks
+            .iter()
+            .copied()
+            .filter(|&ms| ms <= self.trim.duration && self.view.contains(ms) && away(ms) <= 6.);
+        near.min_by(|&a, &b| away(a).total_cmp(&away(b)))
+    }
+
+    fn zoomed(&self) -> bool {
+        self.view.span() < self.trim.duration
+    }
+
     fn seek(&mut self) {
         self.pending_seek = Some(self.trim.position);
         self.player.seek(self.trim.position);
@@ -288,6 +335,7 @@ pub enum Edit {
     Mark(Marker),
     Start,
     End,
+    Bookmark { forward: bool },
     Loop,
     Reset,
     Undo,
@@ -329,6 +377,10 @@ impl Gallery {
             } else {
                 editor.trim = Timeline::new(info.duration_ms, info.fps);
             }
+            if editor.view.span() == 0 || editor.view.to > info.duration_ms {
+                editor.view = View::whole(info.duration_ms);
+                editor.pictured = editor.view;
+            }
             if editor.mix.unity() {
                 editor.mix = info.recorded_mix();
             }
@@ -358,8 +410,19 @@ impl Gallery {
         // A frame decoded before the last toggle must not reverse the next one.
         if !update.playback_pending && editor.pending_seek.is_none() && !scrubbing {
             editor.playing = update.playing;
+            let before = editor.trim.position;
             editor.trim.position = update.position_ms.min(editor.trim.duration);
+            // Follow the picture, unless the user is looking elsewhere.
+            if editor.view.contains(before) && !editor.view.contains(editor.trim.position) {
+                editor
+                    .view
+                    .reveal(editor.trim.position, editor.trim.duration);
+                self.settle_timeline(cx);
+            }
         }
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
         if loaded {
             if std::mem::take(&mut editor.play_on_load) && editor.error.is_none() {
                 editor.set_playing(true);
@@ -396,6 +459,7 @@ impl Gallery {
         if editor.info.is_none() || editor.error.is_some() || self.drag.is_some() {
             return;
         }
+        let before = editor.trim.position;
         match action {
             Edit::Play | Edit::VideoClick => {
                 if matches!(action, Edit::VideoClick) {
@@ -439,6 +503,22 @@ impl Gallery {
                 };
                 editor.move_marker(Marker::Head, ms);
             }
+            Edit::Bookmark { forward } => {
+                let trim = editor.trim;
+                let Some(ms) =
+                    next_bookmark(&editor.bookmarks, trim.position, forward, editor.playing)
+                else {
+                    return;
+                };
+                let playing = editor.playing;
+                editor.set_playing(false);
+                editor.move_marker(Marker::Head, ms);
+                // Playing from outside the selection would jump to its start.
+                if playing && !editor.trim.restart_on_play() {
+                    editor.player.set_playing(true);
+                    editor.playing = true;
+                }
+            }
             Edit::Reset => {
                 editor.set_playing(false);
                 let before = editor.trim;
@@ -460,7 +540,110 @@ impl Gallery {
                 editor.seek();
             }
         }
+        if let Some(editor) = &mut self.editor
+            && editor.trim.position != before
+        {
+            editor
+                .view
+                .reveal(editor.trim.position, editor.trim.duration);
+            self.settle_timeline(cx);
+        }
         cx.notify();
+    }
+
+    /// Ask for pictures once the timeline stops moving.
+    fn settle_timeline(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        if editor.view == editor.pictured {
+            editor.settle = None;
+            return;
+        }
+        let quiet = cx.background_executor().timer(Duration::from_millis(180));
+        editor.settle = Some(cx.spawn(async move |view, cx| {
+            quiet.await;
+            let _ = view.update(cx, |app, cx| {
+                if let Some(editor) = &mut app.editor {
+                    editor.pictured = editor.view;
+                    app.request_previews(cx);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn move_timeline(&mut self, change: impl FnOnce(&mut Editor), cx: &mut Context<Self>) {
+        if let Some(editor) = &mut self.editor
+            && editor.info.is_some()
+            && self.drag.is_none()
+        {
+            change(editor);
+            self.settle_timeline(cx);
+            cx.notify();
+        }
+    }
+
+    /// Zoom around a place on the timeline, or around the playhead.
+    pub fn zoom_timeline(&mut self, factor: f64, at: Option<f32>, cx: &mut Context<Self>) {
+        self.move_timeline(
+            |editor| {
+                let around = match at {
+                    Some(fraction) => editor.view.time_at(fraction),
+                    None if editor.view.contains(editor.trim.position) => editor.trim.position,
+                    None => editor.view.time_at(0.5),
+                };
+                editor.view.zoom(factor, around, editor.trim.duration);
+            },
+            cx,
+        );
+    }
+
+    pub fn pan_timeline(&mut self, part: f32, cx: &mut Context<Self>) {
+        self.move_timeline(
+            |editor| editor.view.pan(f64::from(part), editor.trim.duration),
+            cx,
+        );
+    }
+
+    pub fn whole_timeline(&mut self, cx: &mut Context<Self>) {
+        self.move_timeline(|editor| editor.view = View::whole(editor.trim.duration), cx);
+    }
+
+    fn zoom_button(&self, editor: &Editor, cx: &mut Context<Self>) -> Button {
+        let times = trim_ratio(editor.trim.duration, editor.view.span());
+        control("whole-timeline", "Show the whole clip (0)")
+            .h(px(26.))
+            .px(px(6.))
+            .gap(px(4.))
+            .text_size(px(12.))
+            .text_color(rgb(MUTED))
+            .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+            .tooltip(hint(
+                "Zoomed in. Click to show the whole clip (0). Shift+scroll moves sideways.",
+            ))
+            .child(icon(Icon::Search, 13.).text_color(rgb(MUTED)))
+            .child(figures(times))
+            .on_click(cx.listener(|app, _, _, cx| app.whole_timeline(cx)))
+    }
+
+    fn bookmark_button(&self, count: usize, cx: &mut Context<Self>) -> Button {
+        control("next-bookmark", "Next bookmark (B)")
+            .h(px(26.))
+            .px(px(6.))
+            .gap(px(4.))
+            .text_size(px(12.))
+            .text_color(rgb(MUTED))
+            .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+            .tooltip(hint(
+                "Next bookmark (B). Shift+B or Shift+click goes back to the previous one.",
+            ))
+            .child(icon(Icon::Bookmark, 13.).text_color(rgb(GOOD)))
+            .child(figures(count.to_string()))
+            .on_click(cx.listener(|app, event: &gpui::ClickEvent, _, cx| {
+                let forward = !event.modifiers().shift;
+                app.edit(Edit::Bookmark { forward }, cx)
+            }))
     }
 
     pub(super) fn play_button(&self, playing: bool, cx: &mut Context<Self>) -> Button {
@@ -579,8 +762,12 @@ impl Gallery {
                             .text_color(rgb(MUTED))
                             .text_size(px(13.)),
                     )
-                    .when(compact, |r| {
+                    .when(compact && !editor.zoomed(), |r| {
                         r.child(divider()).child(selection_length(trim))
+                    })
+                    .when(editor.zoomed(), |r| r.child(self.zoom_button(editor, cx)))
+                    .when(!editor.bookmarks.is_empty(), |r| {
+                        r.child(self.bookmark_button(editor.bookmarks.len(), cx))
                     }),
             )
             .child(step(false, cx))
@@ -624,7 +811,7 @@ impl Gallery {
                 panel.child(self.track_notice(info.audio_tracks, plan, cx))
             })
             .child(controls)
-            .child(self.filmstrip(trim, compact, info.has_audio(), cx))
+            .child(self.filmstrip(editor, compact, info.has_audio(), cx))
             .child(match &self.exporting {
                 Some(task) => self.export_progress(task, compact, cx),
                 None => self.trim_options(trim, compact, info, cx),
@@ -721,14 +908,15 @@ impl Gallery {
 
     fn filmstrip(
         &self,
-        trim: Timeline,
+        editor: &Editor,
         compact: bool,
         audio: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let start = trim.fraction(trim.start);
-        let end = trim.fraction(trim.end);
-        let head = trim.fraction(trim.position);
+        let (trim, view) = (editor.trim, editor.view);
+        let start = view.fraction(trim.start);
+        let end = view.fraction(trim.end);
+        let head = view.fraction(trim.position);
         // The picture, sound and trim handles share one time axis.
         let (film, lane) = match (compact, audio) {
             (true, false) => (48., 0.),
@@ -738,23 +926,43 @@ impl Gallery {
         };
         let height = film + lane;
         let images = self.previews.strip();
-        let strip = row()
+        // The pictures keep their own times. They stay in place while the
+        // timeline is zoomed or moved, until new ones arrive.
+        let pictured = self.previews.strip_view().unwrap_or(view);
+        let edge = |i: u64| view.offset(pictured.from + pictured.span() * i / CELLS);
+        let strip = div()
+            .relative()
             .w_full()
             .h(px(film))
             .rounded(px(3.))
             .overflow_hidden()
-            .gap(px(1.))
             .bg(rgb(WELL))
-            .children((0..CELLS as usize).map(|i| {
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .h_full()
-                    .bg(rgb(HOVER))
-                    .overflow_hidden()
-                    .when_some(images.get(i).and_then(Option::as_ref), |cell, image| {
-                        cell.child(img(image.clone()).size_full().object_fit(ObjectFit::Cover))
-                    })
+            .children((0..CELLS).filter_map(|i| {
+                let (left, right) = (edge(i), edge(i + 1));
+                if right <= 0. || left >= 1. {
+                    return None;
+                }
+                let image = images.get(i as usize).and_then(Option::as_ref);
+                Some(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .h_full()
+                        .left(relative(left))
+                        .w(relative(right - left))
+                        .when(i + 1 != CELLS, |cell| cell.pr(px(1.)))
+                        .child(
+                            div()
+                                .size_full()
+                                .bg(rgb(HOVER))
+                                .overflow_hidden()
+                                .when_some(image, |cell, image| {
+                                    cell.child(
+                                        img(image.clone()).size_full().object_fit(ObjectFit::Cover),
+                                    )
+                                }),
+                        ),
+                )
             }));
         let handle = |x| {
             row()
@@ -781,14 +989,31 @@ impl Gallery {
             .flex_col()
             .h(px(height + RULER_HEIGHT + 4.))
             .px(px(10.))
-            .child(ruler(trim, compact))
+            .child(
+                ruler(view, compact).children(
+                    editor
+                        .bookmarks
+                        .iter()
+                        .filter(|&&ms| ms <= trim.duration && view.contains(ms))
+                        .map(|&ms| {
+                            icon(Icon::Bookmark, 11.)
+                                .absolute()
+                                .bottom(px(1.))
+                                .left(relative(view.fraction(ms)))
+                                .ml(px(-5.5))
+                                .text_color(rgb(GOOD))
+                        }),
+                ),
+            )
             .child(
                 div()
                     .relative()
                     .w_full()
                     .h(px(height))
                     .child(strip)
-                    .when(audio, |area| area.child(self.waveforms.lane(lane)))
+                    .when(audio, |area| {
+                        area.child(self.waveforms.lane(lane, view, trim.duration))
+                    })
                     .child(
                         div()
                             .absolute()
@@ -814,36 +1039,72 @@ impl Gallery {
                             .border_b_2()
                             .border_color(rgb(primary())),
                     )
-                    .child(handle(start))
-                    .child(handle(end))
-                    .child(
-                        div()
-                            .absolute()
-                            .left(relative(head))
-                            .ml(px(-1.))
-                            .w(px(2.))
-                            .top(px(-6.))
-                            .bottom(px(-6.))
-                            .bg(rgb(PLAYHEAD))
-                            .child(
-                                icon(Icon::Playhead, 14.)
-                                    .absolute()
-                                    .left(px(-6.))
-                                    .top(px(-8.))
-                                    .text_color(rgb(PLAYHEAD)),
-                            ),
-                    ),
+                    .when(view.contains(trim.start), |area| area.child(handle(start)))
+                    .when(view.contains(trim.end), |area| area.child(handle(end)))
+                    .when(view.contains(trim.position), |area| {
+                        area.child(
+                            div()
+                                .absolute()
+                                .left(relative(head))
+                                .ml(px(-1.))
+                                .w(px(2.))
+                                .top(px(-6.))
+                                .bottom(px(-6.))
+                                .bg(rgb(PLAYHEAD))
+                                .child(
+                                    icon(Icon::Playhead, 14.)
+                                        .absolute()
+                                        .left(px(-6.))
+                                        .top(px(-8.))
+                                        .text_color(rgb(PLAYHEAD)),
+                                ),
+                        )
+                    }),
             )
+            // Where this part belongs in the whole clip.
+            .when(editor.zoomed(), |track| {
+                let whole = View::whole(trim.duration);
+                track.child(
+                    div()
+                        .relative()
+                        .mt(px(3.))
+                        .w_full()
+                        .h(px(2.))
+                        .rounded_full()
+                        .bg(rgb(BORDER))
+                        .child(
+                            div()
+                                .absolute()
+                                .h_full()
+                                .min_w(px(4.))
+                                .left(relative(whole.fraction(view.from)))
+                                .right(relative(1. - whole.fraction(view.to)))
+                                .rounded_full()
+                                .bg(rgb(GUIDES)),
+                        ),
+                )
+            })
     }
 }
 
-fn ruler(trim: Timeline, compact: bool) -> Div {
-    let step = tick_step(trim.duration, compact);
-    let span = trim.duration.max(1) as f64;
-    let intervals = trim.duration / step;
-    let ticks = (0..=(intervals + 1) * 5).filter_map(|i| {
-        let x = i as f64 * step as f64 / (5. * span);
-        if x > 1. {
+/// How much closer the timeline is, such as 12×.
+fn trim_ratio(duration: u64, span: u64) -> String {
+    let times = duration as f64 / span.max(1) as f64;
+    if times < 10. {
+        format!("{times:.1}×")
+    } else {
+        format!("{times:.0}×")
+    }
+}
+
+fn ruler(view: View, compact: bool) -> Div {
+    let step = tick_step(view.span(), compact);
+    let span = view.span().max(1) as f64;
+    let first = view.from / step;
+    let last = view.to / step;
+    let ticks = (first * 5..=(last + 1) * 5).filter_map(|i| {
+        let x = (i as f64 * step as f64 / 5. - view.from as f64) / span;
+        if !(0. ..=1.).contains(&x) {
             return None;
         }
         let major = i % 5 == 0;
@@ -857,9 +1118,9 @@ fn ruler(trim: Timeline, compact: bool) -> Div {
                 .bg(rgb(if major { GUIDES } else { 0x525252 })),
         )
     });
-    let labels = (0..=intervals).map(|i| {
+    let labels = (first..=last).filter(|i| view.contains(i * step)).map(|i| {
         let ms = i * step;
-        let x = trim.fraction(ms);
+        let x = view.fraction(ms);
         figures(tick_label(ms, step))
             .text_size(px(11.))
             .line_height(px(14.))
@@ -868,7 +1129,7 @@ fn ruler(trim: Timeline, compact: bool) -> Div {
             .top_0()
             .left(relative(x))
             .w(px(68.))
-            .when(i != 0 && x < 0.95, |t| t.text_center().ml(px(-34.)))
+            .when((0.04..0.95).contains(&x), |t| t.text_center().ml(px(-34.)))
             .when(x >= 0.95, |t| t.text_right().ml(px(-68.)))
     });
     div()

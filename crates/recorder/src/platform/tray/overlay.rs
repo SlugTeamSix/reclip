@@ -1,6 +1,8 @@
-//! Transient, click-through save confirmation on the existing taskbar thread.
+//! Transient, click-through confirmation on the existing taskbar thread.
 //! The hidden tray owns the popup. No window, paint timer or video device
 //! remains allocated between confirmations.
+use crate::Notice;
+use parking_lot::Mutex;
 use std::{mem::size_of, ptr::null};
 use windows_sys::{
     Win32::{
@@ -14,13 +16,47 @@ use windows_sys::{
 
 const CLASS: *const u16 = w!("Reclip.Saved");
 const LIFETIME_MS: u32 = 2_700;
+/// Longer texts widen it.
 const WIDTH: i32 = 192;
 const HEIGHT: i32 = 68;
 const FONT: &[u8] = include_bytes!("../../../../../assets/fonts/ReclipOverlay.ttf");
 
-pub(super) struct Notice {
+pub(super) struct Popup {
     pub source: (u64, u32),
-    pub duration_ms: u64,
+    pub notice: Notice,
+}
+
+/// What the current popup says. It is painted on the thread that shows it.
+static TEXT: Mutex<(&str, String)> = Mutex::new(("", String::new()));
+
+impl Notice {
+    pub(super) fn title(&self) -> &'static str {
+        match self {
+            Self::Clip { .. } => "Clip saved",
+            Self::RecordingStarted(_) => "Recording started",
+            Self::RecordingSaved { .. } => "Recording saved",
+            Self::Bookmark(_) => "Bookmark added",
+        }
+    }
+
+    fn detail(&self) -> String {
+        match self {
+            Self::Clip { duration_ms } => duration_label(*duration_ms),
+            Self::RecordingStarted(Some(key)) => format!("{key} to stop"),
+            Self::RecordingStarted(None) => "Stop it from the tray".into(),
+            Self::RecordingSaved { duration_ms } => clock_label((duration_ms + 500) / 1000),
+            Self::Bookmark(seconds) => clock_label(u64::from(*seconds)),
+        }
+    }
+}
+
+fn clock_label(seconds: u64) -> String {
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
 }
 
 fn process(hwnd: HWND) -> u32 {
@@ -73,10 +109,12 @@ fn pixels(hwnd: HWND) -> impl Fn(i32) -> i32 {
     move |value| (value * dpi + 48) / 96
 }
 
-pub(super) fn show(owner: HWND, notice: Notice) -> bool {
-    let Some((origin, bounds)) = anchor(notice.source) else {
+pub(super) fn show(owner: HWND, popup: &Popup) -> bool {
+    let Some((origin, bounds)) = anchor(popup.source) else {
         return false;
     };
+    let detail = format!("Reclip  ·  {}", popup.notice.detail());
+    *TEXT.lock() = (popup.notice.title(), detail);
     // SAFETY: Called only on the owner's thread. We never pass a pointer
     // through a posted message. Each window's user data holds one integer.
     unsafe {
@@ -98,7 +136,7 @@ pub(super) fn show(owner: HWND, notice: Notice) -> bool {
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             CLASS,
-            w!("Reclip · Clip saved"),
+            w!("Reclip"),
             WS_POPUP,
             bounds.left,
             bounds.top,
@@ -113,9 +151,8 @@ pub(super) fn show(owner: HWND, notice: Notice) -> bool {
             return false;
         }
         SetWindowLongPtrW(owner, GWLP_USERDATA, hwnd as isize);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, notice.duration_ms as isize);
         let px = pixels(hwnd);
-        let (width, height, gap) = (px(WIDTH), px(HEIGHT), px(18));
+        let (width, height, gap) = (width(hwnd).max(px(WIDTH)), px(HEIGHT), px(18));
         let x = inset(origin.x, bounds.left, bounds.right, width, gap);
         let y = inset(origin.y, bounds.top, bounds.bottom, height, gap);
         // Window capture already targets the game alone. Ask DWM to omit
@@ -185,6 +222,89 @@ fn duration_label(ms: u64) -> String {
     }
 }
 
+/// Draw one line of text, or only measure it. Returns its width.
+unsafe fn line(
+    dc: HDC,
+    face: *const u16,
+    label: &str,
+    size: i32,
+    color: COLORREF,
+    place: Option<RECT>,
+) -> i32 {
+    unsafe {
+        let font = CreateFontW(
+            -size,
+            0,
+            0,
+            0,
+            FW_SEMIBOLD as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_TT_ONLY_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            ANTIALIASED_QUALITY as u32,
+            DEFAULT_PITCH as u32,
+            face,
+        );
+        let old = SelectObject(dc, font);
+        SetTextColor(dc, color);
+        let mut rect = place.unwrap_or_default();
+        let format = DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX;
+        let format = match place {
+            Some(_) => format | DT_END_ELLIPSIS,
+            None => format | DT_CALCRECT,
+        };
+        let label: Vec<_> = label.encode_utf16().collect();
+        DrawTextW(dc, label.as_ptr(), label.len() as i32, &mut rect, format);
+        SelectObject(dc, old);
+        DeleteObject(font);
+        rect.right - rect.left
+    }
+}
+
+/// Register only the overlay's glyphs, privately, for this call. Windows can
+/// disallow embedded fonts. Keep a system fallback.
+fn with_font<T>(draw: impl FnOnce(*const u16) -> T) -> T {
+    let mut count = 0;
+    // SAFETY: The font data is static, and the handle is released below.
+    let resource = unsafe {
+        AddFontMemResourceEx(
+            FONT.as_ptr().cast(),
+            FONT.len() as u32,
+            null(),
+            &raw mut count,
+        )
+    };
+    let result = draw(if resource.is_null() {
+        w!("Segoe UI Semibold")
+    } else {
+        w!("Reclip Overlay")
+    });
+    if !resource.is_null() {
+        unsafe { RemoveFontMemResourceEx(resource) };
+    }
+    result
+}
+
+const TITLE: i32 = 18;
+const DETAIL: i32 = 14;
+const LEFT: i32 = 60;
+
+/// Room for the logo, the longer line and a margin.
+fn width(hwnd: HWND) -> i32 {
+    let px = pixels(hwnd);
+    let (title, detail) = TEXT.lock().clone();
+    with_font(|face| unsafe {
+        let dc = GetDC(hwnd);
+        let title = line(dc, face, title, px(TITLE), 0, None);
+        let detail = line(dc, face, &detail, px(DETAIL), 0, None);
+        ReleaseDC(hwnd, dc);
+        px(LEFT) + title.max(detail) + px(18)
+    })
+}
+
 fn draw(hwnd: HWND, dc: HDC) {
     let px = pixels(hwnd);
     // The paint DC is private to this call. Restore selected objects before
@@ -227,69 +347,20 @@ fn draw(hwnd: HWND, dc: HDC) {
             );
             DestroyIcon(logo);
         }
-        // Register only the overlay's glyphs, privately, for this paint.
-        // Windows can disallow embedded fonts. Keep a system fallback.
-        let mut count = 0;
-        let resource = AddFontMemResourceEx(
-            FONT.as_ptr().cast(),
-            FONT.len() as u32,
-            null(),
-            &raw mut count,
-        );
-        let face = if resource.is_null() {
-            w!("Segoe UI Semibold")
-        } else {
-            w!("Reclip Overlay")
-        };
         SetBkMode(dc, TRANSPARENT as i32);
-        let text = |s: &str, top, bottom, size, color| {
-            let font = CreateFontW(
-                -px(size),
-                0,
-                0,
-                0,
-                FW_SEMIBOLD as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET as u32,
-                OUT_TT_ONLY_PRECIS as u32,
-                CLIP_DEFAULT_PRECIS as u32,
-                ANTIALIASED_QUALITY as u32,
-                DEFAULT_PITCH as u32,
-                face,
-            );
-            let old = SelectObject(dc, font);
-            SetTextColor(dc, color);
-            let mut rect = RECT {
-                left: px(60),
+        let (title, detail) = TEXT.lock().clone();
+        let place = |top, bottom| {
+            Some(RECT {
+                left: px(LEFT),
                 top: px(top),
                 right: area.right - px(12),
                 bottom: px(bottom),
-            };
-            let label: Vec<_> = s.encode_utf16().collect();
-            DrawTextW(
-                dc,
-                label.as_ptr(),
-                label.len() as i32,
-                &mut rect,
-                DT_SINGLELINE | DT_VCENTER | DT_LEFT,
-            );
-            SelectObject(dc, old);
-            DeleteObject(font);
+            })
         };
-        let ms = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as u64;
-        text("Clip saved", 8, 36, 18, 0xffffff);
-        text(
-            &format!("Reclip  ·  {}", duration_label(ms)),
-            33,
-            57,
-            14,
-            0xd2d2d2,
-        );
-        if !resource.is_null() {
-            RemoveFontMemResourceEx(resource);
-        }
+        with_font(|face| {
+            line(dc, face, title, px(TITLE), 0xffffff, place(8, 36));
+            line(dc, face, &detail, px(DETAIL), 0xd2d2d2, place(33, 57));
+        });
     }
 }
 
@@ -312,10 +383,12 @@ mod tests {
         assert_eq!(duration_label(30_000), "30 s");
         assert_eq!(duration_label(30_920), "30.9 s");
         assert_eq!(duration_label(120_995), "121 s");
+        assert_eq!(clock_label(75), "1:15");
+        assert_eq!(clock_label(3 * 3600 + 62), "3:01:02");
     }
 
     #[test]
-    #[ignore = "displays two brief confirmations on an interactive Windows desktop"]
+    #[ignore = "displays brief confirmations on an interactive Windows desktop"]
     fn save_overlay_replaces_the_previous_popup_and_expires() {
         // A hidden stand-in for the tray owns the popup on this thread.
         unsafe {
@@ -335,11 +408,11 @@ mod tests {
             );
             assert!(!owner.is_null());
             let popup = || GetWindowLongPtrW(owner, GWLP_USERDATA) as HWND;
-            let notice = |duration_ms| Notice {
+            let clip = |duration_ms| Popup {
                 source: (0, 0),
-                duration_ms,
+                notice: Notice::Clip { duration_ms },
             };
-            assert!(show(owner, notice(9_500)));
+            assert!(show(owner, &clip(9_500)));
             let initial = popup();
             let styles = GetWindowLongW(initial, GWL_EXSTYLE) as u32;
             let required = WS_EX_LAYERED
@@ -350,9 +423,19 @@ mod tests {
             assert_eq!(styles & required, required);
             assert_ne!(IsWindowVisible(initial), 0);
             assert_ne!(GetForegroundWindow(), initial);
-            assert!(show(owner, notice(30_900)));
+            let mut size = RECT::default();
+            GetWindowRect(initial, &mut size);
+            let narrow = size.right - size.left;
+            let key = Some("Ctrl+Shift+Page Down".into());
+            let started = Popup {
+                source: (0, 0),
+                notice: Notice::RecordingStarted(key),
+            };
+            assert!(show(owner, &started));
             assert_eq!(IsWindow(initial), 0);
-            assert_eq!(GetWindowLongPtrW(popup(), GWLP_USERDATA), 30_900);
+            assert!(TEXT.lock().1.ends_with("Ctrl+Shift+Page Down to stop"));
+            GetWindowRect(popup(), &mut size);
+            assert!(size.right - size.left > narrow);
             SendMessageW(popup(), WM_TIMER, 1, 0);
             assert!(popup().is_null());
             DestroyWindow(owner);

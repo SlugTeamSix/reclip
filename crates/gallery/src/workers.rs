@@ -16,6 +16,8 @@ use gpui::{App, RenderImage};
 use reclip_core::{Command, Snapshot, library::Clip};
 use reclip_media::{ExportControl, ExportOptions, ExportProgress, Frame, ThumbnailReader, card};
 
+use crate::timeline::View;
+
 pub const CELLS: u64 = 12;
 pub type Picture = Arc<RenderImage>;
 
@@ -87,7 +89,8 @@ pub fn pixels(width: u32, height: u32, bgra: Vec<u8>) -> Option<Picture> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     Card(Clip),
-    Strip(Clip, u64),
+    /// Pictures along the part of the clip that the timeline shows.
+    Strip(Clip, View),
 }
 
 impl Request {
@@ -98,8 +101,8 @@ impl Request {
     }
 }
 
-fn cell_time(duration: u64, slot: usize) -> u64 {
-    duration.saturating_mul(2 * slot as u64 + 1) / (2 * CELLS)
+fn cell_time(view: View, slot: usize) -> u64 {
+    view.from + view.span().saturating_mul(2 * slot as u64 + 1) / (2 * CELLS)
 }
 
 struct Job {
@@ -131,13 +134,9 @@ impl Job {
                 image.bgra.shrink_to_fit();
                 Some((picture(image)?, info.duration_ms))
             }
-            Request::Strip(clip, duration) => {
+            Request::Strip(clip, view) => {
                 let reader = ThumbnailReader::open(&clip.path, 176).ok()?;
-                self.fill(
-                    *duration,
-                    |ms| reader.frame(ms).ok().and_then(picture),
-                    post,
-                );
+                self.fill(*view, |ms| reader.frame(ms).ok().and_then(picture), post);
                 None
             }
         }
@@ -145,7 +144,7 @@ impl Job {
 
     fn fill(
         &self,
-        duration: u64,
+        view: View,
         mut frame: impl FnMut(u64) -> Option<Picture>,
         post: &Sender<Response>,
     ) {
@@ -155,7 +154,7 @@ impl Job {
             }
             // Leave a gap on a failed seek. Later frames still belong at
             // their original time, even when some earlier cells are empty.
-            if let Some(image) = frame(cell_time(duration, index))
+            if let Some(image) = frame(cell_time(view, index))
                 && post.send_blocking(Response::Cell(index, image)).is_err()
             {
                 break;
@@ -493,6 +492,17 @@ impl Previews {
     pub fn strip(&self) -> &[Option<Picture>] {
         &self.strip_frames
     }
+
+    /// The times those pictures cover. The timeline may have moved since.
+    pub fn strip_view(&self) -> Option<View> {
+        let wanted = self.wanted.iter();
+        wanted
+            .filter_map(|request| match request {
+                Request::Strip(_, view) => Some(*view),
+                Request::Card(_) => None,
+            })
+            .next()
+    }
 }
 
 pub struct Output {
@@ -754,7 +764,7 @@ mod tests {
     }
 
     fn strip(name: &str) -> Request {
-        Request::Strip(request(name).clip().clone(), 30_920)
+        Request::Strip(request(name).clip().clone(), View::whole(30_920))
     }
 
     #[test]
@@ -765,7 +775,7 @@ mod tests {
         let (send, images) = bounded(12);
         let mut times = Vec::new();
         job.fill(
-            30_920,
+            View::whole(30_920),
             |ms| {
                 times.push(ms);
                 // A stationary scene is allowed. Only one cell fails to decode.
@@ -809,7 +819,7 @@ mod tests {
         let (send, frames) = bounded(12);
         let mut read = 0;
         job.fill(
-            30_920,
+            View::whole(30_920),
             |_| {
                 read += 1;
                 if read == 2 {

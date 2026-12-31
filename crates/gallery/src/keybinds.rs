@@ -1,6 +1,7 @@
 //! Choose the keys, mouse buttons and controller combinations that save a
-//! replay. While one is being chosen the recorder lets go of its own keys, so
-//! a shortcut that is already in use can still be pressed here.
+//! replay or start and stop a full recording. While one is being chosen the
+//! recorder lets go of its own keys, so one that is already in use can still be
+//! pressed here.
 use std::time::Duration;
 
 use gpui::{
@@ -8,17 +9,24 @@ use gpui::{
     Toggled, div, prelude::*, px, rgb,
 };
 use reclip_core::{
-    Command, MAX_SHORTCUTS, Modifiers, MouseButton as Button, SAVE_LENGTHS, Shortcut, Trigger,
-    pads::Pads,
+    Command, MAX_SHORTCUTS, Modifiers, MouseButton as Button, SAVE_LENGTHS, Settings, Shortcut,
+    Trigger, pads::Pads,
 };
 
 use crate::{Gallery, theme::*};
 
 type Pressed = Result<Trigger, &'static str>;
 
+/// Which keybind the next press belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Target {
+    Save(usize),
+    NewSave,
+    Record,
+}
+
 pub(super) struct Listening {
-    /// The row being changed, or None for a new one.
-    row: Option<usize>,
+    target: Target,
     /// Why the last press can't be used.
     problem: Option<&'static str>,
     // Stops reading controllers when dropped.
@@ -83,18 +91,34 @@ fn replace(
 ) -> Result<Vec<Shortcut>, &'static str> {
     let taken = |(index, entry): (usize, &Shortcut)| entry.trigger == trigger && Some(index) != row;
     if list.iter().enumerate().any(taken) {
-        return Err("Another row already uses that shortcut.");
+        return Err("Another keybind already uses that.");
     }
     let mut list = list.to_vec();
     match row {
         Some(row) => {
             list.get_mut(row)
-                .ok_or("That shortcut was removed.")?
+                .ok_or("That keybind was removed.")?
                 .trigger = trigger
         }
         None => list.push(Shortcut { trigger, seconds }),
     }
     Ok(list)
+}
+
+/// What the recorder should change for a pressed shortcut. One trigger can't
+/// both save and record.
+fn assign(settings: &Settings, target: Target, trigger: Trigger) -> Result<Command, &'static str> {
+    const TAKEN: &str = "Another keybind already uses that.";
+    let list = &settings.shortcuts;
+    let row = match target {
+        Target::Record if list.iter().any(|s| s.trigger == trigger) => return Err(TAKEN),
+        Target::Record => return Ok(Command::SetRecordKey(Some(trigger))),
+        _ if settings.record_key == Some(trigger) => return Err(TAKEN),
+        Target::Save(row) => Some(row),
+        Target::NewSave => None,
+    };
+    let length = new_length(list, settings.buffer_seconds);
+    replace(list, row, trigger, length).map(Command::SetShortcuts)
 }
 
 /// A second shortcut is most useful for a shorter clip.
@@ -104,7 +128,7 @@ fn new_length(list: &[Shortcut], replay: u32) -> Option<u32> {
 }
 
 impl Gallery {
-    pub(super) fn listen(&mut self, row: Option<usize>, cx: &mut Context<Self>) {
+    fn listen(&mut self, target: Target, cx: &mut Context<Self>) {
         let (send, chords) = async_channel::bounded(1);
         let timer = cx.background_executor().clone();
         let reader = cx.background_executor().spawn(async move {
@@ -141,7 +165,7 @@ impl Gallery {
             }
         });
         self.listening = Some(Listening {
-            row,
+            target,
             problem: None,
             _pads: pads,
         });
@@ -192,11 +216,10 @@ impl Gallery {
             return;
         };
         let settings = &self.snapshot.settings;
-        let list = &settings.shortcuts;
-        let length = new_length(list, settings.buffer_seconds);
-        match pressed.and_then(|trigger| replace(list, listening.row, trigger, length)) {
-            Ok(list) => {
-                self.send(Command::SetShortcuts(list), cx);
+        let target = listening.target;
+        match pressed.and_then(|trigger| assign(settings, target, trigger)) {
+            Ok(command) => {
+                self.send(command, cx);
                 self.stop_listening(cx);
             }
             Err(problem) => {
@@ -206,17 +229,27 @@ impl Gallery {
         }
     }
 
-    fn shortcut_row(&self, index: usize, entry: Option<Shortcut>, cx: &mut Context<Self>) -> Div {
-        let row_id = entry.map(|_| index);
-        let listening = self.listening.as_ref().is_some_and(|l| l.row == row_id);
-        let name = entry.map(|e| e.trigger.to_string()).unwrap_or_default();
-        let busy = entry.is_some_and(|e| self.snapshot.busy_shortcuts.contains(&e.trigger));
+    fn listening_for(&self, target: Target) -> bool {
+        self.listening.as_ref().is_some_and(|l| l.target == target)
+    }
+
+    /// Shows a keybind. A click waits for a new one.
+    fn key_button(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        target: Target,
+        trigger: Option<Trigger>,
+        cx: &mut Context<Self>,
+    ) -> crate::theme::Button {
+        let listening = self.listening_for(target);
+        let name = trigger.map_or_else(|| "Not set".into(), |t| t.to_string());
+        let busy = trigger.is_some_and(|t| self.snapshot.busy_shortcuts.contains(&t));
         let label = if listening {
-            "Press a shortcut…".to_owned()
+            "Press a key…".to_owned()
         } else {
             name.clone()
         };
-        let key = action(("shortcut", index), format!("Change {name}"), false)
+        action(id, format!("Change {name}"), false)
             .w(px(176.))
             .when(listening, |b| b.border_color(rgb(primary())))
             .when(busy, |b| b.text_color(rgb(ALERT)))
@@ -224,15 +257,21 @@ impl Gallery {
             .tooltip(hint(if busy {
                 format!("Another program is using {name}")
             } else {
-                format!("{name}. Click, then press a new shortcut.")
+                format!("{name}. Click, then press a new key.")
             }))
             .on_click(cx.listener(move |app, _, _, cx| {
                 if listening {
                     app.stop_listening(cx);
                 } else {
-                    app.listen(row_id, cx);
+                    app.listen(target, cx);
                 }
-            }));
+            }))
+    }
+
+    fn shortcut_row(&self, index: usize, entry: Option<Shortcut>, cx: &mut Context<Self>) -> Div {
+        let target = entry.map_or(Target::NewSave, |_| Target::Save(index));
+        let name = entry.map(|e| e.trigger.to_string()).unwrap_or_default();
+        let key = self.key_button(("shortcut", index), target, entry.map(|e| e.trigger), cx);
         let Some(entry) = entry else {
             return row().h(px(34.)).gap(px(12.)).child(key).child(
                 muted("Keyboard, middle or side mouse button, or two controller buttons")
@@ -311,33 +350,16 @@ impl Gallery {
 
     fn save_shortcuts(&self, cx: &mut Context<Self>) -> Div {
         let list = &self.snapshot.settings.shortcuts;
-        let busy = &self.snapshot.busy_shortcuts;
-        let adding = self.listening.as_ref().is_some_and(|l| l.row.is_none());
-        let (note, alert) = if let Some(listening) = &self.listening {
-            match listening.problem {
-                Some(problem) => (problem.to_owned(), true),
-                None => (
-                    "Press a key, a mouse button or a controller combo. Esc cancels.".into(),
-                    false,
-                ),
-            }
-        } else if let Some(trigger) = busy.first() {
-            (
-                format!("{trigger} is in use by another program. Choose a different shortcut."),
-                true,
-            )
-        } else if list.is_empty() {
-            (
-                "Without a shortcut, use Save replay in the gallery or tray.".into(),
-                false,
-            )
-        } else {
-            (
-                "Active only during capture. Mouse and controller buttons still reach the game."
-                    .into(),
-                false,
-            )
-        };
+        let adding = self.listening_for(Target::NewSave);
+        let note = self.key_note(
+            |target| target != Target::Record,
+            list.iter().map(|s| s.trigger),
+            if list.is_empty() {
+                "Without a keybind, use Save replay in the gallery or tray.".into()
+            } else {
+                "During a full recording these add a bookmark instead.".into()
+            },
+        );
         let mut rows = column().gap(px(6.)).children(
             list.iter()
                 .enumerate()
@@ -356,23 +378,87 @@ impl Gallery {
                     .child(spacer())
                     .when(list.len() < MAX_SHORTCUTS && !adding, |r| {
                         r.child(
-                            action("add-shortcut", "Add shortcut", false)
+                            action("add-shortcut", "Add keybind", false)
                                 .h(px(28.))
                                 .child(icon(Icon::Add, 14.))
-                                .child("Add shortcut")
-                                .on_click(cx.listener(|app, _, _, cx| app.listen(None, cx))),
+                                .child("Add keybind")
+                                .on_click(
+                                    cx.listener(|app, _, _, cx| app.listen(Target::NewSave, cx)),
+                                ),
                         )
                     }),
             )
             .child(rows)
-            .child(
-                muted(note)
-                    .text_size(px(12.))
-                    .when(alert, |t| t.text_color(rgb(ALERT))),
-            )
+            .child(note)
     }
 
-    pub(super) fn shortcuts(&self, compact: bool, cx: &mut Context<Self>) -> crate::theme::Button {
+    /// The line below a group: what to press, what went wrong or how it works.
+    fn key_note(
+        &self,
+        ours: impl Fn(Target) -> bool,
+        mut triggers: impl Iterator<Item = Trigger>,
+        about: String,
+    ) -> Div {
+        let listening = self.listening.as_ref().filter(|l| ours(l.target));
+        let busy = &self.snapshot.busy_shortcuts;
+        let (note, alert) = if let Some(listening) = listening {
+            match listening.problem {
+                Some(problem) => (problem.to_owned(), true),
+                None => (
+                    "Press a key, a mouse button or a controller combo. Esc cancels.".into(),
+                    false,
+                ),
+            }
+        } else if let Some(trigger) = triggers.find(|t| busy.contains(t)) {
+            (
+                format!("{trigger} is in use by another program. Choose a different one."),
+                true,
+            )
+        } else {
+            (about, false)
+        };
+        muted(note)
+            .text_size(px(12.))
+            .when(alert, |t| t.text_color(rgb(ALERT)))
+    }
+
+    fn record_keybind(&self, cx: &mut Context<Self>) -> Div {
+        let settings = &self.snapshot.settings;
+        let key = settings.record_key;
+        let hourly = settings.hourly_bytes() as f64 / 1e9;
+        let note = self.key_note(
+            |target| target == Target::Record,
+            key.into_iter(),
+            format!(
+                "Records to your clips folder until you stop it, about {hourly:.1} GB an hour. \
+                 The replay pauses meanwhile."
+            ),
+        );
+        column()
+            .flex_shrink_0()
+            .gap(px(8.))
+            .child(row().h(px(28.)).child(title("Full recording")))
+            .child(
+                row()
+                    .h(px(34.))
+                    .gap(px(10.))
+                    .child(self.key_button("record-key", Target::Record, key, cx))
+                    .child(muted("Start and stop").text_size(px(12.)))
+                    .child(spacer())
+                    .when(key.is_some(), |r| {
+                        r.child(
+                            small("remove-record-key", "Remove this keybind", Icon::Close)
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.stop_listening(cx);
+                                    app.send(Command::SetRecordKey(None), cx);
+                                })),
+                        )
+                    }),
+            )
+            .child(note)
+    }
+
+    pub(super) fn keybinds(&self, compact: bool, cx: &mut Context<Self>) -> crate::theme::Button {
         let group = |name: &'static str, items: &[(&'static str, &'static str)]| {
             column()
                 .min_w(px(0.))
@@ -388,7 +474,7 @@ impl Gallery {
                 }))
         };
         column()
-            .id("shortcuts")
+            .id("keybinds")
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
@@ -396,6 +482,15 @@ impl Gallery {
             .px(px(24.))
             .py(px(if compact { 12. } else { 21. }))
             .child(self.save_shortcuts(cx))
+            .child(self.record_keybind(cx))
+            .child(
+                muted(
+                    "These work in the game, only while Reclip is capturing. \
+                     Mouse and controller buttons still reach the game.",
+                )
+                .flex_shrink_0()
+                .text_size(px(12.)),
+            )
             .child(rule())
             .child(
                 row()
@@ -411,6 +506,10 @@ impl Gallery {
                             ("Move a second", "Shift + ← / →"),
                             ("Mark start or end", "I / O"),
                             ("Go to an edge", "Home / End"),
+                            ("Next bookmark", "B"),
+                            ("Previous bookmark", "Shift+B"),
+                            ("Zoom the timeline", "+ / − / wheel"),
+                            ("Show the whole clip", "0"),
                             ("Loop selection", "L"),
                             ("Mute preview", "M"),
                             ("Reset selection", "R"),
@@ -435,7 +534,7 @@ impl Gallery {
                             ("Clips folder", "Ctrl+O"),
                             ("Refresh list", "F5"),
                             ("Settings", "Ctrl+,"),
-                            ("Shortcuts", "F1"),
+                            ("Keybinds", "F1"),
                             ("Close panel or player", "Esc"),
                         ],
                     )),
@@ -469,6 +568,29 @@ mod tests {
         assert_eq!(new_length(&[], 120), None);
         assert_eq!(new_length(&list, 120), Some(30));
         assert_eq!(new_length(&list, 30), Some(15));
+    }
+
+    #[test]
+    fn a_key_either_saves_or_records() {
+        let mut settings = Settings {
+            shortcuts: vec![entry("F8", None)],
+            ..Settings::default()
+        };
+        let f9: Trigger = "F9".parse().unwrap();
+        assert!(assign(&settings, Target::Record, Trigger::F8).is_err());
+        assert!(assign(&settings, Target::Save(0), Trigger::ALT_F8).is_err());
+        assert!(assign(&settings, Target::NewSave, Trigger::ALT_F8).is_err());
+        let same = Some(Trigger::ALT_F8);
+        for key in [Some(f9), same] {
+            let change = assign(&settings, Target::Record, key.unwrap());
+            assert_eq!(change, Ok(Command::SetRecordKey(key)));
+        }
+        settings.record_key = None;
+        let list = vec![entry("Alt+F8", None)];
+        assert_eq!(
+            assign(&settings, Target::Save(0), Trigger::ALT_F8),
+            Ok(Command::SetShortcuts(list))
+        );
     }
 
     #[test]

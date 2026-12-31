@@ -2,15 +2,15 @@ use std::{cell::Cell, rc::Rc};
 
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, MouseButton, MouseDownEvent, Pixels, Point,
-    Role, ScrollHandle, UniformListDecoration, UniformListScrollHandle, WeakEntity, Window, canvas,
-    div, point, prelude::*, px, relative, rgb,
+    Role, ScrollEvent, ScrollHandle, UniformListDecoration, UniformListScrollHandle, WeakEntity,
+    Window, canvas, div, point, prelude::*, px, relative, rgb,
 };
 use reclip_core::{Command, CustomQuality, MAX_SECONDS, MIN_SECONDS};
 
 use crate::{
     Gallery,
     theme::*,
-    timeline::{Marker, Timeline, buffer_seconds},
+    timeline::{Marker, Timeline, View, buffer_seconds},
 };
 
 pub const RULER_HEIGHT: f32 = 28.;
@@ -171,6 +171,7 @@ impl Gallery {
     pub fn track(&self, track: Track, cx: &mut Context<Self>) -> Button {
         let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
         let record = bounds.clone();
+        let area = bounds.clone();
         let (id, label) = match track {
             Track::Trim => (
                 "timeline",
@@ -212,7 +213,7 @@ impl Gallery {
                         if track == Track::Trim
                             && event.position.y >= area.origin.y + px(RULER_HEIGHT - 2.)
                         {
-                            marker = e.trim.hit(x - origin, width);
+                            marker = e.trim.hit(e.view, x - origin, width);
                         }
                         // Preserve the grab offset on either handle. A simple click
                         // on a handle must not edit the clip.
@@ -223,7 +224,11 @@ impl Gallery {
                             } else {
                                 e.trim.end
                             };
-                            origin = x - width * e.trim.fraction(ms);
+                            origin = x - width * e.view.offset(ms);
+                        } else if track == Track::Trim
+                            && let Some(ms) = e.bookmark_near(x - origin, width)
+                        {
+                            origin = x - width * e.view.offset(ms);
                         }
                     }
                     app.drag = Some(Drag::Slider {
@@ -239,6 +244,22 @@ impl Gallery {
                     // arrow key adjusts it instead of moving the playhead.
                 }),
             )
+            .when(track == Track::Trim, |b| {
+                b.on_scroll(cx.listener(move |app, event: &ScrollEvent, _, cx| {
+                    let area = area.get();
+                    let width = (f32::from(area.size.width) - 20.).max(1.);
+                    let x = f32::from(event.position.x - area.origin.x) - 10.;
+                    let delta = event.delta.pixel_delta(px(40.));
+                    let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
+                    if event.modifiers.shift || dx.abs() > dy.abs() {
+                        let moved = if dx == 0. { dy } else { dx };
+                        app.pan_timeline(-moved / width, cx);
+                    } else if dy != 0. {
+                        app.zoom_timeline(1.25_f64.powf(f64::from(dy) / 120.), Some(x / width), cx);
+                    }
+                    cx.stop_propagation();
+                }))
+            })
             .child(
                 canvas(move |bounds, _, _| record.set(bounds), |_, _, _, _| {})
                     .absolute()
@@ -340,7 +361,12 @@ impl Gallery {
                 match track {
                     Track::Trim | Track::Seek => {
                         if let Some(editor) = &mut self.editor {
-                            editor.move_marker(*marker, editor.trim.time_at(fraction));
+                            let view = if *track == Track::Trim {
+                                editor.view
+                            } else {
+                                View::whole(editor.trim.duration)
+                            };
+                            editor.move_marker(*marker, view.time_at(fraction));
                         }
                     }
                     Track::Volume => self.set_volume(fraction),

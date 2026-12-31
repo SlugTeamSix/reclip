@@ -2,14 +2,14 @@
 
 Everything Reclip can do, in more detail than the [README](../README.md). New here? Start with [First clip](#first-clip).
 
-[First clip](#first-clip) · [Recording](#recording) · [Microphone and game sound](#microphone-and-game-sound) · [Browse your clips](#browse-your-clips) · [Trim and share](#trim-and-share) · [Delete a clip](#delete-a-clip) · [Manage storage](#manage-storage) · [Change the color](#change-the-color) · [Shortcuts](#shortcuts) · [Updates](#updates) · [Limitations and troubleshooting](#limitations-and-troubleshooting)
+[First clip](#first-clip) · [Recording](#recording) · [Microphone and game sound](#microphone-and-game-sound) · [Browse your clips](#browse-your-clips) · [Trim and share](#trim-and-share) · [Delete a clip](#delete-a-clip) · [Manage storage](#manage-storage) · [Change the color](#change-the-color) · [Keybinds](#keybinds) · [Updates](#updates) · [Limitations and troubleshooting](#limitations-and-troubleshooting)
 
 ## First clip
 
 1. Run **Reclip-Setup.exe** and open Reclip. With the portable ZIP, extract all of it, keep the two programs together and open **reclip.exe**. **Windows 11 N** also needs Microsoft's [Media Feature Pack](https://support.microsoft.com/en-us/windows/experience/platform-variants/media-feature-pack-for-windows-n) and a restart.
 2. The empty gallery lists the few things worth setting: your **microphone**, the **save key** and **Start with Windows**. All of them are in Settings too. For a quick hardware check, choose **Test recording** there or **Test with mic** in **Settings → Recorder**. Keep the test window visible and speak for five seconds. Play the resulting clip to check your voice and a quiet test tone. **Test recording** skips the microphone when it's off. With **Audio → Off**, the test is silent.
 3. Launch a game. Reclip starts buffering when it sees a [known executable](games.md). For another game, go to **Settings → Open windows**. Use **+** to remember its executable or **Record** to capture this window once.
-4. Press **F8** while playing. The default replay is **30 seconds**. Pressing early saves what's available. To change F8 or add more shortcuts, press **F1** in the gallery. **Save replay** also works in the gallery and tray.
+4. Press **F8** while playing. The default replay is **30 seconds**. Pressing early saves what's available. To change F8 or add more keys, press **F1** in the gallery. To record everything instead, see [Full recordings](#full-recordings). **Save replay** also works in the gallery and tray.
 5. Click a clip to play it. Press **Space** to pause and drag the timeline handles. Use the menu beside **Export MP4** to pick a size. Click **Export MP4** to save, or hold **Shift** while clicking to copy the finished file too. The original stays intact.
 
 **Saving keeps the replay rolling.** With a full 30-second buffer, saving again four seconds later gives you about 26 seconds in common and four new seconds. **Save again** takes a second snapshot even if the previous file is still being written. One save can wait behind the active write.
@@ -30,15 +30,30 @@ Click the gear or press **Ctrl+,** for settings. The page has its own menu on th
 ### The replay
 
 - **Replay length** changes live, in one-second steps from **20 to 120 seconds**. Shortening evicts older footage. Lengthening lets the buffer grow from the footage it still has.
-- [**Settings → Shortcuts**](shortcuts.png) holds up to six save shortcuts, each with its own clip length. Keep **F8** for the full replay and add **Alt+F10** for the last 30 seconds, for example. Click a shortcut, then press the new one. Letters, numbers and similar keys need Ctrl or Alt so they still work in the game.
-- **Mouse and controller shortcuts** use the middle or side mouse buttons, or two or more buttons on an Xbox-compatible controller. PlayStation controllers need Steam Input or a similar tool. These presses also reach the game, so choose ones it doesn't use. If the game runs as administrator, Windows may hide mouse buttons from Reclip.
+- [**Settings → Keybinds**](keybinds.png) holds up to six keys for saving, each with its own clip length. Keep **F8** for the full replay and add **Alt+F10** for the last 30 seconds, for example. Click a key, then press the new one. Letters, numbers and similar keys need Ctrl or Alt so they still work in the game.
+- **Mouse and controller buttons** work too. Use the middle or side mouse buttons, or two or more buttons on an Xbox-compatible controller. PlayStation controllers need Steam Input or a similar tool. These presses also reach the game, so choose ones it doesn't use. If the game runs as administrator, Windows may hide mouse buttons from Reclip.
 - **Holding Shift or Ctrl doesn't block a save.** Sprint or crouch and press **F8** as usual. A shortcut that uses Shift or Ctrl itself, such as Shift+F8, keeps its own meaning. If another program has the longer combination, that program gets it.
-- **Shortcuts are active only while there is something to record or save.** Changing them keeps the current replay. If another app owns a key, the row turns yellow. Choose another one or use the tray.
+- **Keybinds are active only while there is something to record or save.** Changing them keeps the current replay. If another app owns a key, the row turns yellow. Choose another one or use the tray.
 - **An interrupted replay stays available.** If the game freezes, minimizes or closes, **F8**, the tray and **Save replay** still save its last footage. New footage replaces it as soon as recording starts again. The same happens when you resize the game window, for example by maximizing it. After about a second, Reclip starts a new replay at the new size. Small changes keep the replay going. After a game closes or minimizes, saving that footage once also frees its memory.
 - **Pause** clears the unsaved replay and persists across restarts. Changing the audio source clears it too. Save first.
 - [**Settings → Recorder → On save**](settings.png) offers **Overlay**, **Sound**, **Both** or **Off**. The [save overlay](save-overlay.png) briefly shows the saved duration at the top left of your game. It lets clicks through and keeps the game focused. Exclusive fullscreen can hide it. Try borderless mode or choose **Both** for an audible cue too. When the gallery has focus, it shows **Show in folder** instead. Errors still appear.
 - **Settings → Storage → Clips folder** starts at `Videos\Reclip`. Changing it switches the gallery and future saves, leaving older files in place. Use the folder icon to open it. Settings live in `%LOCALAPPDATA%\Reclip\settings.json`. If that file can't be read, Reclip starts paused and keeps a copy named `settings.invalid.json`.
 - **Start with Windows** opens the recorder quietly in the tray at sign-in. It starts off. If you move the folder, turn it on again from the new location.
+
+### Full recordings
+
+Press **Alt+F8** during a game to record everything, and press it again to stop. **Record** in the title bar and the tray menu do the same. Change or remove the key under [**Settings → Keybinds**](keybinds.png). If another program already uses Alt+F8, the key turns yellow there and the buttons still work.
+
+- **The replay pauses while you record.** Your save keys add a **bookmark** instead, and so does **Bookmark** in the title bar. The replay fills up again after you stop.
+- **The video goes straight to your clips folder**, so its length is limited by your drive and not by memory. Balanced uses about 5.5 GB an hour. The Keybinds page shows the number for your settings. Reclip needs 2 GB of free space to start, and stops and saves when less than 1 GB is left.
+- **A crash or power cut doesn't cost you the recording.** Unfinished videos end in `.recording`. Reclip repairs them the next time it starts. You may lose the last few seconds.
+- **Minimizing the game puts the recording on hold** until you restore it. Closing the game, choosing **Pause** or quitting Reclip saves it. Recording stays with the game it started with.
+- If the picture doesn't change for more than 30 seconds, the rest of that wait is left out.
+- Changing the size of the game window continues the recording in a second file. New quality settings apply after you stop.
+- Turning off your mic or an app also removes the last few seconds of its sound from the recording. Everything before that is already saved.
+- Recordings never count toward the [storage limit](#manage-storage) and are never cleaned up automatically.
+
+In the editor, press **B** and **Shift+B** to [jump between your bookmarks](#long-recordings).
 
 ### Quality and memory
 
@@ -113,7 +128,13 @@ The timeline fills in one thumbnail at a time. Each shows the middle of its inte
 
 For clips with audio, the [waveform below the pictures](editor.png) helps you find a sound or a quiet gap. Click or drag anywhere on the waveform to scrub. **Adjust audio** updates it to match the applied mix. Muting the player or removing audio from exports leaves the waveform visible. Imported clips without an editable mix show one audio track.
 
-Peaks load in the background. If you see **Waveform unavailable**, you can keep editing or press **F5** to retry. Reclip skips analysis for clips over an hour and stops slow reads after a time limit.
+Peaks load in the background. If you see **Waveform unavailable**, you can keep editing or press **F5** to retry. Reclip stops slow reads after a time limit.
+
+### Long recordings
+
+[Bookmarks](long-recording.png) show as small green flags above the timeline. Press **B** for the next one and **Shift+B** for the previous one, or click a flag. Other players that support chapters list them too.
+
+**Scroll over the timeline to zoom in** around the pointer, or press **+** and **−** to zoom around the playhead. Hold **Shift** while scrolling to move sideways. The line below the pictures shows which part you are looking at. Press **0** to see the whole clip again. To cut out one moment, jump to its bookmark, zoom in and drag the handles or press **I** and **O**.
 
 **Ctrl+Z** undoes a trim. **Ctrl+Y** or **Ctrl+Shift+Z** restores it. A drag counts as one change. While the gallery stays open, Reclip remembers the selection, playhead, loop setting and up to 20 changes for the last 32 edited clips. Reopening an edit starts paused. Export the result before closing the gallery or changing folders to keep it.
 
@@ -151,7 +172,7 @@ Wait for an export to finish or cancel it first. Reclip checks the identity of t
 
 **Settings → Storage** shows the entire clips folder, even when filters are active. **Automatic cleanup starts off.** To set a limit for this folder, enter a whole number of GB, select **Review limit** and check the list of files before choosing **Enable limit**. Use **Turn off** to stop cleanup.
 
-Only unstarred, unrenamed replays saved by Reclip count. The recorder moves the oldest of these to the Recycle Bin as needed while the gallery is closed. It keeps the newest replay even if that one file exceeds the limit. Star clips you want to keep before closing the gallery.
+Only unstarred, unrenamed replays saved by Reclip count. Full recordings don't. The recorder moves the oldest of these to the Recycle Bin as needed while the gallery is closed. It keeps the newest replay even if that one file exceeds the limit. Star clips you want to keep before closing the gallery.
 
 **The folder can exceed the limit.** Favorites, renamed files, imports, exports, recording checks and clips from early builds stay outside the budget. Files in the Recycle Bin still take up disk space until you empty it. Reclip never empties the bin.
 
@@ -163,12 +184,13 @@ Use a local NTFS folder without links or junctions. Reclip keeps favorites, game
 
 The change applies right away and keeps the replay. Text on the buttons switches between dark and light to stay readable. If a color is too dark to see on the dark background, Reclip shows a lighter version of it.
 
-## Shortcuts
+## Keybinds
 
 | Key | Action |
 | --- | --- |
-| F8 by default | Save the replay. Add more keys, buttons and lengths in Settings |
-| F1 | View and change shortcuts |
+| F8 by default | Save the replay, or add a bookmark during a full recording. Add more keys, buttons and lengths in Settings |
+| Alt+F8 by default | Start or stop a full recording |
+| F1 | View and change keybinds |
 | Ctrl+F | Search by game or filename in Clips |
 | Ctrl+D | Toggle favorite on the selected or open clips |
 | Ctrl+click / Shift+click | Select several clips, or everything in between |
@@ -182,6 +204,8 @@ The change applies right away and keeps the replay. Text on the buttons switches
 | Left / Right | Move by one frame, or hold Shift to move a second |
 | I / O | Mark the selection start or end |
 | Home / End | Jump to the first or last clip, or to an edge of the selection |
+| B / Shift+B | Jump to the next or previous bookmark |
+| + / − / 0 | Zoom the timeline in or out, or show the whole clip |
 | L / R | Toggle looping or reset the selection |
 | M | Mute preview audio |
 | Ctrl+Z / Ctrl+Y | Undo or redo a trim |
@@ -198,7 +222,7 @@ The change applies right away and keeps the replay. Text on the buttons switches
 
 Reclip checks GitHub once a day while the recorder is idle. A small banner and the tray menu let you know about a newer release. Close the banner to skip that version. Checks request the public release list and compare versions on your PC. Your clips, game names and settings stay local.
 
-**Click Update to install it.** Reclip downloads the new setup, then closes and reopens by itself. **This stops the app even if it's recording**, so save any replay you want to keep first. A save that is already being written finishes. If the new version doesn't start, the earlier one comes back and tells you. Your settings and clips stay in place.
+**Click Update to install it.** Reclip downloads the new setup, then closes and reopens by itself. **This stops the app even if it's recording**, so save any replay you want to keep first. A save that is already being written finishes, and so does a full recording. If the new version doesn't start, the earlier one comes back and tells you. Your settings and clips stay in place.
 
 Turn on **Update when Reclip opens** to skip the click. Reclip then looks for a newer release each time it opens and installs it before anything records. It waits about 12 seconds for the check and 90 seconds for the download at most, then starts recording and tries again next time. **Skip and record** ends the wait early. Reclip never closes by itself later on. This is off by default.
 
@@ -215,4 +239,4 @@ Open **Settings → Updates** for the installed version, the last check and **Ch
 - On Windows 11 24H2 and newer, clips of fullscreen OpenGL games such as Minecraft Java can freeze on one picture. On NVIDIA cards, set **Vulkan/OpenGL present method** to **Prefer layered on DXGI Swapchain** and restart the game. It is under **Graphics → Global Settings** in the NVIDIA App, or **Manage 3D settings** in NVIDIA Control Panel. Running the game in a window also helps.
 - When switching games, allow a moment for the old encoder to close. Reclip waits an extra 250 ms to reduce [a crash reported on NVIDIA hardware](https://github.com/ihyajb/reclip/pull/2).
 - Something went wrong? Look for `recorder.log` and `gallery.log` in `%TEMP%\Reclip`. They list versions, encoder details, errors and crashes, and can include game names and file paths. They stay on your PC, never grow beyond about 1 MB each and may be cleaned up by Windows. Then [open an issue](https://github.com/ihyajb/reclip/issues/new/choose).
-- If a crash interrupts a save, Reclip removes the unfinished file from your clips folder on a later start, once it is at least an hour old.
+- If a crash interrupts a save, Reclip removes the unfinished file from your clips folder on a later start, once it is at least an hour old. An interrupted [full recording](#full-recordings) is repaired instead.

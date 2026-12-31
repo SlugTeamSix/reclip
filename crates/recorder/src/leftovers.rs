@@ -1,9 +1,11 @@
 //! A crash or power cut during a save or export can leave its unfinished file
 //! behind. Remove those at startup. Finished clips, recovery files and anything
 //! with an unfamiliar name are never touched.
+use crate::{Input, recording};
 use std::{
     fs, io,
     path::Path,
+    sync::mpsc::Sender,
     time::{Duration, SystemTime},
 };
 
@@ -79,12 +81,16 @@ fn clean_stage(folder: &Path, now: SystemTime) -> io::Result<usize> {
 }
 
 /// Run away from the controller. A clips folder can be on a slow drive.
-pub fn start(folder: &Path) {
+pub fn start(folder: &Path, tx: Sender<Input>) {
     let folder = folder.to_owned();
     let _ = std::thread::Builder::new()
         .name("leftovers".into())
         .spawn(move || {
             crate::platform::writer_priority();
+            let recovered = recording::recover_all(&folder);
+            if !recovered.is_empty() {
+                let _ = tx.send(Input::Recovered(recovered));
+            }
             let now = SystemTime::now();
             let clips = clean(&folder, ".part", now);
             // Precise trims stage their input in system temp.

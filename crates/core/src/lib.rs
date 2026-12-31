@@ -12,7 +12,8 @@ pub use audio::{
 };
 pub use color::Color;
 pub use shortcuts::{
-    Key, MAX_SHORTCUTS, Modifiers, MouseButton, SAVE_LENGTHS, Shortcut, Trigger, valid_shortcuts,
+    Action, Bind, Key, MAX_SHORTCUTS, Modifiers, MouseButton, SAVE_LENGTHS, Shortcut, Trigger,
+    valid_shortcuts,
 };
 pub mod updates;
 
@@ -49,6 +50,8 @@ pub struct Settings {
     pub mix: RecordingMix,
     pub save_feedback: SaveFeedback,
     pub shortcuts: Vec<Shortcut>,
+    /// Starts and stops a full recording.
+    pub record_key: Option<Trigger>,
     pub hide_capture_border: bool,
     pub update_reminders: bool,
     /// Install a newer release when Reclip opens, before anything records.
@@ -104,6 +107,17 @@ impl Settings {
         .count()
     }
 
+    /// Nominal size of an hour of full recording, with every audio track.
+    pub fn hourly_bytes(&self) -> u64 {
+        let (_, _, video_bps) = self.video();
+        let audio_bps = match self.audio {
+            Audio::Off => 0,
+            _ if self.mix.separate_tracks && self.sound_sources() > 1 => 512_000,
+            _ => 160_000,
+        };
+        u64::from(video_bps + audio_bps) / 8 * 3600
+    }
+
     /// Nominal payload of the unsaved replay. The extra keyframe and any GPU
     /// surfaces, encoder allocations and saves in progress are separate.
     pub fn replay_bytes(&self, seconds: u32) -> u64 {
@@ -147,6 +161,7 @@ impl Default for Settings {
             mix: RecordingMix::default(),
             save_feedback: SaveFeedback::default(),
             shortcuts: vec![Shortcut::default()],
+            record_key: Some(Trigger::ALT_F8),
             hide_capture_border: false,
             update_reminders: true,
             auto_update: false,
@@ -283,6 +298,16 @@ pub enum MicStatus {
     Unavailable(String),
 }
 
+/// A full recording that is being written to disk.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordingStatus {
+    pub seconds: u32,
+    pub bytes: u64,
+    pub bookmarks: u32,
+    /// Nothing is being added, for example while the game is minimized.
+    pub waiting: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
     #[serde(default)]
@@ -307,6 +332,9 @@ pub struct Snapshot {
     pub windows: Vec<GameWindow>,
     pub state: State,
     pub buffered_ms: u64,
+    /// Present during a full recording. There is no replay to save meanwhile.
+    #[serde(default)]
+    pub recording: Option<RecordingStatus>,
     /// The buffered footage predates an interruption. Nothing is being added
     /// to it, and new footage will replace it.
     #[serde(default)]
@@ -331,8 +359,30 @@ impl Snapshot {
         self.state != State::Paused && self.buffered_ms > 0 && !self.save_queued
     }
 
+    /// A full recording needs a game that is being captured.
+    pub fn can_record(&self) -> bool {
+        self.recording.is_none() && matches!(self.state, State::Recording { .. })
+    }
+
+    /// The key that starts and stops a full recording, if it works.
+    pub fn record_key(&self) -> Option<String> {
+        self.settings
+            .record_key
+            .filter(|key| !self.busy_shortcuts.contains(key))
+            .map(|key| key.to_string())
+    }
+
+    /// A shortcut the user set up doesn't work. The recording key that Reclip
+    /// starts with is only marked beside its setting.
     pub fn shortcut_conflict(&self) -> bool {
-        !self.busy_shortcuts.is_empty()
+        self.conflicts().next().is_some()
+    }
+
+    pub fn conflicts(&self) -> impl Iterator<Item = &Trigger> {
+        let saves = &self.settings.shortcuts;
+        self.busy_shortcuts.iter().filter(move |&&busy| {
+            busy != Trigger::ALT_F8 || saves.iter().any(|save| save.trigger == busy)
+        })
     }
 
     /// The first working shortcut that saves the whole replay, as Save replay does.
@@ -347,8 +397,11 @@ impl Snapshot {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
-    /// Save the most recent seconds, or the whole replay.
+    /// Save the most recent seconds, or the whole replay. During a full
+    /// recording this adds a bookmark instead.
     Save(Option<u32>),
+    ToggleRecording,
+    Bookmark,
     Pause,
     Resume,
     Record(GameWindow),
@@ -375,6 +428,7 @@ pub enum Command {
     SetSaveFeedback(SaveFeedback),
     AddMissingGames,
     SetShortcuts(Vec<Shortcut>),
+    SetRecordKey(Option<Trigger>),
     /// Release every shortcut so the gallery can hear a new one being pressed.
     EditShortcuts(bool),
     SetHideCaptureBorder(bool),

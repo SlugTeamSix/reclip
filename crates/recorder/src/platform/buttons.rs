@@ -1,6 +1,6 @@
 //! Mouse and controller shortcuts. Windows can't register these buttons, so
-//! read them about 60 times a second, and only while a replay can be saved
-//! with one. Nothing is hooked or blocked. The game still sees every press.
+//! read them about 60 times a second, and only while there is something to save
+//! or record. Nothing is hooked or blocked. The game still sees every press.
 use std::{
     sync::{
         Arc,
@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use reclip_core::{Command, Modifiers, MouseButton, Shortcut, Trigger, pads::Pads};
+use reclip_core::{Bind, Modifiers, MouseButton, Trigger, pads::Pads};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
 use crate::Input;
@@ -25,7 +25,7 @@ const BUTTONS: [(MouseButton, u16); 3] = [
 
 /// Stops reading when dropped.
 pub struct Buttons {
-    pub shortcuts: Vec<Shortcut>,
+    pub binds: Vec<Bind>,
     stop: Arc<AtomicBool>,
 }
 
@@ -36,9 +36,9 @@ impl Drop for Buttons {
 }
 
 impl Buttons {
-    pub fn watch(shortcuts: Vec<Shortcut>, tx: Sender<Input>) -> std::io::Result<Self> {
+    pub fn watch(binds: Vec<Bind>, tx: Sender<Input>) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
-        let (signal, list) = (stop.clone(), shortcuts.clone());
+        let (signal, list) = (stop.clone(), binds.clone());
         thread::Builder::new()
             .name("buttons".into())
             .spawn(move || {
@@ -53,16 +53,14 @@ impl Buttons {
                         return;
                     }
                     let held = Held::read(mouse, pads.as_mut());
-                    if let Some(shortcut) = presses.update(&list, &held)
-                        && tx
-                            .send(Input::Command(Command::Save(shortcut.seconds)))
-                            .is_err()
+                    if let Some(bind) = presses.update(&list, &held)
+                        && tx.send(Input::Command(bind.action.command())).is_err()
                     {
                         return;
                     }
                 }
             })?;
-        Ok(Self { shortcuts, stop })
+        Ok(Self { binds, stop })
     }
 }
 
@@ -119,16 +117,16 @@ struct Presses {
 }
 
 impl Presses {
-    fn new(list: &[Shortcut], held: &Held) -> Self {
+    fn new(list: &[Bind], held: &Held) -> Self {
         Self {
             down: list.iter().map(|s| held.includes(&s.trigger)).collect(),
             mouse: held.mouse.clone(),
         }
     }
 
-    /// At most one save for each press, from the shortcut that asks for the
+    /// At most one action for each press, from the shortcut that asks for the
     /// most held keys.
-    fn update(&mut self, list: &[Shortcut], held: &Held) -> Option<Shortcut> {
+    fn update(&mut self, list: &[Bind], held: &Held) -> Option<Bind> {
         let before = std::mem::replace(self, Self::new(list, held));
         list.iter()
             .zip(before.down.iter().zip(&self.down))
@@ -151,13 +149,14 @@ impl Presses {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reclip_core::Action;
 
-    fn list(entries: &[(&str, Option<u32>)]) -> Vec<Shortcut> {
+    fn list(entries: &[(&str, Option<u32>)]) -> Vec<Bind> {
         entries
             .iter()
-            .map(|(text, seconds)| Shortcut {
+            .map(|(text, seconds)| Bind {
                 trigger: text.parse().unwrap(),
-                seconds: *seconds,
+                action: Action::Save(*seconds),
             })
             .collect()
     }
@@ -181,16 +180,22 @@ mod tests {
         };
         // Already down when the replay became available.
         let mut presses = Presses::new(&list, &mouse(MouseButton::Back, plain));
-        let mut press = |held: &Held| presses.update(&list, held).map(|s| s.seconds);
+        let mut press = |held: &Held| presses.update(&list, held).map(|b| b.action);
         assert_eq!(press(&mouse(MouseButton::Back, plain)), None);
         assert_eq!(press(&up), None);
-        assert_eq!(press(&mouse(MouseButton::Back, plain)), Some(None));
+        assert_eq!(
+            press(&mouse(MouseButton::Back, plain)),
+            Some(Action::Save(None))
+        );
         assert_eq!(press(&mouse(MouseButton::Back, plain)), None);
         // Adding or releasing Ctrl during that press changes nothing.
         assert_eq!(press(&mouse(MouseButton::Back, ctrl)), None);
         assert_eq!(press(&up), None);
         // The more specific shortcut wins. Shift is just the player running.
-        assert_eq!(press(&mouse(MouseButton::Back, ctrl)), Some(Some(30)));
+        assert_eq!(
+            press(&mouse(MouseButton::Back, ctrl)),
+            Some(Action::Save(Some(30)))
+        );
         assert_eq!(press(&mouse(MouseButton::Back, plain)), None);
         assert_eq!(press(&mouse(MouseButton::Forward, plain)), None);
     }

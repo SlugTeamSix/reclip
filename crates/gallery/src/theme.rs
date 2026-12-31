@@ -307,6 +307,7 @@ pub enum Icon {
     CopyFile,
     Reveal,
     Record,
+    Bookmark,
     Keyboard,
     Window,
     Drop,
@@ -389,6 +390,7 @@ pub fn icon(glyph: Icon, size: f32) -> Svg {
         Record => stroke!(
             r#"<circle cx="12" cy="12" r="9.5"/><circle cx="12" cy="12" r="4" fill="black" stroke="none"/>"#
         ),
+        Bookmark => stroke!(r#"<path d="M6 3h12v18l-6-5-6 5Z"/>"#),
         Keyboard => stroke!(
             r#"<rect x="2" y="5" width="20" height="14" rx="2.5"/><path d="M6 9.5h.1M10 9.5h.1M14 9.5h.1M18 9.5h.1M8 14.5h8"/>"#
         ),

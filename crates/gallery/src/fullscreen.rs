@@ -171,6 +171,7 @@ impl Gallery {
                     | "end"
                     | "m"
                     | "l"
+                    | "b"
             )
     }
 
@@ -263,7 +264,11 @@ impl Gallery {
             .rounded(px(9.))
             .child(self.play_button(editor.playing, cx))
             .child(figures(precise(trim.position)))
-            .child(seekbar(self.track(Track::Seek, cx), trim))
+            .child(seekbar(
+                self.track(Track::Seek, cx),
+                trim,
+                &editor.bookmarks,
+            ))
             .child(figures(precise(trim.duration)).text_color(rgb(0xcccccc)))
             .child(divider().mx(px(4.)))
             .when(has_audio, |r| {
@@ -278,7 +283,7 @@ impl Gallery {
     }
 }
 
-fn seekbar(bar: Button, trim: Timeline) -> Button {
+fn seekbar(bar: Button, trim: Timeline, bookmarks: &[u64]) -> Button {
     let pos = trim.fraction(trim.position);
     bar.flex_1()
         .min_w(px(42.))
@@ -322,6 +327,21 @@ fn seekbar(bar: Button, trim: Timeline) -> Button {
                         .inset_0()
                         .left(relative(trim.fraction(trim.end)))
                         .bg(rgba(0x10101099)),
+                )
+                .children(
+                    bookmarks
+                        .iter()
+                        .filter(|&&ms| ms <= trim.duration)
+                        .map(|&ms| {
+                            div()
+                                .absolute()
+                                .left(relative(trim.fraction(ms)))
+                                .ml(px(-1.))
+                                .top(px(-3.))
+                                .w(px(2.))
+                                .h(px(10.))
+                                .bg(rgb(GOOD))
+                        }),
                 )
                 .child(
                     div()

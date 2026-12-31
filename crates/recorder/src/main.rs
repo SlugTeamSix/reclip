@@ -13,6 +13,7 @@ mod leftovers;
 mod mic_filter;
 mod mux;
 mod platform;
+mod recording;
 mod replay;
 mod selection;
 mod session;
@@ -27,6 +28,22 @@ struct SavedClip {
     path: PathBuf,
     source: (u64, u32),
     duration_ms: u64,
+}
+
+/// A short confirmation over the game.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Notice {
+    Clip {
+        duration_ms: u64,
+    },
+    /// Names the key that stops it.
+    RecordingStarted(Option<String>),
+    RecordingSaved {
+        duration_ms: u64,
+    },
+    /// The position in the recording, in seconds.
+    Bookmark(u32),
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -53,6 +70,10 @@ enum Input {
     /// Names the earlier footage this save used, if capture had ended.
     Saved(Option<u64>, Result<SavedClip>),
     Indexed(PathBuf, std::io::Result<bool>),
+    /// A full recording ended, on request or by itself.
+    Recorded(u64, recording::Outcome),
+    /// Recordings that an earlier crash had interrupted.
+    Recovered(Vec<PathBuf>),
     Cleaned(std::io::Result<usize>),
     Inputs(Result<Vec<reclip_core::MicrophoneDevice>>),
     /// Running apps for the picker.

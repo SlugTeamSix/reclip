@@ -118,7 +118,15 @@ pub fn run(with_mic: bool) -> Result<()> {
                 capture.apply(reclip_video::CaptureBorder::request_access());
             });
     }
-    let mut session = Session::start(1, target, &settings, border, tx.clone())?;
+    let mut session = Session::start(
+        1,
+        target,
+        &settings,
+        border,
+        Default::default(),
+        None,
+        tx.clone(),
+    )?;
     let mut mic_status = MicStatus::Inactive;
     let started = Instant::now();
     let mut video = String::new();

@@ -2,7 +2,11 @@
 //! Capture threads never wait for the gallery, storage, or a user interaction.
 use std::{
     path::PathBuf,
-    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -10,8 +14,8 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{DateTime, Local};
 use reclip_core::{
-    AppSound, AppStatus, BorderStatus, Command, GameWindow, MAX_APPS, MAX_SECONDS, MIN_SECONDS,
-    MicStatus, Quality, Settings, Snapshot, State, library, log,
+    AppSound, AppStatus, Audio, BorderStatus, Command, GameWindow, MAX_APPS, MAX_SECONDS,
+    MIN_SECONDS, MicStatus, Quality, Settings, Snapshot, State, library, log,
     updates::{Install, UpdateInfo},
     valid_shortcuts,
 };
@@ -19,12 +23,13 @@ use reclip_core::{
 use reclip_video::{BorderAccess, CaptureBorder};
 
 use crate::{
-    Input, Launch, SavedClip, apps,
+    Input, Launch, Notice, SavedClip, apps,
     audio_panel::AudioPanel,
     config::{self, Preferences},
     gallery::Gallery,
     mux,
     platform::{self, Tray},
+    recording::{self, Message, Recorder},
     replay::{Clip, Replay},
     selection::{self, Desktop},
     session::Session,
@@ -89,6 +94,18 @@ struct Kept {
     replay: Replay,
     saving: bool,
 }
+
+/// A full recording. It stays on its window, whatever else is in front.
+struct Recording {
+    id: u64,
+    window: GameWindow,
+    recorder: Recorder,
+    /// Since when capture has been failing.
+    failing: Option<Instant>,
+}
+
+/// Capture gets this long to come back before a recording is finished.
+const RECORDING_PATIENCE: Duration = Duration::from_secs(45);
 
 struct Retry {
     window: GameWindow,
@@ -174,6 +191,11 @@ struct Controller {
     session: Option<Session>,
     stopping: Option<Session>,
     kept: Option<Kept>,
+    recording: Option<Recording>,
+    /// Stopped, but still writing the end of the file.
+    finishing: Vec<Recording>,
+    /// Tells the capture to keep its picture size.
+    steady: Arc<AtomicBool>,
     retry: Option<Retry>,
     audio_issue: Option<String>,
     settings_issue: Option<String>,
@@ -233,7 +255,7 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, launch: Launch) -
         if settings.mic_enabled() { "on" } else { "off" },
         if pref.paused { ", paused" } else { "" },
     ));
-    crate::leftovers::start(&settings.folder);
+    crate::leftovers::start(&settings.folder, tx.clone());
     let (writer, requests) = mpsc::sync_channel::<Save>(MAX_PENDING_SAVES);
     let sender = tx.clone();
     let worker = thread::Builder::new()
@@ -329,6 +351,9 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, launch: Launch) -
         session: None,
         stopping: None,
         kept: None,
+        recording: None,
+        finishing: Vec::new(),
+        steady: Arc::default(),
         retry: None,
         audio_issue: None,
         settings_issue,
@@ -431,8 +456,13 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, launch: Launch) -
     if let Some(gallery) = app.gallery.take() {
         gallery.close();
     }
+    app.stop_recording();
     if let Some(session) = app.session.take() {
         session.join();
+    }
+    // Finish the file while the clips below are still being written.
+    for recording in app.finishing.drain(..) {
+        recording.recorder.join();
     }
     if let Some(session) = app.stopping.take() {
         session.join();
@@ -443,10 +473,16 @@ pub fn run(tx: Sender<Input>, rx: Receiver<Input>, tray: Tray, launch: Launch) -
     drop(app.writer);
     let _ = worker.join();
     for input in rx.try_iter() {
-        if let Input::Saved(_, Err(error)) = input {
-            log::write(format_args!("Could not save a pending clip: {error:#}"));
-            platform::show_error(&format!("Could not save a pending clip: {error:#}"));
-        }
+        let problem = match input {
+            Input::Saved(_, Err(error)) => format!("Could not save a pending clip: {error:#}"),
+            Input::Recorded(_, outcome) => match outcome.error {
+                Some(error) => format!("The recording has a problem: {error}"),
+                None => continue,
+            },
+            _ => continue,
+        };
+        log::write(&problem);
+        platform::show_error(&problem);
     }
     Ok(())
 }
@@ -460,6 +496,7 @@ impl Controller {
             || self.hold.is_some()
             || self.state.notice.is_some()
             || self.session.is_some()
+            || self.recording.is_some()
             || (!self.paused && self.manual.is_some())
         {
             return Duration::from_secs(1);
@@ -481,6 +518,8 @@ impl Controller {
             && self.hold.is_none()
             && self.session.is_none()
             && self.stopping.is_none()
+            && self.recording.is_none()
+            && self.finishing.is_empty()
             && self.saves == 0
             && self.releases.due()
         {
@@ -510,6 +549,12 @@ impl Controller {
         self.tick();
     }
 
+    /// The window that was picked by hand, or that is being recorded.
+    fn pinned(&self) -> Option<&GameWindow> {
+        let recorded = self.recording.as_ref().map(|r| &r.window);
+        recorded.or(self.manual.as_ref())
+    }
+
     fn windows_unchanged(&self) -> bool {
         let target = match self.state.state {
             State::Idle => None,
@@ -517,12 +562,10 @@ impl Controller {
             // Minimize releases the session. Check the last chosen HWND and
             // PID directly so restoring it wakes capture on the next tick.
             State::Suspended { .. } => {
-                let Some(window) = self.desktop.choose(
-                    &self.state.settings,
-                    self.paused,
-                    self.manual.as_ref(),
-                    None,
-                ) else {
+                let Some(window) =
+                    self.desktop
+                        .choose(&self.state.settings, self.paused, self.pinned(), None)
+                else {
                     return false;
                 };
                 Some((window, true))
@@ -603,7 +646,9 @@ impl Controller {
             self.state.notice_is_error = false;
         }
         self.state.manual = self.manual.is_some();
-        self.state.saving = self.saves > 0;
+        self.state.saving = self.saves > 0 || !self.finishing.is_empty();
+        self.watch_recording();
+        self.state.recording = self.recording.as_ref().map(|r| r.recorder.status());
         self.state.save_queued = self.saves >= MAX_PENDING_SAVES;
         let (mut buffered_ms, live, stale) =
             self.session.as_ref().map_or((0, false, false), |session| {
@@ -628,15 +673,10 @@ impl Controller {
             self.state.update_reminder().is_some(),
             self.listening,
         );
-        let busy: Vec<_> = self
-            .state
-            .busy_shortcuts
-            .iter()
-            .map(ToString::to_string)
-            .collect();
+        let busy: Vec<_> = self.state.conflicts().map(ToString::to_string).collect();
         let hotkey_issue = self.state.shortcut_conflict().then(|| {
             format!(
-                "{} {} in use. Choose another key in Settings → Shortcuts.",
+                "{} {} in use. Choose another key in Settings → Keybinds.",
                 busy.join(" and "),
                 if busy.len() == 1 { "is" } else { "are" }
             )
@@ -647,8 +687,12 @@ impl Controller {
             .or_else(|| self.settings_issue.clone())
             .or_else(|| {
                 stale.then(|| {
-                    "Waiting for fresh frames from the game window. You can still save the last replay."
-                        .into()
+                    let rest = if self.recording.is_some() {
+                        "The recording continues when they arrive."
+                    } else {
+                        "You can still save the last replay."
+                    };
+                    format!("Waiting for fresh frames from the game window. {rest}")
                 })
             })
             .or_else(|| self.audio_issue.clone())
@@ -874,6 +918,19 @@ impl Controller {
                     self.storage.request(&folder);
                 }
             }
+            Input::Recorded(id, outcome) => self.recorded(id, outcome)?,
+            Input::Recovered(paths) => {
+                log::write(format_args!(
+                    "Recovered {} interrupted recordings",
+                    paths.len()
+                ));
+                self.notice("Recovered a recording that was interrupted".into(), false);
+                if let Some(path) = paths.into_iter().next_back()
+                    && path.parent() == Some(self.state.settings.folder.as_path())
+                {
+                    self.state.saved = Some(path);
+                }
+            }
             Input::Cleaned(result) => {
                 if self.storage.finish() {
                     self.open()?;
@@ -895,23 +952,15 @@ impl Controller {
                 }
                 let saved = result.context("Could not save replay")?;
                 log::write(format_args!("Saved a {} ms replay", saved.duration_ms));
-                let feedback = self.state.settings.save_feedback;
-                if feedback.sound() {
-                    platform::save_sound();
-                }
                 let path = saved.path;
-                // A minimized gallery cannot display its toast. When it's
-                // foreground, keep the existing interactive Show in folder action.
-                if feedback.notification()
-                    && !self.tray.overlay(
-                        saved.source,
-                        saved.duration_ms,
-                        self.gallery.as_ref().map(Gallery::pid),
-                    )
-                {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    self.notice(format!("Saved {name}"), false);
-                }
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                self.confirm(
+                    saved.source,
+                    Notice::Clip {
+                        duration_ms: saved.duration_ms,
+                    },
+                    format!("Saved {name}"),
+                );
                 if path.parent() == Some(self.state.settings.folder.as_path()) {
                     self.state.saved = Some(path);
                     // A drive that was missing at startup is back.
@@ -922,6 +971,164 @@ impl Controller {
             // change the new session's status or resources.
             _ => {}
         }
+        Ok(())
+    }
+
+    /// Tell the player that a key press worked, the way they chose.
+    fn confirm(&mut self, source: (u64, u32), notice: Notice, text: String) {
+        let feedback = self.state.settings.save_feedback;
+        if feedback.sound() {
+            platform::save_sound();
+        }
+        // A minimized gallery cannot display its toast. When it's
+        // foreground, keep the existing interactive Show in folder action.
+        if feedback.notification()
+            && !self
+                .tray
+                .overlay(source, notice, self.gallery.as_ref().map(Gallery::pid))
+        {
+            self.notice(text, false);
+        }
+    }
+
+    /// Record everything from now on, instead of keeping a replay.
+    fn start_recording(&mut self) -> Result<()> {
+        let session = self
+            .session
+            .as_ref()
+            .filter(|_| matches!(self.state.state, State::Recording { .. }))
+            .context("Open a game first. Then you can start a recording.")?;
+        let settings = &self.state.settings;
+        config::check_folder(&settings.folder)?;
+        if let Some(free) = platform::free_space(&settings.folder) {
+            ensure!(
+                free >= recording::SPACE_TO_START,
+                "The drive with your clips folder is almost full. Free some space first."
+            );
+        }
+        self.next_id += 1;
+        let (id, tx) = (self.next_id, self.tx.clone());
+        let recorder = Recorder::start(
+            recording::Plan {
+                folder: settings.folder.clone(),
+                game: selection::label(&session.window),
+                when: Local::now(),
+                mix: settings.mix,
+                apps: settings.apps.clone(),
+            },
+            move |outcome| {
+                let _ = tx.send(Input::Recorded(id, outcome));
+            },
+        )?;
+        let earlier = session.replay.lock().record(recorder.tap());
+        // Freeing the old footage must not hold up the capture threads.
+        drop(earlier);
+        self.kept = None;
+        self.steady.store(true, Ordering::Release);
+        let window = session.window.clone();
+        let source = (window.hwnd, window.pid);
+        self.recording = Some(Recording {
+            id,
+            window,
+            recorder,
+            failing: None,
+        });
+        log::write("Started a full recording");
+        let key = self.state.record_key();
+        self.confirm(
+            source,
+            Notice::RecordingStarted(key),
+            "Recording started".into(),
+        );
+        Ok(())
+    }
+
+    /// Go back to keeping a replay. The file is finished on its own thread.
+    fn stop_recording(&mut self) {
+        let Some(mut recording) = self.recording.take() else {
+            return;
+        };
+        if let Some(session) = &self.session {
+            session.replay.lock().stop_recording();
+        }
+        self.steady.store(false, Ordering::Release);
+        recording.recorder.stop();
+        self.finishing.push(recording);
+    }
+
+    fn recorded(&mut self, id: u64, outcome: recording::Outcome) -> Result<()> {
+        // It ended by itself if the drive filled up.
+        if self.recording.as_ref().is_some_and(|r| r.id == id) {
+            self.stop_recording();
+        }
+        let Some(index) = self.finishing.iter().position(|r| r.id == id) else {
+            return Ok(());
+        };
+        let recording = self.finishing.remove(index);
+        let source = (recording.window.hwnd, recording.window.pid);
+        recording.recorder.join();
+        let duration_ms = outcome.parts.iter().map(|part| part.duration_ms).sum();
+        let saved = outcome.parts.last().map(|part| part.path.clone());
+        log::write(format_args!(
+            "Saved a {duration_ms} ms recording in {} file(s) with {} bookmark(s)",
+            outcome.parts.len(),
+            outcome.bookmarks
+        ));
+        if let Some(path) = &saved
+            && outcome.error.is_none()
+        {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            self.confirm(
+                source,
+                Notice::RecordingSaved { duration_ms },
+                format!("Saved {name}"),
+            );
+        }
+        if let Some(path) = saved.clone()
+            && path.parent() == Some(self.state.settings.folder.as_path())
+        {
+            self.state.saved = Some(path);
+            self.settings_issue = None;
+        }
+        // The picture settings may have changed in the meantime.
+        self.tick();
+        match (outcome.error, saved) {
+            (Some(error), Some(_)) => {
+                anyhow::bail!("{error}. What was recorded until then is saved.")
+            }
+            (Some(error), None) => anyhow::bail!("Could not save the recording. {error}"),
+            (None, None) => anyhow::bail!("The recording ended before anything was recorded"),
+            (None, Some(_)) => Ok(()),
+        }
+    }
+
+    /// Finish a recording whose capture doesn't come back.
+    fn watch_recording(&mut self) {
+        let Some(recording) = &mut self.recording else {
+            return;
+        };
+        match self.state.state {
+            State::Error { .. } => {
+                let since = *recording.failing.get_or_insert_with(Instant::now);
+                if since.elapsed() >= RECORDING_PATIENCE {
+                    self.stop_recording();
+                }
+            }
+            State::Recording { .. } | State::Suspended { .. } => recording.failing = None,
+            _ => {}
+        }
+    }
+
+    fn bookmark(&mut self) -> Result<()> {
+        let recording = self.recording.as_ref().context("Nothing is recording")?;
+        let number = recording.recorder.bookmark()?;
+        let source = (recording.window.hwnd, recording.window.pid);
+        let seconds = recording.recorder.status().seconds;
+        self.confirm(
+            source,
+            Notice::Bookmark(seconds),
+            format!("Added bookmark {number}"),
+        );
         Ok(())
     }
 
@@ -1108,6 +1315,7 @@ impl Controller {
         let in_place = matches!(
             command,
             Command::SetShortcuts(_)
+                | Command::SetRecordKey(_)
                 | Command::EditShortcuts(_)
                 | Command::AddApp(_)
                 | Command::SetAppEnabled(..)
@@ -1127,11 +1335,21 @@ impl Controller {
         let was_paused = self.paused;
         let settings = &mut self.state.settings;
         match command {
+            // There is no replay during a full recording. Mark the moment.
+            Command::Save(_) if self.recording.is_some() => return self.bookmark(),
             Command::Save(seconds) => return self.save(seconds),
+            Command::Bookmark => return self.bookmark(),
+            Command::ToggleRecording => {
+                if self.recording.is_none() {
+                    return self.start_recording();
+                }
+                self.stop_recording();
+            }
             Command::Pause => {
                 // Pause drops buffered data, but unlike Stop it retains the chosen
                 // window for this session. Resume revalidates its HWND, PID and exe.
                 self.paused = true;
+                self.stop_recording();
                 self.stop_session();
                 self.kept = None;
             }
@@ -1140,6 +1358,7 @@ impl Controller {
                 self.retry = None;
             }
             Command::Stop => {
+                self.stop_recording();
                 self.manual = None;
                 self.retry = None;
             }
@@ -1149,7 +1368,15 @@ impl Controller {
                 let current = desktop
                     .find(&target)
                     .context("That window is no longer available")?;
-                self.manual = Some(current.clone());
+                let current = current.clone();
+                if self
+                    .recording
+                    .as_ref()
+                    .is_some_and(|r| !selection::same(&r.window, &current))
+                {
+                    self.stop_recording();
+                }
+                self.manual = Some(current);
                 self.retry = None;
                 self.paused = false;
             }
@@ -1193,6 +1420,7 @@ impl Controller {
             }
             Command::SetAuto(enabled) => settings.auto = enabled,
             Command::SetShortcuts(list) => settings.shortcuts = valid_shortcuts(&list),
+            Command::SetRecordKey(key) => settings.record_key = key,
             Command::EditShortcuts(listening) => {
                 self.listening = listening && self.gallery.is_some();
                 return Ok(());
@@ -1392,6 +1620,25 @@ impl Controller {
                 kept.replay.clear_app(&app.exe);
             }
         }
+        // The same goes for the end of a recording that isn't written yet.
+        if let Some(recording) = &self.recording {
+            let tap = recording.recorder.tap();
+            let silent = settings.audio == Audio::Off
+                || (settings.audio == Audio::Game && !settings.game_sound);
+            if silent && (old.audio, old.game_sound) != (settings.audio, settings.game_sound) {
+                tap.send(Message::ClearGame);
+            }
+            if !settings.mic_enabled() || old.microphone_device != settings.microphone_device {
+                tap.send(Message::ClearMic);
+            }
+            // Without a session nothing knows which captures also held the app.
+            if self.session.is_none() && old.apps.iter().any(|app| !recorded(settings, app)) {
+                tap.send(Message::ClearApps);
+            }
+            if (old.mix, &old.apps) != (settings.mix, &settings.apps) {
+                recording.recorder.set_levels(settings.mix, &settings.apps);
+            }
+        }
         if old.audio != settings.audio || old.game_sound != settings.game_sound {
             self.kept = None;
         } else if let Some(kept) = &mut self.kept
@@ -1485,14 +1732,26 @@ impl Controller {
             return;
         }
 
+        // A recording ends with its own window, not when another game opens.
+        let mut recorded = self.recording.as_ref().map(|r| r.window.clone());
+        let pinned = if recorded.is_some() {
+            &mut recorded
+        } else {
+            &mut self.manual
+        };
         match inventory(
             self.watch_windows,
             self.paused,
             &self.state.settings,
-            &mut self.manual,
+            pinned,
             platform::desktop,
         ) {
             Ok(desktop) => {
+                if self.recording.is_some() && recorded.is_none() {
+                    log::write("The recorded window closed");
+                    self.stop_recording();
+                    return self.tick();
+                }
                 if self.watch_windows && desktop.windows != self.state.windows {
                     self.state.windows.clone_from(&desktop.windows);
                 }
@@ -1517,7 +1776,7 @@ impl Controller {
             .choose(
                 &self.state.settings,
                 self.paused,
-                self.manual.as_ref(),
+                self.pinned(),
                 self.session.as_ref().map(|s| &s.window),
             )
             .cloned();
@@ -1532,7 +1791,7 @@ impl Controller {
             return;
         }
         if let (Some(session), Some(window)) = (&self.session, &target)
-            && session.matches(window, &self.state.settings)
+            && session.matches(window, &self.state.settings, self.recording.is_some())
         {
             return;
         }
@@ -1569,6 +1828,8 @@ impl Controller {
             window,
             &self.state.settings,
             self.border.clone(),
+            self.steady.clone(),
+            self.recording.as_ref().map(|r| r.recorder.tap()),
             self.tx.clone(),
         ) {
             Ok(mut session) => {
@@ -1648,9 +1909,11 @@ mod tests {
             SendMessageW(window.0 as _, WM_SETICON, ICON_BIG as usize, icon as isize);
         }
         println!("hwnd={}", window.0 as u64);
-        thread::spawn(|| crate::session::live::play_note(Duration::from_secs(60)));
+        let length = std::env::var("RECLIP_TEST_SECONDS").map_or(60, |s| s.parse().unwrap());
+        let length = Duration::from_secs(length);
+        thread::spawn(move || crate::session::live::play_note(length));
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(60) {
+        while start.elapsed() < length {
             if !std::path::Path::new(&freeze).exists() && !window.pump(start.elapsed()) {
                 return;
             }
@@ -1658,51 +1921,59 @@ mod tests {
         }
     }
 
-    #[test]
     #[cfg(windows)]
-    #[ignore = "captures a temporary window with the real encoder and tray. Quit Reclip and free F8 first"]
-    fn interrupted_footage_stays_savable() {
-        use std::io::{BufRead, BufReader};
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SW_MINIMIZE, SW_RESTORE, ShowWindowAsync,
-        };
-
-        struct Child(std::process::Child);
-        impl Drop for Child {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
+    struct Child(std::process::Child);
+    #[cfg(windows)]
+    impl Drop for Child {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
         }
-        let temp = tempfile::tempdir().unwrap();
-        let freeze = temp.path().join("freeze");
+    }
+
+    /// Open a moving window in another process.
+    #[cfg(windows)]
+    fn target(freeze: &std::path::Path, seconds: u64, note: Option<&str>) -> (Child, GameWindow) {
+        use std::io::{BufRead, BufReader};
         let exe = std::env::current_exe().unwrap();
         let mut child = Child(
             std::process::Command::new(&exe)
                 .args(["--exact", "controller::tests::capture_target"])
                 .args(["--ignored", "--nocapture"])
-                .env("RECLIP_TEST_FREEZE", &freeze)
+                .env("RECLIP_TEST_FREEZE", freeze)
+                .env("RECLIP_TEST_SECONDS", seconds.to_string())
+                .envs(note.map(|note| ("RECLIP_TEST_NOTE", note)))
                 .stdout(std::process::Stdio::piped())
                 .spawn()
                 .unwrap(),
         );
-        let hwnd: u64 = BufReader::new(child.0.stdout.take().unwrap())
-            .lines()
+        let mut lines = BufReader::new(child.0.stdout.take().unwrap()).lines();
+        let hwnd: u64 = lines
             .find_map(|line| line.unwrap().split_once("hwnd=")?.1.trim().parse().ok())
             .unwrap();
+        // The test runner prints again after a minute and ends if nobody reads.
+        thread::spawn(move || lines.for_each(drop));
         let window = GameWindow {
             hwnd,
             pid: child.0.id(),
             title: "Target".into(),
             exe: exe.file_name().unwrap().to_string_lossy().into_owned(),
         };
+        (child, window)
+    }
 
+    /// A controller with the real tray and encoder, away from the user's own
+    /// settings and clips.
+    #[cfg(windows)]
+    fn live(
+        temp: &std::path::Path,
+        window: GameWindow,
+    ) -> (Controller, mpsc::Receiver<Input>, mpsc::Receiver<Save>) {
         let (tx, rx) = mpsc::channel();
         let (writer, jobs) = mpsc::sync_channel(MAX_PENDING_SAVES);
-        let path = temp.path().join("settings.json");
+        let path = temp.join("settings.json");
         let tray = Tray::start(tx.clone(), false, true).unwrap().unwrap();
-        let game = selection::label(&window);
-        let mut app = Controller {
+        let app = Controller {
             tx,
             writer,
             tray,
@@ -1713,17 +1984,18 @@ mod tests {
             listening: false,
             sent: None,
             releases: Checker::load(&path),
-            updater: Updater::load(&temp.path().join("settings.json")),
+            updater: Updater::load(&temp.join("settings.json")),
             hold: None,
             leaving: false,
             config_path: path,
             muted_checks: None,
             state: Snapshot {
                 settings: Settings {
-                    folder: temp.path().to_owned(),
+                    folder: temp.to_owned(),
                     auto: false,
                     audio: reclip_core::Audio::Off,
                     update_reminders: false,
+                    record_key: None,
                     ..Default::default()
                 },
                 ..Default::default()
@@ -1738,6 +2010,9 @@ mod tests {
             session: None,
             stopping: None,
             kept: None,
+            recording: None,
+            finishing: Vec::new(),
+            steady: Arc::default(),
             retry: None,
             audio_issue: None,
             settings_issue: None,
@@ -1747,21 +2022,102 @@ mod tests {
             logged: Default::default(),
             saves: 0,
         };
-        let wait = |app: &mut Controller, what: &str, ready: &dyn Fn(&Snapshot) -> bool| {
-            let start = Instant::now();
-            while !ready(&app.state) {
-                assert!(
-                    start.elapsed() < Duration::from_secs(15),
-                    "Timed out waiting for {what}: {:?}",
-                    app.state
-                );
-                for input in rx.try_iter() {
-                    app.handle(input).unwrap();
-                }
-                app.tick();
-                app.publish();
-                thread::sleep(Duration::from_millis(50));
+        (app, rx, jobs)
+    }
+
+    #[cfg(windows)]
+    fn wait_for(
+        app: &mut Controller,
+        rx: &mpsc::Receiver<Input>,
+        seconds: u64,
+        what: &str,
+        ready: &dyn Fn(&Snapshot) -> bool,
+    ) {
+        let start = Instant::now();
+        while !ready(&app.state) {
+            assert!(
+                start.elapsed() < Duration::from_secs(seconds),
+                "Timed out waiting for {what}: {:?}",
+                app.state
+            );
+            for input in rx.try_iter() {
+                app.handle(input).unwrap();
             }
+            app.tick();
+            app.publish();
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Records for a minute, or for RECLIP_RECORD_SECONDS. Watch this process
+    /// meanwhile to see what a long recording costs.
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "records a temporary window that plays a quiet note. Quit Reclip and free F8 first"]
+    fn a_long_recording_keeps_its_length_and_sound() {
+        let length = std::env::var("RECLIP_RECORD_SECONDS").map_or(60, |s| s.parse().unwrap());
+        let temp = tempfile::tempdir().unwrap();
+        let note = Some("1300 0.02");
+        let (_child, window) = target(&temp.path().join("freeze"), length + 60, note);
+        let (mut app, rx, _jobs) = live(temp.path(), window);
+        app.state.settings.audio = reclip_core::Audio::Game;
+        app.state.settings.microphone = false;
+        wait_for(&mut app, &rx, 15, "live footage", &|s| {
+            s.can_save() && s.buffered_ms >= 3_000
+        });
+        app.command(Command::ToggleRecording).unwrap();
+        let start = Instant::now();
+        app.publish();
+        wait_for(&mut app, &rx, length + 20, "the recording", &|s| {
+            assert!(
+                s.recording.is_some(),
+                "It ended after {:?}",
+                start.elapsed()
+            );
+            start.elapsed() >= Duration::from_secs(length)
+        });
+        let status = app.state.recording.clone().unwrap();
+        assert!(!status.waiting);
+        app.command(Command::ToggleRecording).unwrap();
+        let took = start.elapsed();
+        app.publish();
+        wait_for(&mut app, &rx, 30, "a finished recording", &|s| !s.saving);
+        let finish = start.elapsed() - took;
+        let path = app.state.saved.clone().unwrap();
+        let info = reclip_media::probe(&path).unwrap();
+        println!(
+            "Recorded {:?} as {} ms, {:.2} fps, {} bytes, finished in {finish:?}",
+            took, info.duration_ms, info.fps, info.bytes
+        );
+        assert!(info.duration_ms.abs_diff(took.as_millis() as u64) < 1_500);
+        assert!(info.fps > 50.);
+        let peaks = reclip_media::waveform(&path, &info, Default::default(), || false)
+            .unwrap()
+            .unwrap();
+        // The note has short pauses, and starts and ends with the window.
+        let each = info.duration_ms / peaks.len() as u64 + 1;
+        let quiet = peaks.split(|&peak| peak > 0).map(<[u8]>::len).max();
+        let quiet = quiet.unwrap() as u64 * each;
+        println!("Longest silence: {quiet} ms");
+        assert!(quiet < 1_500);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "captures a temporary window with the real encoder and tray. Quit Reclip and free F8 first"]
+    fn interrupted_footage_stays_savable() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SW_MINIMIZE, SW_RESTORE, ShowWindowAsync,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let freeze = temp.path().join("freeze");
+        let (child, window) = target(&freeze, 60, None);
+        let hwnd = window.hwnd;
+        let game = selection::label(&window);
+        let (mut app, rx, jobs) = live(temp.path(), window);
+        let wait = |app: &mut Controller, what: &str, ready: &dyn Fn(&Snapshot) -> bool| {
+            wait_for(app, &rx, 15, what, ready);
         };
         let saved = |kept| {
             Input::Saved(
@@ -1842,9 +2198,54 @@ mod tests {
         app.publish();
         assert!(!app.state.can_save() && app.tray.held() == 0);
 
-        // Restore, then leave footage behind again. Pause still discards it.
+        // Restore, and record in full, across another minimize.
         unsafe { ShowWindowAsync(hwnd as _, SW_RESTORE) };
         wait(&mut app, "a restored game", &|s| !s.held && s.can_save());
+        let seconds = |s: &Snapshot| s.recording.as_ref().map_or(0, |r| r.seconds);
+        app.command(Command::ToggleRecording).unwrap();
+        app.publish();
+        assert!(app.state.recording.is_some() && !app.state.can_save());
+        wait(&mut app, "a recording", &|s| seconds(s) >= 3);
+        // The key now adds a bookmark. Nothing reaches the clip writer.
+        while jobs.try_recv().is_ok() {}
+        app.command(Command::Save(None)).unwrap();
+        assert!(jobs.try_recv().is_err());
+        unsafe { ShowWindowAsync(hwnd as _, SW_MINIMIZE) };
+        wait(&mut app, "a waiting recording", &|s| {
+            matches!(s.state, State::Suspended { .. })
+                && s.recording.as_ref().is_some_and(|r| r.waiting)
+        });
+        assert_eq!(app.tray.held(), 1);
+        unsafe { ShowWindowAsync(hwnd as _, SW_RESTORE) };
+        let before = seconds(&app.state);
+        wait(&mut app, "a continued recording", &|s| {
+            seconds(s) >= before + 3
+        });
+        let recorded = seconds(&app.state);
+        app.command(Command::ToggleRecording).unwrap();
+        app.publish();
+        assert!(app.state.recording.is_none() && app.state.saving);
+        wait(&mut app, "a finished recording", &|s| !s.saving);
+        let path = app.state.saved.clone().unwrap();
+        let info = reclip_media::probe(&path).unwrap();
+        assert_eq!(info.height, height);
+        assert!(info.duration_ms.abs_diff(u64::from(recorded) * 1000) < 2_000);
+        let marks = reclip_media::bookmarks(&path).unwrap();
+        assert!(marks.len() == 1 && (2_500..5_000).contains(&marks[0]));
+        // Windows decodes it on both sides of the minimize.
+        let times = [500, info.duration_ms - 500];
+        assert_eq!(
+            reclip_media::thumbnails(&path, &times, 320).unwrap().len(),
+            2
+        );
+        println!(
+            "Recorded {} ms, bookmark at {} ms",
+            info.duration_ms, marks[0]
+        );
+        // The replay fills up again. Leave footage behind, which Pause discards.
+        wait(&mut app, "a replay after the recording", &|s| {
+            !s.held && s.can_save()
+        });
         drop(child);
         wait(&mut app, "a closed game", &|s| s.state == State::Idle);
         assert!(app.state.can_save() && app.state.held);

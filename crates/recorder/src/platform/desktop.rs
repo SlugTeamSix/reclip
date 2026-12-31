@@ -32,6 +32,15 @@ fn cloaked(hwnd: HWND) -> u32 {
     cloaked
 }
 
+/// A window that is being restored is no longer minimized, but for a moment it
+/// is still where Windows keeps minimized ones, without a size. It must not
+/// look closed.
+fn parked(hwnd: HWND) -> bool {
+    let mut place = RECT::default();
+    // SAFETY: Only writes the rectangle, and leaves it empty for a stale HWND.
+    unsafe { GetWindowRect(hwnd, &mut place) != 0 && (place.left, place.top) == (-32000, -32000) }
+}
+
 /// The shell also hides the frames of closed and suspended Store apps, so
 /// those can't tell a closed app from one on another virtual desktop.
 fn store_app(class: &str) -> bool {
@@ -126,7 +135,7 @@ unsafe extern "system" fn collect(hwnd: HWND, context: LPARAM) -> i32 {
             return 1;
         }
         let mut bounds = RECT::default();
-        let minimized = IsIconic(hwnd) != 0;
+        let minimized = IsIconic(hwnd) != 0 || parked(hwnd);
         if !minimized
             && (GetClientRect(hwnd, &mut bounds) == 0 || bounds.right < 160 || bounds.bottom < 90)
         {

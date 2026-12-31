@@ -91,6 +91,27 @@ pub fn writer_priority() {
     }
 }
 
+/// Bytes this user can still write to the drive of a folder that may not exist.
+#[cfg(windows)]
+pub fn free_space(folder: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    folder.ancestors().find_map(|path| {
+        let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut free = 0;
+        // SAFETY: the path ends in NUL and the unused outputs may be null.
+        let found = unsafe {
+            GetDiskFreeSpaceExW(
+                path.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        (found != 0).then_some(free)
+    })
+}
+
 #[cfg(not(windows))]
 pub use development::*;
 
@@ -120,7 +141,7 @@ mod development {
         ) -> Vec<reclip_core::Trigger> {
             Vec::new()
         }
-        pub fn overlay(&self, _: (u64, u32), _: u64, _: Option<u32>) -> bool {
+        pub fn overlay(&self, _: (u64, u32), _: crate::Notice, _: Option<u32>) -> bool {
             false
         }
         pub fn notify(&self, text: &str, _: bool) {
@@ -162,6 +183,9 @@ mod development {
         None
     }
     pub fn save_sound() {}
+    pub fn free_space(_: &std::path::Path) -> Option<u64> {
+        None
+    }
     pub fn writer_priority() {}
     pub fn show_error(error: &str) {
         eprintln!("Reclip: {error}");

@@ -14,12 +14,12 @@ mod filters;
 mod fullscreen;
 mod grid;
 mod hover;
+mod keybinds;
 mod organize;
 mod panels;
 mod picks;
 mod presets;
 mod settings;
-mod shortcuts;
 mod sliders;
 mod storage;
 mod text_input;
@@ -58,7 +58,7 @@ enum Panel {
     Audio,
     Games,
     Windows,
-    Shortcuts,
+    Keybinds,
     Appearance,
     Updates,
     Update,
@@ -137,7 +137,7 @@ struct Gallery {
     drag: Option<Drag>,
     buffer_preview: Option<u32>,
     bitrate_preview: Option<u32>,
-    listening: Option<shortcuts::Listening>,
+    listening: Option<keybinds::Listening>,
     audio: audio::AudioPanel,
     volume: f32,
     muted: bool,
@@ -722,7 +722,7 @@ impl Gallery {
         if let Some(editor) = &self.editor
             && editor.trim.duration > 0
         {
-            requests.push(Request::Strip(editor.clip.clone(), editor.trim.duration));
+            requests.push(Request::Strip(editor.clip.clone(), editor.pictured));
         }
         let visible = if self.editor.is_none() {
             self.library.rows.clone()

@@ -10,9 +10,9 @@ Reclip bundles subsets of [Inter](https://github.com/rsms/inter) so it looks the
 python interface.py "Inter[opsz,wght].ttf"
 ```
 
-## Save overlay
+## Overlay
 
-[ReclipOverlay.ttf](ReclipOverlay.ttf) is a static subset of [Inter](https://github.com/google/fonts/tree/e1d6480102fed30739fead0faee463101f892c8f/ofl/inter) at weight 600 and optical size 14. It uses the family name **Reclip Overlay** so it can coexist with installed fonts. The recorder loads it privately while drawing a save notice.
+[ReclipOverlay.ttf](ReclipOverlay.ttf) is a static subset of [Inter](https://github.com/google/fonts/tree/e1d6480102fed30739fead0faee463101f892c8f/ofl/inter) at weight 600 and optical size 14. It uses the family name **Reclip Overlay** so it can coexist with installed fonts. It covers printable ASCII and the middle dot, since a notice can name any key. The recorder loads it privately while drawing a notice.
 
 If you change the text in [overlay.rs](../../crates/recorder/src/platform/tray/overlay.rs), check the glyph list in [subset.py](subset.py).
 

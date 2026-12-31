@@ -27,7 +27,7 @@ fn save_notice_uses_the_video_interval_after_removing_decoder_history() {
     }
 }
 
-impl Pcm<'_> {
+impl Pcm {
     fn planar(&mut self, offset: i64, end: i64, out: &mut [f32; 2 * BLOCK]) {
         let mut block = Block::default();
         self.read(offset, end, &mut block);

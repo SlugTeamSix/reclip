@@ -132,8 +132,8 @@ impl Gallery {
             )
             .child(rule())
             .child(line().child("Save key").child(spacer()).child(
-                link("first-key", "Change the save shortcuts", key).on_click(
-                    cx.listener(|app, _, w, cx| app.change_panel(Some(Panel::Shortcuts), w, cx)),
+                link("first-key", "Change the keybinds", key).on_click(
+                    cx.listener(|app, _, w, cx| app.change_panel(Some(Panel::Keybinds), w, cx)),
                 ),
             ));
         #[cfg(windows)]
@@ -184,6 +184,8 @@ impl Gallery {
             .child(label)
             .tooltip(hint(if paused {
                 "Resume recording"
+            } else if self.snapshot.recording.is_some() {
+                "Save the full recording and pause"
             } else {
                 "Pause recording and clear the replay buffer"
             }))
@@ -339,6 +341,9 @@ impl Gallery {
                 "Resume and choose a window to record.".into()
             }
             State::Paused => "Resume to start buffering again.".into(),
+            State::Suspended { game } if state.recording.is_some() => {
+                format!("Restore {game} to continue the recording.")
+            }
             State::Suspended { game } => format!("Restore {game} to resume buffering."),
             State::Starting { .. } => "Preparing the video encoder…".into(),
             State::Error { .. } => "Try another window or check your settings.".into(),

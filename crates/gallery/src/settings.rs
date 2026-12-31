@@ -12,7 +12,7 @@ const WIDTH: f32 = 860.;
 const MENU: [(&str, &[Panel]); 3] = [
     (
         "Recording",
-        &[Panel::Recorder, Panel::Audio, Panel::Shortcuts],
+        &[Panel::Recorder, Panel::Audio, Panel::Keybinds],
     ),
     ("Games", &[Panel::Games, Panel::Windows]),
     (
@@ -27,7 +27,7 @@ impl Panel {
         Some(match self {
             Panel::Recorder => ("Recorder", Icon::Record),
             Panel::Audio => ("Audio", Icon::Volume),
-            Panel::Shortcuts => ("Shortcuts", Icon::Keyboard),
+            Panel::Keybinds => ("Keybinds", Icon::Keyboard),
             Panel::Games => ("Known games", Icon::Gamepad),
             Panel::Windows => ("Open windows", Icon::Window),
             Panel::Storage => ("Storage", Icon::Folder),
@@ -72,7 +72,7 @@ impl Gallery {
         let (name, _) = panel.section().unwrap_or(("Settings", Icon::Settings));
         let body = match panel {
             Panel::Audio => self.audio_settings(compact, cx).into_any_element(),
-            Panel::Shortcuts => self.shortcuts(compact, cx).into_any_element(),
+            Panel::Keybinds => self.keybinds(compact, cx).into_any_element(),
             Panel::Games => self.games(cx).into_any_element(),
             Panel::Windows => self.windows(cx).into_any_element(),
             Panel::Storage => self.storage_panel(compact, cx).into_any_element(),
@@ -164,7 +164,7 @@ impl Gallery {
         let (name, glyph) = panel.section()?;
         // The page hides the banners that would otherwise point here.
         let note = match panel {
-            Panel::Shortcuts if self.snapshot.shortcut_conflict() => Some(ALERT),
+            Panel::Keybinds if self.snapshot.shortcut_conflict() => Some(ALERT),
             Panel::Storage if self.library_error.is_some() => Some(ALERT),
             Panel::Updates if matches!(self.snapshot.updates.install, Install::Failed(_)) => {
                 Some(ALERT)

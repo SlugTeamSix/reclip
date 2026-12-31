@@ -109,13 +109,29 @@ pub enum Event {
     },
 }
 
+/// The clock of every picture and sound, in 100 ns units.
+pub fn now() -> u64 {
+    #[cfg(windows)]
+    {
+        win::now()
+    }
+    #[cfg(not(windows))]
+    {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let start = START.get_or_init(std::time::Instant::now);
+        (start.elapsed().as_nanos() / 100) as u64
+    }
+}
+
 /// Run on a dedicated thread until the window closes or `stop` is set.
+/// While `steady` is set, a resized window keeps the picture size it began with.
 /// The event handler must return promptly. Queue file writes on a separate thread.
 pub fn run(
     target: Target,
     settings: EncoderSettings,
     stop: Arc<AtomicBool>,
     border: CaptureBorder,
+    steady: Arc<AtomicBool>,
     event: impl FnMut(Event) + Send + 'static,
 ) -> Result<()> {
     ensure!(target.hwnd != 0 && target.pid != 0, "Select a game window");
@@ -131,11 +147,11 @@ pub fn run(
 
     #[cfg(windows)]
     {
-        win::run(target, settings, stop, border, event)
+        win::run(target, settings, stop, border, steady, event)
     }
     #[cfg(not(windows))]
     {
-        let _ = (stop, border, event);
+        let _ = (stop, border, steady, event);
         anyhow::bail!("Window capture requires Windows")
     }
 }

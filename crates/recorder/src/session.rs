@@ -4,6 +4,7 @@ use crate::{
     audio_panel::Meter,
     platform,
     platform::AudioSource,
+    recording::Tap,
     replay::{AppId, Picture, Replay},
     selection,
 };
@@ -58,8 +59,9 @@ impl Drop for AppCapture {
 }
 
 impl Session {
-    pub fn matches(&self, window: &GameWindow, settings: &Settings) -> bool {
-        self.video_settings == settings.video()
+    /// A full recording keeps its picture settings until it ends.
+    pub fn matches(&self, window: &GameWindow, settings: &Settings, steady: bool) -> bool {
+        (steady || self.video_settings == settings.video())
             && self.audio == settings.audio
             && self.game_sound == settings.game_sound
             && selection::same(&self.window, window)
@@ -70,6 +72,8 @@ impl Session {
         window: GameWindow,
         settings: &Settings,
         border: CaptureBorder,
+        steady: Arc<AtomicBool>,
+        tap: Option<Tap>,
         tx: Sender<Input>,
     ) -> Result<Self> {
         let target = Target {
@@ -87,7 +91,10 @@ impl Session {
         let scope = settings.audio;
         let game_sound = settings.game_sound;
         let stop = Arc::new(AtomicBool::new(false));
-        let replay = Replay::for_bitrate(settings.buffer_seconds, bitrate);
+        let mut replay = Replay::for_bitrate(settings.buffer_seconds, bitrate);
+        if let Some(tap) = tap {
+            replay.record(tap);
+        }
         let replay = Arc::new(Mutex::new(replay));
         let game_meter = Arc::new(Meter::default());
         let meter = game_meter.clone();
@@ -174,7 +181,7 @@ impl Session {
                     }
                 };
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    reclip_video::run(target, profile, flag.clone(), border, handler)
+                    reclip_video::run(target, profile, flag.clone(), border, steady, handler)
                 }))
                 .unwrap_or_else(|_| Err(anyhow!("Video capture stopped unexpectedly")));
                 flag.store(true, Ordering::Release);

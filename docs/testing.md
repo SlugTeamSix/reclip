@@ -84,13 +84,20 @@ With Reclip closed and **F8** free, this test records a temporary window with th
 cargo test --locked -p reclip-recorder interrupted_footage -- --ignored
 ```
 
+It also makes a short full recording across a minimize. For a longer one, this test records a window that plays a quiet note, without the microphone, and checks the length and that the sound has no gaps. It takes a minute. Set `RECLIP_RECORD_SECONDS` for more and watch the process meanwhile.
+
+```powershell
+$env:RECLIP_RECORD_SECONDS = '600'
+cargo test --locked --release -p reclip-recorder a_long_recording -- --ignored --nocapture
+```
+
 ## First run on a gaming PC
 
 1. Choose an empty clips folder. Change the microphone, save key and **Start with Windows** on the empty page and check that Settings shows the same. Run **Test with mic** and say a few words. Check that the stripe moves in the saved video. Listen for your voice and a short tone. The result reports mic and playback sound separately, along with the encoder, H.264 profile, compression mode, bitrate and frame timing. These measurements describe the small test window. Game recording can behave differently.
 2. Open a game in borderless mode. Confirm **Settings → Recorder** names the correct game and shows an encoder. If needed, add its executable under **Open windows**. Check that closing the gallery leaves the tray icon active. On an NVIDIA PC, also try a borderless OpenGL game such as Balatro. The mouse should stay visible while recording, in the game and in the clip. Switch away and back and check that no other window ends up in the clip.
 3. With the replay set to 20 seconds, press **F8** after a few seconds and again after 25 seconds. Right-click the tray icon and choose **Open clips folder**. The second file should be selected. Open both files. Expect a short first clip and roughly 20 seconds in the second. Listen for sync on a visible sound cue.
 4. Alt-tab to another app, minimize the game, restore it, then close it. Reclip should keep the game as its source across an ordinary alt-tab, suspend on minimize, refill after restore, and return to idle when the last known game closes. While minimized and after closing, the status should say the last replay is ready. Press **F8** once each time and check the saved footage. A second press should do nothing until new footage arrives. Test **Pause** and **Resume** in the tray. Pick a window by hand under **Open windows**, switch to another virtual desktop and back. The status should say the last replay is ready, then recording should resume by itself.
-5. Open **Shortcuts** with **F1**, click **F8**, press another free key and check that the replay stays full. Add **Alt+F10** with 30 s and a side mouse button. Save with each and compare the lengths. With an Xbox-compatible controller, record a two-button combo too. Remove every shortcut and confirm the tray can still save. If another app owns F8, check the warning, try F9 and verify the selected key after restarting.
+5. Open **Keybinds** with **F1**, click **F8**, press another free key and check that the replay stays full. Add **Alt+F10** with 30 s and a side mouse button. Save with each and compare the lengths. With an Xbox-compatible controller, record a two-button combo too. Remove every save key and confirm the tray can still save. If another app owns F8, check the warning, try F9 and verify the selected key after restarting.
 6. With **Game** selected and **Record microphone** unchecked, play a separate sound in another process. Only the game and its children should be audible. With **All apps**, repeat the check, then switch the default output from speakers to a headset during play. Test a 44.1 to 48 kHz change if possible. Check for silence, gaps or drift. A PC that requires the fixed-device fallback may need pause and resume after switching.
 7. Compare the same in-game scene with recording paused, then with **Performance** and **Balanced**. Keep the gallery closed for all three runs. Check frame times, GPU video encode load, CPU load and memory once the buffer is full. Include a game without a frame cap that uses the whole GPU. Its clip should stay smooth, and `recorder.log` should say **GPU priority: Realtime**. Repeat at 120 seconds and press F8 during play.
 
@@ -101,6 +108,14 @@ If the game fails to record, check whether the built-in test works, whether Wind
 1. Set **Replay length** to 30 seconds. Record a window with a visible running clock and continuous motion. Use **Save replay** or **F8** at 30, 34, 60 and 64 seconds. All four files should cover about 30 seconds, allowing a little extra time at a keyframe. Check that the second file includes the first clip's final 26 seconds and the next four. A save takes its snapshot at the time of the request, even when another file is still being written.
 2. Repeat with a window which changes only a couple of times a second. With a driver that spaces out keyframes, saving may take longer. Use **Save again** or **F8** while the first file is being written. Check both results. A third save must wait for one to finish. A genuine interruption of more than three seconds, a minimized target, a new encoder or another game begins a new replay. Until its first keyframe arrives, saving returns the earlier footage. **Pause** and a change of audio source discard it.
 3. With a window you have permission to record, select **Settings → Recorder → Hide capture border**. Accept or deny the Windows request if prompted. Verify the live replay time continues. If allowed and no other recorder requires the border, check the outline clears, then disable the option and check the outline returns. Denial should leave capture running. Use **Windows settings** next to the checkbox to check the machine's screenshot border permissions. On a managed PC, leave policy in place.
+
+## Check a full recording
+
+1. In a game, press **Alt+F8**, press **F8** twice at moments you can recognize and stop with **Alt+F8** after a few minutes. The overlay should confirm each press. Play the file and check that picture and sound match at the start and the end. In the editor, **B** should land on both moments.
+2. Record again, minimize the game for ten seconds, restore it and stop. The file should continue where it left off. Resize the game window during another recording and expect two files.
+3. Record again and end **reclip.exe** in Task Manager. Start Reclip. The `.recording` file should turn into an MP4 that plays up to the last few seconds.
+4. Mute the mic while talking during a recording. Your voice should stop a few seconds before the click at most, and never continue after it. Close the game during a recording. The file should be saved by itself.
+5. Record with a game that uses the whole GPU and compare its frame times with the normal replay. `recorder.log` shows any change of GPU priority.
 
 ## Check the microphone
 

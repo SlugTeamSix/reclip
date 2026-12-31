@@ -9,11 +9,11 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use mp4::{BoxHeader, BoxType, MoovBox, ReadBox, WriteBox};
 
-const LABELS: [&str; 4] = ["Reclip Mix", "Game", "Microphone", "Apps"];
-const MARKER: &[u8; 16] = b"\x00\x00\x00\x10freeRCL7MIX1";
+pub(super) const LABELS: [&str; 4] = ["Reclip Mix", "Game", "Microphone", "Apps"];
+pub(super) const MARKER: &[u8; 16] = b"\x00\x00\x00\x10freeRCL7MIX1";
 // The fourth track needs its own marker. Versions before 0.2 then play the mix
 // instead of refusing the file.
-const APPS_MARKER: &[u8; 16] = b"\x00\x00\x00\x10freeRCL8MIX1";
+pub(super) const APPS_MARKER: &[u8; 16] = b"\x00\x00\x00\x10freeRCL8MIX1";
 
 #[derive(Clone, Copy)]
 struct Atom {

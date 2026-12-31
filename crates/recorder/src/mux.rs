@@ -1,6 +1,7 @@
 //! Package compressed video directly when the encoder honors the keyframe
 //! interval. AAC encoding and any exceptional long-GOP trim run only on save.
 use std::{
+    collections::VecDeque,
     fs,
     io::{BufWriter, Seek, Write},
     path::{Path, PathBuf},
@@ -14,14 +15,33 @@ use mp4::{AacConfig, AvcConfig, Mp4Config, Mp4Sample, Mp4Writer, TrackConfig};
 use reclip_core::{RecordingMix, library::catalog::Recording};
 use reclip_video::nal_units;
 
+pub mod fragments;
+pub mod live;
 mod split;
 use ruaac::{AacEncoder, EncoderOptions};
 
 use crate::replay::{
-    AUDIO_JITTER_FRAMES, AppTrack, Clip, MIC_FRAME, PCM_FRAME, Picture, SAMPLE_RATE, SECOND, Sound,
+    AUDIO_JITTER_FRAMES, AppId, AppTrack, Clip, MIC_FRAME, PCM_FRAME, Picture, SAMPLE_RATE, SECOND,
+    Sound,
 };
 
 const BLOCK: usize = 1024;
+
+/// Where finished samples go: a replay's MP4, or a recording that is running.
+pub trait Samples {
+    fn add(&mut self, track: &TrackConfig) -> Result<()>;
+    fn put(&mut self, track: u32, sample: &Mp4Sample) -> Result<()>;
+}
+
+impl<W: Write + Seek> Samples for Mp4Writer<W> {
+    fn add(&mut self, track: &TrackConfig) -> Result<()> {
+        Ok(self.add_track(track)?)
+    }
+
+    fn put(&mut self, track: u32, sample: &Mp4Sample) -> Result<()> {
+        Ok(self.write_sample(track, sample)?)
+    }
+}
 
 // Recording checks are always excluded from automatic cleanup.
 #[cfg(any(test, windows))]
@@ -118,23 +138,9 @@ pub fn save_recording(
     finish_file(&file, audio)?;
     let recording = Recording::staged(file, &output);
 
-    // Prefixing with a date also avoids reserved DOS names (CON, AUX, etc).
-    let title: String = game
-        .chars()
-        .filter(|c| !c.is_control() && !"<>:\"/\\|?*".contains(*c))
-        .take(64)
-        .collect();
-    let base = format!(
-        "{} {}",
-        when.format("%Y-%m-%d %H-%M-%S"),
-        title.trim_matches([' ', '.'])
-    );
+    let base = clip_name(game, when);
     for index in 0..1000 {
-        let path = folder.join(if index == 0 {
-            format!("{}.mp4", base.trim_end())
-        } else {
-            format!("{} ({index}).mp4", base.trim_end())
-        });
+        let path = folder.join(numbered(&base, index, "mp4"));
         match output.persist_noclobber(&path) {
             Ok(()) => {
                 return Ok(Saved {
@@ -150,6 +156,28 @@ pub fn save_recording(
     bail!("Too many clips with this filename")
 }
 
+/// Prefixing with a date also avoids reserved DOS names (CON, AUX, etc).
+pub fn clip_name(game: &str, when: DateTime<Local>) -> String {
+    let title: String = game
+        .chars()
+        .filter(|c| !c.is_control() && !"<>:\"/\\|?*".contains(*c))
+        .take(64)
+        .collect();
+    let name = format!(
+        "{} {}",
+        when.format("%Y-%m-%d %H-%M-%S"),
+        title.trim_matches([' ', '.'])
+    );
+    name.trim_end().to_owned()
+}
+
+pub fn numbered(base: &str, index: u32, extension: &str) -> String {
+    match index {
+        0 => format!("{base}.{extension}"),
+        _ => format!("{base} ({index}).{extension}"),
+    }
+}
+
 fn finish_file(file: &fs::File, audio: Option<fs::File>) -> Result<()> {
     if let Some(mut audio) = audio {
         split::attach(&mut file.try_clone()?, &mut audio)
@@ -158,7 +186,7 @@ fn finish_file(file: &fs::File, audio: Option<fs::File>) -> Result<()> {
     file.sync_all().context("Could not flush the video to disk")
 }
 
-fn video_track(first: &Picture, clip: &Clip) -> Result<TrackConfig> {
+pub fn video_track(first: &Picture, width: u32, height: u32) -> Result<TrackConfig> {
     ensure!(first.key, "Replay did not start with a keyframe");
     let (sps, pps) = first.parameters();
     ensure!(
@@ -166,8 +194,8 @@ fn video_track(first: &Picture, clip: &Clip) -> Result<TrackConfig> {
         "The encoder did not supply valid H.264 parameters"
     );
     let mut track = TrackConfig::from(AvcConfig {
-        width: clip.width.try_into()?,
-        height: clip.height.try_into()?,
+        width: width.try_into()?,
+        height: height.try_into()?,
         seq_param_set: sps.to_vec(),
         pic_param_set: pps.to_vec(),
     });
@@ -175,7 +203,12 @@ fn video_track(first: &Picture, clip: &Clip) -> Result<TrackConfig> {
     Ok(track)
 }
 
-fn avc_sample(picture: &Picture, time: u64, next: u64, mut bytes: Vec<u8>) -> Result<Mp4Sample> {
+pub fn avc_sample(
+    picture: &Picture,
+    time: u64,
+    next: u64,
+    mut bytes: Vec<u8>,
+) -> Result<Mp4Sample> {
     // MP4 carries length-prefixed AVC samples and stores the parameter sets
     // once in avcC. Keep SEI and all picture slices, including multi-slice IDRs.
     bytes.clear();
@@ -210,7 +243,7 @@ fn avc_sample(picture: &Picture, time: u64, next: u64, mut bytes: Vec<u8>) -> Re
 
 // Use a common timescale for the movie and both tracks. Round absolute offsets,
 // rather than frame durations, so 59.94 fps and dropped frames don't drift.
-fn samples(delta: u64) -> u64 {
+pub fn samples(delta: u64) -> u64 {
     (delta * u64::from(SAMPLE_RATE) + SECOND / 2) / SECOND
 }
 
@@ -239,7 +272,7 @@ fn mux_with_mix(
     );
     let end = samples(span).max(1);
     let mut writer = Mp4Writer::write_start(stream, &mp4_config()?)?;
-    writer.add_track(&video_track(first, clip)?)?;
+    writer.add_track(&video_track(first, clip.width, clip.height)?)?;
     let audio = mix.filter(|mix| {
         (mix.game_level > 0 && !clip.sounds.is_empty())
             || (mix.mic_level > 0 && !clip.mic.is_empty())
@@ -305,13 +338,20 @@ fn split_tracks(clip: &Clip, stream: &mut (impl Write + Seek), mix: RecordingMix
 
 // WASAPI endpoints can start, pause and drift independently. Each cursor maps
 // its own packets onto the same video clock, using just one AAC block of PCM.
-struct Pcm<'a> {
-    playback: CursorPcm<'a>,
-    mic: CursorPcm<'a>,
-    apps: Vec<(CursorPcm<'a>, f32)>,
+struct Pcm {
+    playback: CursorPcm<PCM_FRAME>,
+    mic: CursorPcm<MIC_FRAME>,
+    apps: Vec<AppPcm>,
     filter: MicFilter,
     game_gain: f32,
     mic_gain: f32,
+}
+
+struct AppPcm {
+    /// A finished replay no longer needs to tell its apps apart.
+    id: Option<AppId>,
+    cursor: CursorPcm<PCM_FRAME>,
+    gain: f32,
 }
 
 /// One AAC block from each source. Stereo blocks hold left, then right.
@@ -331,8 +371,8 @@ impl Default for Block {
     }
 }
 
-impl<'a> Pcm<'a> {
-    fn new(clip: &'a Clip, base: u64, opt: RecordingMix) -> Self {
+impl Pcm {
+    fn new(clip: &Clip, base: u64, opt: RecordingMix) -> Self {
         Self {
             playback: CursorPcm::new(&clip.sounds, base),
             mic: CursorPcm::new(&clip.mic, base),
@@ -342,7 +382,11 @@ impl<'a> Pcm<'a> {
                 .filter(|app| audible(app))
                 .map(|app| {
                     let level = app.level.min(RecordingMix::MAX_LEVEL);
-                    (CursorPcm::new(&app.sounds, base), f32::from(level) / 100.)
+                    AppPcm {
+                        id: None,
+                        cursor: CursorPcm::new(&app.sounds, base),
+                        gain: f32::from(level) / 100.,
+                    }
                 })
                 .collect(),
             filter: MicFilter::new(opt.suppression, opt.gate_db),
@@ -362,20 +406,19 @@ impl<'a> Pcm<'a> {
         mono.fill(0.);
         let end = (offset + BLOCK as i64).min(clip_end);
         if self.game_gain != 0. {
-            self.playback
-                .read::<PCM_FRAME>(offset, end, |out, [l, h, r, s]| {
-                    stereo[out] = gain([l, h], self.game_gain);
-                    stereo[BLOCK + out] = gain([r, s], self.game_gain);
-                });
+            self.playback.read(offset, end, |out, [l, h, r, s]| {
+                stereo[out] = gain([l, h], self.game_gain);
+                stereo[BLOCK + out] = gain([r, s], self.game_gain);
+            });
         }
-        for (app, level) in &mut self.apps {
-            app.read::<PCM_FRAME>(offset, end, |out, [l, h, r, s]| {
-                apps[out] = mix(apps[out], gain([l, h], *level));
-                apps[BLOCK + out] = mix(apps[BLOCK + out], gain([r, s], *level));
+        for app in &mut self.apps {
+            app.cursor.read(offset, end, |out, [l, h, r, s]| {
+                apps[out] = mix(apps[out], gain([l, h], app.gain));
+                apps[BLOCK + out] = mix(apps[BLOCK + out], gain([r, s], app.gain));
             });
         }
         if self.mic_gain != 0. && !self.mic.packets.is_empty() {
-            self.mic.read::<MIC_FRAME>(offset, end, |out, bytes| {
+            self.mic.read(offset, end, |out, bytes| {
                 mono[out] = f32::from(i16::from_le_bytes(bytes)) / 32768.;
             });
             let used = &mut mono[..(end - offset) as usize];
@@ -420,28 +463,23 @@ fn mix(playback: f32, voice: f32) -> f32 {
     }
 }
 
-struct CursorPcm<'a> {
-    packets: &'a [Arc<Sound>],
+struct CursorPcm<const FRAME: usize> {
+    packets: VecDeque<Arc<Sound>>,
     base: u64,
     previous_end: Option<i64>,
 }
 
-impl<'a> CursorPcm<'a> {
-    fn new(packets: &'a [Arc<Sound>], base: u64) -> Self {
+impl<const FRAME: usize> CursorPcm<FRAME> {
+    fn new(packets: &[Arc<Sound>], base: u64) -> Self {
         Self {
-            packets,
+            packets: packets.iter().cloned().collect(),
             base,
             previous_end: None,
         }
     }
 
-    fn read<const FRAME: usize>(
-        &mut self,
-        offset: i64,
-        end: i64,
-        mut put: impl FnMut(usize, [u8; FRAME]),
-    ) {
-        while let Some((sound, rest)) = self.packets.split_first() {
+    fn read(&mut self, offset: i64, end: i64, mut put: impl FnMut(usize, [u8; FRAME])) {
+        while let Some(sound) = self.packets.front() {
             let delta = i128::from(sound.pts) - i128::from(self.base);
             let measured = ((delta * i128::from(SAMPLE_RATE)
                 + delta.signum() * i128::from(SECOND / 2))
@@ -465,15 +503,15 @@ impl<'a> CursorPcm<'a> {
                 break;
             }
             self.previous_end = Some(limit.max(self.previous_end.unwrap_or(limit)));
-            self.packets = rest;
+            self.packets.pop_front();
         }
     }
 }
 
 // Encode only on a save. The optional isolated tracks share these PCM
 // blocks and a single pass of the mic filter with the ready-to-play mix.
-struct AudioWriter<'a> {
-    pcm: Pcm<'a>,
+struct AudioWriter {
+    pcm: Pcm,
     main: AacStream,
     isolated: Option<Box<Isolated>>,
     block: Box<Block>,
@@ -489,27 +527,40 @@ struct Isolated {
     apps: Option<AacStream>,
 }
 
-impl<'a> AudioWriter<'a> {
+impl AudioWriter {
     fn new(
-        writer: &mut Mp4Writer<impl Write + Seek>,
-        clip: &'a Clip,
+        writer: &mut impl Samples,
+        clip: &Clip,
         base: u64,
         end: u64,
         mix: RecordingMix,
         split: bool,
     ) -> Result<Self> {
         let pcm = Pcm::new(clip, base, mix);
+        let apps = split && !pcm.apps.is_empty();
+        let has_voice = mix.mic_level != 0 && !clip.mic.is_empty();
+        let first = if split { 1 } else { 2 };
+        Self::open(writer, pcm, end, first, split, apps, has_voice)
+    }
+
+    fn open(
+        writer: &mut impl Samples,
+        pcm: Pcm,
+        end: u64,
+        first: u32,
+        split: bool,
+        apps: bool,
+        has_voice: bool,
+    ) -> Result<Self> {
         let formats = reclip_media::SPLIT_TRACKS;
-        let main = AacStream::add(writer, if split { 1 } else { 2 }, formats[0])?;
+        let main = AacStream::add(writer, first, formats[0])?;
         let isolated = if split {
             Some(Box::new(Isolated {
-                game: AacStream::add(writer, 2, formats[1])?,
-                mic: AacStream::add(writer, 3, formats[2])?,
-                apps: if pcm.apps.is_empty() {
-                    None
-                } else {
-                    Some(AacStream::add(writer, 4, formats[3])?)
-                },
+                game: AacStream::add(writer, first + 1, formats[1])?,
+                mic: AacStream::add(writer, first + 2, formats[2])?,
+                apps: apps
+                    .then(|| AacStream::add(writer, first + 3, formats[3]))
+                    .transpose()?,
             }))
         } else {
             None
@@ -520,32 +571,33 @@ impl<'a> AudioWriter<'a> {
             pcm,
             block: Box::default(),
             end,
-            has_voice: mix.mic_level != 0 && !clip.mic.is_empty(),
+            has_voice,
         })
     }
 
-    fn write_until(&mut self, writer: &mut Mp4Writer<impl Write + Seek>, until: u64) -> Result<()> {
-        while self.main.time < until {
-            let offset = self.main.encoder.samples_in();
-            if offset >= self.end {
-                break;
+    fn write_block(&mut self, writer: &mut impl Samples) -> Result<()> {
+        let offset = self.main.encoder.samples_in();
+        let block = &mut *self.block;
+        self.pcm.read(offset as i64, self.end as i64, block);
+        if let Some(stems) = self.isolated.as_mut() {
+            stems.game.encode(&block.game, writer, self.end)?;
+            stems.mic.encode(&block.mic, writer, self.end)?;
+            if let Some(apps) = &mut stems.apps {
+                apps.encode(&block.apps, writer, self.end)?;
             }
-            let block = &mut *self.block;
-            self.pcm.read(offset as i64, self.end as i64, block);
-            if let Some(stems) = self.isolated.as_mut() {
-                stems.game.encode(&block.game, writer, self.end)?;
-                stems.mic.encode(&block.mic, writer, self.end)?;
-                if let Some(apps) = &mut stems.apps {
-                    apps.encode(&block.apps, writer, self.end)?;
-                }
-            }
-            if !self.pcm.apps.is_empty() {
-                add_apps(&mut block.game, &block.apps);
-            }
-            if self.has_voice {
-                add_voice(&mut block.game, &block.mic);
-            }
-            self.main.encode(&block.game, writer, self.end)?;
+        }
+        if !self.pcm.apps.is_empty() {
+            add_apps(&mut block.game, &block.apps);
+        }
+        if self.has_voice {
+            add_voice(&mut block.game, &block.mic);
+        }
+        self.main.encode(&block.game, writer, self.end)
+    }
+
+    fn write_until(&mut self, writer: &mut impl Samples, until: u64) -> Result<()> {
+        while self.main.time < until && self.main.encoder.samples_in() < self.end {
+            self.write_block(writer)?;
         }
         if until == self.end {
             self.main.finish(writer, self.end)?;
@@ -569,11 +621,7 @@ struct AacStream {
 }
 
 impl AacStream {
-    fn add(
-        writer: &mut Mp4Writer<impl Write + Seek>,
-        id: u32,
-        (channels, bitrate): (u32, u32),
-    ) -> Result<Self> {
+    fn add(writer: &mut impl Samples, id: u32, (channels, bitrate): (u32, u32)) -> Result<Self> {
         const { assert!(ruaac::ENCODER_DELAY == BLOCK) }
         let mono = channels == 1;
         let mut config = TrackConfig::from(AacConfig {
@@ -586,7 +634,7 @@ impl AacStream {
             ..Default::default()
         });
         config.timescale = SAMPLE_RATE;
-        writer.add_track(&config)?;
+        writer.add(&config)?;
         Ok(Self {
             track: id,
             time: 0,
@@ -597,19 +645,14 @@ impl AacStream {
         })
     }
 
-    fn encode(
-        &mut self,
-        pcm: &[f32],
-        writer: &mut Mp4Writer<impl Write + Seek>,
-        end: u64,
-    ) -> Result<()> {
+    fn encode(&mut self, pcm: &[f32], writer: &mut impl Samples, end: u64) -> Result<()> {
         if self.encoder.encode(pcm, &mut self.bytes)? {
             self.packet(writer, end)?;
         }
         Ok(())
     }
 
-    fn finish(&mut self, writer: &mut Mp4Writer<impl Write + Seek>, end: u64) -> Result<()> {
+    fn finish(&mut self, writer: &mut impl Samples, end: u64) -> Result<()> {
         while self.encoder.finish(&mut self.bytes)? {
             self.packet(writer, end)?;
         }
@@ -617,7 +660,7 @@ impl AacStream {
         Ok(())
     }
 
-    fn packet(&mut self, writer: &mut Mp4Writer<impl Write + Seek>, end: u64) -> Result<()> {
+    fn packet(&mut self, writer: &mut impl Samples, end: u64) -> Result<()> {
         // The first access unit is priming even when it comes from finish().
         if self.encoder.access_units() == 1 || self.time >= end {
             return Ok(());
@@ -629,7 +672,7 @@ impl AacStream {
             is_sync: true,
             bytes: std::mem::take(&mut self.bytes).into(),
         };
-        writer.write_sample(self.track, &sample)?;
+        writer.put(self.track, &sample)?;
         self.time += u64::from(sample.duration);
         self.bytes = sample.bytes.into();
         Ok(())

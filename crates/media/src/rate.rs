@@ -8,9 +8,10 @@ use anyhow::{Context, Result, ensure};
 
 use super::split::{children, one, prefix};
 
-/// Two hours at 120 fps. A longer table keeps the average.
-const MAX_FRAMES: u64 = 1 << 20;
-const MAX_RUNS: u32 = 1 << 18;
+/// About nine hours at 60 fps with uneven frame times. A longer table keeps
+/// the average.
+const MAX_FRAMES: u64 = 1 << 22;
+const MAX_RUNS: u32 = 1 << 21;
 const COMMON: [u32; 11] = [24, 25, 30, 48, 50, 60, 75, 90, 100, 120, 144];
 
 /// None for a steady clip, whose average is already right.

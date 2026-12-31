@@ -154,7 +154,16 @@ fn chosen_apps_are_the_only_other_sound() {
     let pid = window.pid;
     let (tx, rx) = mpsc::channel();
     let border = CaptureBorder::default();
-    let mut session = Session::start(1, window, &settings, border, tx.clone()).unwrap();
+    let mut session = Session::start(
+        1,
+        window,
+        &settings,
+        border,
+        Default::default(),
+        None,
+        tx.clone(),
+    )
+    .unwrap();
     let plan = || crate::apps::plan(&platform::processes().unwrap(), &settings, pid);
     let wait = |session: &mut Session, ready: &dyn Fn(&Session) -> bool| {
         let start = Instant::now();

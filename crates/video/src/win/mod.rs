@@ -21,13 +21,14 @@ use windows::Win32::{
     Media::MediaFoundation::{MF_VERSION, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup},
     System::{
         Com::CoIncrementMTAUsage,
+        Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
         WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
     },
 };
 
 use crate::{
     BorderAccess, CaptureBorder, EncoderSettings, Event, Target,
-    timing::{Format, Resize, Size},
+    timing::{Format, Resize, Size, qpc_ticks},
 };
 use capture::Capture;
 use encoder::Encoder;
@@ -47,6 +48,17 @@ fn keep_apartment() -> Result<()> {
 /// Balance every successful initialization on the same worker thread. Declared
 /// before the capture resources so their COM references are released first.
 struct Runtime;
+
+pub(super) fn now() -> u64 {
+    let (mut counter, mut frequency) = (0, 0);
+    // SAFETY: both only write to the integers passed in. They cannot fail on
+    // any Windows version that Reclip supports.
+    unsafe {
+        let _ = QueryPerformanceFrequency(&mut frequency);
+        let _ = QueryPerformanceCounter(&mut counter);
+    }
+    qpc_ticks(counter as u64, frequency as u64)
+}
 
 impl Runtime {
     fn enter() -> Result<Self> {
@@ -131,6 +143,7 @@ pub(super) fn run(
     settings: EncoderSettings,
     stop: Arc<AtomicBool>,
     border: CaptureBorder,
+    steady: Arc<AtomicBool>,
     mut emit: impl FnMut(Event),
 ) -> Result<()> {
     // Auto-detection can find an already minimized game at app startup.
@@ -195,6 +208,7 @@ pub(super) fn run(
             let size = capture.size();
             if waiting.is_none()
                 && !target.minimized()
+                && !steady.load(Ordering::Acquire)
                 && resize.settled(size, chosen, wanted(size), Instant::now())
             {
                 // The capture stays open. Close the old encoder first, since
@@ -282,9 +296,17 @@ mod tests {
         let stopped = stop.clone();
         let (tx, rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            run(target, settings, stopped, CaptureBorder::default(), |e| {
-                let _ = tx.send((Instant::now(), e));
-            })
+            let steady = Arc::default();
+            run(
+                target,
+                settings,
+                stopped,
+                CaptureBorder::default(),
+                steady,
+                |e| {
+                    let _ = tx.send((Instant::now(), e));
+                },
+            )
         });
         let start = Instant::now();
         // Maximize, then change the size a little, as hiding a title bar does.

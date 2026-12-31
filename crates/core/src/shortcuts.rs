@@ -32,6 +32,53 @@ impl Default for Shortcut {
     }
 }
 
+/// What a global shortcut does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Save the most recent seconds, or the whole replay. During a full
+    /// recording the same press adds a bookmark.
+    Save(Option<u32>),
+    /// Start or stop a full recording.
+    Record,
+}
+
+impl Action {
+    pub fn command(self) -> crate::Command {
+        match self {
+            Self::Save(seconds) => crate::Command::Save(seconds),
+            Self::Record => crate::Command::ToggleRecording,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bind {
+    pub trigger: Trigger,
+    pub action: Action,
+}
+
+impl crate::Settings {
+    /// Every shortcut to hold while there is something to record. A trigger
+    /// works once, and saving a replay comes first.
+    pub fn binds(&self) -> Vec<Bind> {
+        let saves = self.shortcuts.iter().map(|s| Bind {
+            trigger: s.trigger,
+            action: Action::Save(s.seconds),
+        });
+        let record = self.record_key.map(|trigger| Bind {
+            trigger,
+            action: Action::Record,
+        });
+        let mut binds: Vec<Bind> = Vec::new();
+        for bind in saves.chain(record) {
+            if binds.iter().all(|known| known.trigger != bind.trigger) {
+                binds.push(bind);
+            }
+        }
+        binds
+    }
+}
+
 /// Drop repeated triggers and keep lengths within the replay's own limits.
 pub fn valid_shortcuts(list: &[Shortcut]) -> Vec<Shortcut> {
     let mut valid: Vec<Shortcut> = Vec::new();
@@ -213,6 +260,16 @@ impl Trigger {
         Modifiers {
             ctrl: false,
             alt: false,
+            shift: false,
+        },
+    );
+
+    /// Starts and stops a full recording unless the user picks another key.
+    pub const ALT_F8: Self = Self::Key(
+        Key(0x77),
+        Modifiers {
+            ctrl: false,
+            alt: true,
             shift: false,
         },
     );

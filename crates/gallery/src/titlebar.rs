@@ -7,7 +7,12 @@ use gpui::{
 };
 use reclip_core::{Audio, Command, MicStatus, State};
 
-use crate::{Gallery, Panel, collection::caption, theme::*};
+use crate::{
+    Gallery, Panel,
+    collection::caption,
+    theme::*,
+    timeline::{clock, file_size},
+};
 
 pub const HEIGHT: f32 = 42.;
 pub const CUSTOM: bool = cfg!(windows);
@@ -176,6 +181,63 @@ impl Gallery {
             })
     }
 
+    /// Starts a full recording, or shows its length and stops it.
+    fn record_button(&self, wide: bool, cx: &mut Context<Self>) -> Button {
+        let snapshot = &self.snapshot;
+        let recording = snapshot.recording.as_ref().filter(|_| self.connected);
+        let ready = recording.is_some() || (self.connected && snapshot.can_record());
+        let key = snapshot
+            .record_key()
+            .map(|key| format!(" ({key})"))
+            .unwrap_or_default();
+        let (label, tip) = match recording {
+            Some(now) => (
+                "Stop recording",
+                format!(
+                    "Stop and save the recording{key}. {} so far, {}.",
+                    file_size(now.bytes),
+                    match now.bookmarks {
+                        0 => "no bookmarks".into(),
+                        1 => "1 bookmark".into(),
+                        n => format!("{n} bookmarks"),
+                    }
+                ),
+            ),
+            None if ready => (
+                "Start recording",
+                format!("Record everything until you stop{key}. The replay pauses meanwhile."),
+            ),
+            None => ("Start recording", "Open a game to record it.".into()),
+        };
+        let glyph = if recording.is_some() {
+            Icon::Stop
+        } else {
+            Icon::Record
+        };
+        action("record", label, false)
+            .gap(px(7.))
+            .h(px(29.))
+            .px(px(9.))
+            .mr(px(7.))
+            .child(icon(glyph, 14.).text_color(rgb(RECORDING)))
+            .when_some(recording, |b, now| {
+                b.child(figures(clock(u64::from(now.seconds) * 1000)))
+            })
+            .when(recording.is_none() && wide, |b| b.child("Record"))
+            .tooltip(hint(tip))
+            .when(!ready, |b| {
+                b.opacity(0.54).tab_stop(false).cursor(CursorStyle::Arrow)
+            })
+            .when(ready, |b| {
+                b.on_click(cx.listener(|app, event: &gpui::ClickEvent, _, cx| {
+                    // A double click must not start and stop at once.
+                    if event.click_count() == 1 {
+                        app.send(Command::ToggleRecording, cx);
+                    }
+                }))
+            })
+    }
+
     fn toolbar(&self, sidebar: f32, width: f32, cx: &mut Context<Self>) -> Div {
         let (color, status) = self.status();
         let wide = width >= 948.;
@@ -184,8 +246,14 @@ impl Gallery {
         let editor = self.editor.as_ref().filter(|_| !settings);
         let clip = editor.map(|e| &e.clip);
         let video = editor.and_then(|e| e.info.as_ref());
-        let ready = self.can_save();
-        let (save_label, save_hint) = if self.snapshot.save_queued {
+        let recording = self.connected && self.snapshot.recording.is_some();
+        let ready = recording || self.can_save();
+        let (save_label, save_hint) = if recording {
+            (
+                "Bookmark",
+                "Mark this moment to find it later in the editor.".to_owned(),
+            )
+        } else if self.snapshot.save_queued {
             (
                 "Saving 2…",
                 "Both replays are saving. Wait for one to finish.".to_owned(),
@@ -301,49 +369,56 @@ impl Gallery {
                                 .child(self.rename_button(clip, false, cx)),
                         )
                     })
-                    .when(wide && width - sidebar >= 856., |r| {
-                        r.when_some(video, |r, v| {
-                            r.child(
-                                muted(format!(
-                                    "{} × {}   ·   {:.0} fps{}",
-                                    v.width,
-                                    v.height,
-                                    v.fps,
-                                    if v.has_audio() { "" } else { "   ·   Silent" }
-                                ))
-                                .text_size(px(12.))
-                                .flex_shrink_0()
-                                .whitespace_nowrap(),
-                            )
+                    .when(
+                        wide && width - sidebar >= if recording { 960. } else { 880. },
+                        |r| {
+                            r.when_some(video, |r, v| {
+                                r.child(
+                                    muted(format!(
+                                        "{} × {}   ·   {:.0} fps{}",
+                                        v.width,
+                                        v.height,
+                                        v.fps,
+                                        if v.has_audio() { "" } else { "   ·   Silent" }
+                                    ))
+                                    .text_size(px(12.))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap(),
+                                )
+                            })
+                        },
+                    ),
+            )
+            // The stop button says enough beside a clip in a small window.
+            .when(clip.is_none() || width >= 904. || !recording, |r| {
+                r.child(
+                    control("status", status.clone())
+                        .h(px(32.))
+                        .px(px(9.))
+                        .mr(px(2.))
+                        .max_w(px(if width - sidebar >= 920. { 200. } else { 154. }))
+                        .text_color(rgb(MUTED))
+                        .font_features(even_digits())
+                        .hover(|s| s.bg(rgb(HOVER)))
+                        .tooltip(hint(format!("{status} · Recording settings")))
+                        .child(dot(color))
+                        .when(clip.is_none() || width >= 904., |b| {
+                            b.child(div().min_w(px(0.)).truncate().child(status))
                         })
-                    }),
-            )
-            .child(
-                control("status", status.clone())
-                    .h(px(32.))
-                    .px(px(9.))
-                    .mr(px(2.))
-                    .max_w(px(if width - sidebar >= 920. { 200. } else { 154. }))
-                    .text_color(rgb(MUTED))
-                    .font_features(even_digits())
-                    .hover(|s| s.bg(rgb(HOVER)))
-                    .tooltip(hint(format!("{status} · Recording settings")))
-                    .child(dot(color))
-                    .when(clip.is_none() || width >= 904., |b| {
-                        b.child(div().min_w(px(0.)).truncate().child(status))
-                    })
-                    .on_click(cx.listener(|app, _, w, cx| {
-                        let panel = if matches!(app.snapshot.state, State::Idle)
-                            && !app.detecting_games()
-                        {
-                            Panel::Windows
-                        } else {
-                            Panel::Recorder
-                        };
-                        app.change_panel(Some(panel), w, cx)
-                    })),
-            )
+                        .on_click(cx.listener(|app, _, w, cx| {
+                            let panel = if matches!(app.snapshot.state, State::Idle)
+                                && !app.detecting_games()
+                            {
+                                Panel::Windows
+                            } else {
+                                Panel::Recorder
+                            };
+                            app.change_panel(Some(panel), w, cx)
+                        })),
+                )
+            })
             .child(self.mic_button(cx))
+            .child(self.record_button(width - sidebar >= 920., cx))
             .child(
                 action("save", save_label, ready && editor.is_none())
                     .gap(px(8.))
@@ -354,7 +429,13 @@ impl Gallery {
                     })
                     .when(ready, |b| {
                         b.on_click(cx.listener(|app, event: &gpui::ClickEvent, _, cx| {
-                            if event.click_count() == 1 && app.can_save() {
+                            if event.click_count() != 1 {
+                                return;
+                            }
+                            // The button says Bookmark only while recording.
+                            if app.snapshot.recording.is_some() {
+                                app.send(Command::Bookmark, cx);
+                            } else if app.can_save() {
                                 app.send(Command::Save(None), cx);
                             }
                         }))

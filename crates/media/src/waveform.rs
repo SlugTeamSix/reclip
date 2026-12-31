@@ -11,13 +11,21 @@ use super::{Info, TrackMix, backend::AudioReader, marked_split};
 
 /// One byte per interval, evenly spread over the *video* duration.
 pub const WAVEFORM_BINS: usize = 4096;
+/// Long recordings get more, so there is something to see after zooming in.
+const MAX_BINS: u64 = 16 * WAVEFORM_BINS as u64;
+/// Half a day. More than any drive is likely to hold.
+const MAX_DURATION_MS: u64 = 12 * 3_600_000;
+
+fn bins(duration_ms: u64) -> usize {
+    (duration_ms / 50).clamp(WAVEFORM_BINS as u64, MAX_BINS) as usize
+}
 
 /// Decode peaks over the whole clip at the selected Reclip balance. Other
 /// multi-track files use the first audio stream, matching rendered exports.
 /// Preview volume, mute and trim handles do not affect the stored peaks.
 ///
 /// Run on a worker. No track, cancellation and timeouts return None. Decoded
-/// silence produces zeros. Clips over an hour are outside the analysis budget.
+/// silence produces zeros.
 pub fn waveform(
     path: &Path,
     info: &Info,
@@ -30,7 +38,7 @@ pub fn waveform(
     // Bound work even if a damaged file never reports end-of-stream. A
     // waveform failure must not interfere with editing or playing the clip.
     ensure!(
-        (1..=3_600_000).contains(&info.duration_ms),
+        (1..=MAX_DURATION_MS).contains(&info.duration_ms),
         "Unsupported waveform duration"
     );
     // Let a long local clip keep making progress on a slow decoder. A
@@ -48,7 +56,7 @@ pub fn waveform(
             "The separate tracks changed"
         );
     }
-    let mut peaks = vec![0; WAVEFORM_BINS];
+    let mut peaks = vec![0; bins(info.duration_ms)];
     // The recorded mix includes the limiter. Never infer it by adding two
     // envelopes, or substitute it when the user has removed their mic.
     let selected: Vec<_> = match balance {

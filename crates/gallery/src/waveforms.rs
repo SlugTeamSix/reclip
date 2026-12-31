@@ -14,9 +14,9 @@ use gpui::{Bounds, Context, Div, canvas, div, fill, point, prelude::*, px, rgb, 
 use reclip_core::library::Clip;
 use reclip_media::{Info, TrackMix, waveform};
 
-use crate::{Gallery, editor::Editor, theme::*};
+use crate::{Gallery, editor::Editor, theme::*, timeline::View};
 
-// At 4096 peak bytes per entry this retains at most 96 KiB of audio data.
+// Up to 4 KiB of peaks for a replay and 64 KiB for a long recording.
 const LIMIT: usize = 24;
 type Peaks = Arc<[u8]>;
 
@@ -154,7 +154,7 @@ impl Waveforms {
         .detach();
     }
 
-    pub fn lane(&self, height: f32) -> Div {
+    pub fn lane(&self, height: f32, view: View, duration: u64) -> Div {
         let current = self
             .wanted
             .as_ref()
@@ -176,6 +176,7 @@ impl Waveforms {
                 move |bounds, _, window, _| {
                     let width = f32::from(bounds.size.width);
                     let height = f32::from(bounds.size.height);
+                    let peaks = shown(&peaks, view, duration);
                     let bars = ((width / 3.).floor() as usize).clamp(1, peaks.len().max(1));
                     let pitch = width / bars as f32;
                     let center = (height * 0.5).floor();
@@ -188,7 +189,7 @@ impl Waveforms {
                         rgb(0x777777),
                     ));
                     for i in 0..bars {
-                        let peak = column_peak(&peaks, i, bars);
+                        let peak = column_peak(peaks, i, bars);
                         if peak == 0 {
                             continue;
                         }
@@ -210,6 +211,13 @@ impl Waveforms {
             .size_full(),
         )
     }
+}
+
+/// The peaks inside the visible part of the timeline.
+fn shown(peaks: &[u8], view: View, duration: u64) -> &[u8] {
+    let index = |ms: u64| (ms as u128 * peaks.len() as u128 / u128::from(duration.max(1))) as usize;
+    let end = index(view.to).clamp(1.min(peaks.len()), peaks.len());
+    &peaks[index(view.from).min(end.saturating_sub(1))..end]
 }
 
 // Preserve short transients even when the entire replay fits in a narrow
@@ -304,6 +312,18 @@ mod tests {
         replaced.bytes += 1;
         waves.retain_clips(&[replaced]);
         assert!(waves.recent.is_empty());
+    }
+
+    #[test]
+    fn a_closer_view_reads_only_its_own_peaks() {
+        let peaks: Vec<u8> = (0..100).collect();
+        let view = |from, to| View { from, to };
+        assert_eq!(shown(&peaks, view(0, 1000), 1000), peaks);
+        assert_eq!(shown(&peaks, view(200, 400), 1000), &peaks[20..40]);
+        assert_eq!(shown(&peaks, view(995, 1000), 1000), [99]);
+        assert_eq!(shown(&peaks, view(501, 502), 1000), [49]);
+        assert_eq!(shown(&peaks, view(0, 0), 0), [0]);
+        assert!(shown(&[], view(0, 1000), 1000).is_empty());
     }
 
     #[test]

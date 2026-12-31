@@ -24,6 +24,16 @@ impl Gallery {
         if !self.connected {
             return (MUTED, "Connecting…".into());
         }
+        if let Some(recording) = &snapshot.recording {
+            // The timer is on the stop button.
+            return match &snapshot.state {
+                State::Recording { game, .. } if !recording.waiting => {
+                    (RECORDING, format!("Recording  ·  {game}"))
+                }
+                State::Suspended { game } => (ALERT, format!("Game minimized · {game}")),
+                _ => (ALERT, "Recording on hold".into()),
+            };
+        }
         match &snapshot.state {
             State::Paused if snapshot.manual => (ALERT, "Window paused".into()),
             State::Paused => (ALERT, "Paused".into()),
@@ -197,11 +207,19 @@ impl Gallery {
                 .into(),
                 "Resume recording",
             )
-        } else if let State::Suspended { game } = &self.snapshot.state {
+        } else if let State::Suspended { game } = &self.snapshot.state
+            && self.snapshot.recording.is_none()
+        {
             (
                 "Game minimized",
                 format!("Restore {game} to resume buffering."),
                 "Choose a window",
+            )
+        } else if self.snapshot.recording.is_some() {
+            (
+                "Recording",
+                "The video appears here once you stop.".into(),
+                "Stop recording",
             )
         } else if self.can_save() {
             (
@@ -273,6 +291,10 @@ impl Gallery {
                                         }
                                         if app.library_error.is_some() {
                                             app.pick_path(crate::panels::Pick::Folder, cx);
+                                        } else if app.snapshot.recording.is_some()
+                                            && !matches!(app.snapshot.state, State::Error { .. })
+                                        {
+                                            app.send(Command::ToggleRecording, cx);
                                         } else if app.can_save() {
                                             app.send(Command::Save(None), cx);
                                         } else if matches!(app.snapshot.state, State::Paused) {
@@ -331,7 +353,7 @@ impl Gallery {
                 let panel = if app.library_error.is_some() {
                     Panel::Storage
                 } else if app.snapshot.shortcut_conflict() {
-                    Panel::Shortcuts
+                    Panel::Keybinds
                 } else {
                     Panel::Recorder
                 };
@@ -612,9 +634,18 @@ impl Gallery {
                         self.ask_rename(clip, window, cx)
                     }
                 }
-                "f1" => self.change_panel(Some(Panel::Shortcuts), window, cx),
+                "f1" => self.change_panel(Some(Panel::Keybinds), window, cx),
                 "f5" => self.refresh_clips(cx),
                 "space" if self.editor.is_some() => self.edit(Edit::Play, cx),
+                "b" if self.editor.is_some() => self.edit(
+                    Edit::Bookmark {
+                        forward: !mods.shift,
+                    },
+                    cx,
+                ),
+                "=" | "+" => self.zoom_timeline(1.6, None, cx),
+                "-" => self.zoom_timeline(1. / 1.6, None, cx),
+                "0" => self.whole_timeline(cx),
                 "i" => self.edit(Edit::Mark(Marker::In), cx),
                 "o" => self.edit(Edit::Mark(Marker::Out), cx),
                 "home" => self.edit(Edit::Start, cx),

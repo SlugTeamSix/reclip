@@ -1,4 +1,4 @@
-"""Regenerate the save overlay font from the pinned Inter variable font."""
+"""Regenerate the overlay font from the pinned Inter variable font."""
 
 from hashlib import sha256
 from pathlib import Path
@@ -20,7 +20,8 @@ options.drop_tables += ["GPOS", "GDEF", "GSUB", "STAT"]
 options.name_IDs = ["*"]
 options.name_languages = [0x409]
 glyphs = subset.Subsetter(options=options)
-glyphs.populate(text="Clip saved Reclip · 0123456789.<s")
+# A notice can name any key.
+glyphs.populate(unicodes=[*range(0x20, 0x7F), ord("·")])
 glyphs.subset(font)
 
 # Use a private face name while retaining upstream authorship and license.
@@ -32,7 +33,7 @@ for key, value in {
     3: "Reclip Overlay 1.0",
     4: "Reclip Overlay",
     6: "ReclipOverlay",
-    10: "Subset of Inter for the Reclip save confirmation.",
+    10: "Subset of Inter for the Reclip notices over a game.",
     13: Path(__file__).with_name("OFL.txt").read_text(encoding="utf-8"),
 }.items():
     names.setName(value, key, 3, 1, 0x409)

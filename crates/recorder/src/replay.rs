@@ -6,6 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::recording::{Message, Tap};
 use reclip_core::{MAX_SECONDS, MIN_SECONDS};
 pub use reclip_core::{MIC_FRAME, PCM_FRAME, SAMPLE_RATE};
 
@@ -43,7 +44,7 @@ impl Picture {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Sound {
     pub pts: u64,
     pub pcm: Vec<u8>,
@@ -170,6 +171,8 @@ pub struct Replay {
     // new keyframe, then waits here for its owner to free it off this thread.
     kept: Option<Box<Replay>>,
     replaced: Option<Box<Replay>>,
+    /// During a full recording every packet goes there instead.
+    tap: Option<Tap>,
 }
 
 impl Replay {
@@ -201,7 +204,49 @@ impl Replay {
             shared: Vec::new(),
             kept: None,
             replaced: None,
+            tap: None,
         }
+    }
+
+    /// Hand everything to a recording from now on, beginning with the latest
+    /// keyframe, so that it starts right away. Returns the earlier footage for
+    /// its owner to free.
+    pub fn record(&mut self, tap: Tap) -> Self {
+        let fresh = Self {
+            width: self.width,
+            height: self.height,
+            shared: self.shared.clone(),
+            received: self.received,
+            ..Self::empty(self.span, self.video_limit)
+        };
+        let old = std::mem::replace(self, fresh);
+        if self.width > 0 {
+            tap.send(Message::Start(self.width, self.height));
+        }
+        if let Some(group) = old.groups.back() {
+            for picture in &group.pictures {
+                tap.send(Message::Picture(picture.clone()));
+            }
+            let (from, to) = (group.start, u64::MAX);
+            for sound in old.playback.snapshot(from, to) {
+                tap.send(Message::Game(Sound::clone(&sound)));
+            }
+            for sound in old.mic.snapshot(from, to) {
+                tap.send(Message::Mic(Sound::clone(&sound)));
+            }
+            for app in &old.apps {
+                for sound in app.buffer.snapshot(from, to) {
+                    tap.send(Message::App(app.id.clone(), Sound::clone(&sound)));
+                }
+            }
+        }
+        self.tap = Some(tap);
+        old
+    }
+
+    /// Collect a replay again, from the next keyframe.
+    pub fn stop_recording(&mut self) {
+        self.tap = None;
     }
 
     pub fn resize(&mut self, seconds: u32) {
@@ -222,6 +267,10 @@ impl Replay {
         };
         let mut old = std::mem::replace(self, fresh);
         self.shared.clone_from(&old.shared);
+        self.tap = old.tap.take();
+        if let Some(tap) = &self.tap {
+            tap.send(Message::Start(width, height));
+        }
         self.replaced = old.replaced.take();
         self.kept = if old.groups.is_empty() {
             old.kept.take()
@@ -235,6 +284,9 @@ impl Replay {
     pub fn detach(&mut self) -> Option<Self> {
         let mut old = std::mem::replace(self, Self::empty(self.span, self.video_limit));
         old.replaced = None;
+        if let Some(tap) = old.tap.take() {
+            tap.send(Message::Break);
+        }
         if old.groups.is_empty() {
             old.kept.take().map(|kept| *kept)
         } else {
@@ -243,6 +295,13 @@ impl Replay {
     }
 
     pub fn push_picture(&mut self, picture: Picture) {
+        if let Some(tap) = &self.tap {
+            if self.width > 0 && self.height > 0 {
+                self.received = Some(Instant::now());
+                tap.send(Message::Picture(Arc::new(picture)));
+            }
+            return;
+        }
         let stale = self.stale();
         if self.width == 0
             || self.height == 0
@@ -291,6 +350,9 @@ impl Replay {
     }
 
     pub fn push_sound(&mut self, sound: Sound) {
+        if let Some(tap) = &self.tap {
+            return tap.send(Message::Game(sound));
+        }
         if !self.stale() {
             self.playback.push(sound);
             self.prune_audio();
@@ -298,6 +360,9 @@ impl Replay {
     }
 
     pub fn push_mic(&mut self, sound: Sound) {
+        if let Some(tap) = &self.tap {
+            return tap.send(Message::Mic(sound));
+        }
         if !self.stale() {
             self.mic.push(sound);
             self.prune_audio();
@@ -305,6 +370,9 @@ impl Replay {
     }
 
     pub fn push_app(&mut self, id: &AppId, sound: Sound) {
+        if let Some(tap) = &self.tap {
+            return tap.send(Message::App(id.clone(), sound));
+        }
         if self.stale() {
             return;
         }
@@ -335,6 +403,11 @@ impl Replay {
                 .iter()
                 .any(|(at, name)| *at == pid && same(name))
         };
+        if let Some(tap) = &self.tap {
+            let shared = self.shared.iter().filter(|(_, name)| same(name));
+            let pids = shared.map(|(pid, _)| *pid).collect();
+            tap.send(Message::ClearApp(exe.to_owned(), pids));
+        }
         self.apps.retain(|a| !same(&a.id.exe) && !shared(a.id.pid));
         if let Some(kept) = &mut self.kept {
             kept.clear_app(exe);
@@ -358,6 +431,9 @@ impl Replay {
         if let Some(kept) = &mut self.kept {
             kept.trim_app(id, recent);
         }
+        if let Some(tap) = &self.tap {
+            tap.send(Message::TrimApp(id.clone(), recent));
+        }
         let recent = (recent.as_nanos() / 100) as u64;
         let Some(app) = self.apps.iter_mut().find(|a| a.id == *id) else {
             return;
@@ -373,6 +449,9 @@ impl Replay {
 
     pub fn clear_mic(&mut self) {
         self.mic = AudioBuffer::default();
+        if let Some(tap) = &self.tap {
+            tap.send(Message::ClearMic);
+        }
         if let Some(kept) = &mut self.kept {
             kept.clear_mic();
         }
