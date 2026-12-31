@@ -1,9 +1,18 @@
 //! Windows favors the active window on a busy GPU. A game that uses all of it
 //! can hold the recorder's small copy and scale jobs back for seconds. Only
 //! realtime priority gets past that. NVIDIA's encoder has frozen in realtime
-//! with nearly full video memory, so use it only when needed and with room.
+//! with nearly full video memory, so use it only when needed, with room and
+//! for a limited time. If the encoder fails in realtime, stay out of it for
+//! the rest of that game.
 
-use std::time::Duration;
+use std::{
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        mpsc::{self, RecvTimeoutError},
+    },
+    thread,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Result, ensure};
 use windows::{
@@ -21,26 +30,42 @@ use crate::{Event, GpuPriority};
 const INTEL: u32 = 0x8086;
 /// Several frames at any supported rate. An idle GPU needs under 10 ms.
 const HELD_BACK: Duration = Duration::from_millis(100);
-/// Leave realtime below the first and return to it above the second.
-const LOW_MEMORY: u64 = 512 << 20;
-const ENOUGH_MEMORY: u64 = 1024 << 20;
+/// Opening an encoder takes about 100 ms on an idle GPU.
+const SLOW_SETUP: Duration = Duration::from_millis(400);
+/// Percent of video memory in use. Freezes were reported around 90. Realtime
+/// starts up to the first and ends above the second.
+const ENOUGH_ROOM: u64 = 80;
+const NEARLY_FULL: u64 = 85;
+/// Each return to high can cost a few frames if the game still uses the whole
+/// GPU, so the time in realtime doubles from the first to the second.
+const FIRST_STAY: Duration = Duration::from_secs(60);
+const LONGEST_STAY: Duration = Duration::from_secs(16 * 60);
 
-fn next(level: GpuPriority, waited: Duration, free: impl FnOnce() -> Option<u64>) -> GpuPriority {
+/// The game whose recording failed in realtime. A retry starts a new capture.
+static FAILED_GAME: AtomicU32 = AtomicU32::new(0);
+
+/// `over` means that realtime has lasted long enough. `used` is in percent.
+fn next(
+    level: GpuPriority,
+    waited: Duration,
+    over: bool,
+    used: impl Fn() -> Option<u64>,
+) -> GpuPriority {
     match level {
-        GpuPriority::High if waited >= HELD_BACK => {
-            if free().is_some_and(|free| free >= ENOUGH_MEMORY) {
-                GpuPriority::Realtime
-            } else {
-                GpuPriority::High
-            }
+        GpuPriority::High
+            if waited >= HELD_BACK && used().is_some_and(|used| used <= ENOUGH_ROOM) =>
+        {
+            GpuPriority::Realtime
         }
-        GpuPriority::Realtime if free().is_none_or(|free| free < LOW_MEMORY) => GpuPriority::High,
+        GpuPriority::Realtime if over || used().is_none_or(|used| used > NEARLY_FULL) => {
+            GpuPriority::High
+        }
         level => level,
     }
 }
 
-/// Unused video memory across all programs. DXGI only knows our own budget.
-fn free_memory(adapter: LUID, total: u64) -> Option<u64> {
+/// Percent of video memory used by all programs. DXGI only knows our own.
+fn used_memory(adapter: LUID, total: u64) -> Option<u64> {
     let query = |kind, segment| {
         let mut query = D3DKMT_QUERYSTATISTICS {
             Type: kind,
@@ -65,7 +90,7 @@ fn free_memory(adapter: LUID, total: u64) -> Option<u64> {
                 used += info.BytesResident;
             }
         }
-        Some(total.saturating_sub(used))
+        (used * 100).checked_div(total)
     }
 }
 
@@ -80,58 +105,103 @@ fn set(level: GpuPriority) -> Result<()> {
     Ok(())
 }
 
+/// Whether an encoder has not failed in realtime during this game.
+pub(super) fn trusted(pid: u32) -> bool {
+    FAILED_GAME.load(Ordering::Relaxed) != pid
+}
+
 /// Applies to the whole recorder, which does no other GPU work.
 pub(super) struct Priority {
     level: GpuPriority,
     adapter: LUID,
     memory: u64,
+    pid: u32,
+    since: Instant,
+    stay: Duration,
 }
 
 impl Priority {
-    pub fn new(device: &ID3D11Device, emit: &mut impl FnMut(Event)) -> Result<Self> {
+    pub fn new(device: &ID3D11Device, pid: u32, emit: &mut impl FnMut(Event)) -> Result<Self> {
         let gpu = unsafe { device.cast::<IDXGIDevice>()?.GetAdapter()?.GetDesc()? };
         let mut priority = Self {
-            level: GpuPriority::High,
+            level: GpuPriority::Normal,
             adapter: gpu.AdapterLuid,
             memory: gpu.DedicatedVideoMemory as u64,
+            pid,
+            since: Instant::now(),
+            stay: FIRST_STAY,
         };
         // OBS leaves Intel alone too.
-        if gpu.VendorId == INTEL {
-            priority.change(GpuPriority::Normal, emit);
+        let level = if gpu.VendorId == INTEL {
+            GpuPriority::Normal
         } else {
-            priority.setup(emit);
-        }
+            GpuPriority::High
+        };
+        emit(priority.change(level));
         Ok(priority)
     }
 
-    /// Even creating an encoder can wait behind the game. Do that with the
-    /// highest priority there is room for, then call `ready`.
-    pub fn setup(&mut self, emit: &mut impl FnMut(Event)) {
-        self.update(HELD_BACK, emit);
-    }
-
-    pub fn ready(&mut self, emit: &mut impl FnMut(Event)) {
-        if self.level != GpuPriority::Normal {
-            self.change(GpuPriority::High, emit);
+    /// Opens an encoder. That can wait behind the game too and blocks this
+    /// thread, so another one raises the priority if it takes long.
+    pub fn open<T, E: FnMut(Event)>(
+        &mut self,
+        emit: &mut E,
+        work: impl FnOnce(&mut E) -> Result<T>,
+    ) -> Result<T> {
+        let (done, waiting) = mpsc::channel::<()>();
+        let this = &mut *self;
+        let (result, raised) = thread::scope(|scope| {
+            let watch = scope.spawn(move || match waiting.recv_timeout(SLOW_SETUP) {
+                Err(RecvTimeoutError::Timeout) => this.step(HELD_BACK),
+                _ => None,
+            });
+            let result = work(emit);
+            drop(done);
+            (result, watch.join().ok().flatten())
+        });
+        if let Some(event) = raised {
+            emit(event);
         }
+        result.inspect_err(|_| self.failed(emit))
     }
 
     /// `waited` is how long the encoder has needed for a frame.
     pub fn update(&mut self, waited: Duration, emit: &mut impl FnMut(Event)) {
-        let level = next(self.level, waited, || {
-            free_memory(self.adapter, self.memory)
-        });
-        if level != self.level {
-            self.change(level, emit);
+        if let Some(event) = self.step(waited) {
+            emit(event);
         }
     }
 
-    fn change(&mut self, level: GpuPriority, emit: &mut impl FnMut(Event)) {
+    /// The encoder returned an error. Don't risk realtime again in this game.
+    pub fn failed(&mut self, emit: &mut impl FnMut(Event)) {
+        if self.level == GpuPriority::Realtime {
+            FAILED_GAME.store(self.pid, Ordering::Relaxed);
+            emit(self.change(GpuPriority::High));
+        }
+    }
+
+    fn step(&mut self, waited: Duration) -> Option<Event> {
+        if !trusted(self.pid) {
+            return None;
+        }
+        let over = self.since.elapsed() >= self.stay;
+        let level = next(self.level, waited, over, || {
+            used_memory(self.adapter, self.memory)
+        });
+        if level == self.level {
+            return None;
+        }
+        if level == GpuPriority::High && over {
+            self.stay = (self.stay * 2).min(LONGEST_STAY);
+        }
+        Some(self.change(level))
+    }
+
+    fn change(&mut self, level: GpuPriority) -> Event {
         // Don't ask again for each frame if Windows refuses.
         self.level = level;
-        emit(Event::Priority(
-            set(level).map(|_| level).map_err(|e| format!("{e:#}")),
-        ));
+        self.since = Instant::now();
+        Event::Priority(set(level).map(|_| level).map_err(|e| format!("{e:#}")))
     }
 }
 
@@ -143,20 +213,42 @@ mod tests {
     fn realtime_needs_a_held_back_encoder_and_free_memory() {
         use GpuPriority::*;
         let ms = Duration::from_millis;
-        for (level, waited, free_mb, expected) in [
-            (High, 16, Some(8000), High),
-            (High, 150, Some(8000), Realtime),
-            (High, 150, Some(700), High),
-            (High, 150, None, High),
+        for (level, waited, over, used, expected) in [
+            (High, 16, false, Some(50), High),
+            (High, 150, false, Some(50), Realtime),
+            (High, 150, true, Some(50), Realtime),
+            (High, 150, false, Some(83), High),
+            (High, 150, false, None, High),
             // It keeps the priority that made the encoder fast again.
-            (Realtime, 5, Some(8000), Realtime),
-            (Realtime, 5, Some(700), Realtime),
-            (Realtime, 5, Some(400), High),
-            (Realtime, 5, None, High),
-            (Normal, 500, Some(8000), Normal),
+            (Realtime, 5, false, Some(50), Realtime),
+            (Realtime, 5, false, Some(83), Realtime),
+            (Realtime, 5, false, Some(86), High),
+            (Realtime, 5, false, None, High),
+            (Realtime, 5, true, Some(50), High),
+            (Normal, 500, true, Some(50), Normal),
         ] {
-            let free = free_mb.map(|mb| mb << 20);
-            assert_eq!(next(level, ms(waited), || free), expected);
+            assert_eq!(next(level, ms(waited), over, || used), expected);
         }
+    }
+
+    #[test]
+    fn a_failure_in_realtime_rules_it_out_for_that_game() {
+        let mut priority = Priority {
+            level: GpuPriority::High,
+            adapter: LUID::default(),
+            memory: 0,
+            pid: 7,
+            since: Instant::now(),
+            stay: FIRST_STAY,
+        };
+        priority.failed(&mut |_| {});
+        assert!(trusted(7), "It failed at high priority");
+        priority.level = GpuPriority::Realtime;
+        let mut events = 0;
+        let result: Result<()> =
+            priority.open(&mut |_| events += 1, |_| Err(anyhow::anyhow!("Stuck")));
+        assert!(result.is_err());
+        assert_eq!((priority.level, events), (GpuPriority::High, 1));
+        assert!(!trusted(7) && trusted(8));
     }
 }
