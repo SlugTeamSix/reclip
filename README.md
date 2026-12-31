@@ -9,7 +9,7 @@
 Press a key to keep the last 30 seconds of your game, then trim it and send it to a friend.<br>
 No account, no uploads, no ads.
 
-[**Download 0.3.0 for Windows**](https://github.com/ihyajb/reclip/releases/download/v0.3.0/Reclip-Setup.exe) · [What's new](https://github.com/ihyajb/reclip/releases/tag/v0.3.0) · [Guide](docs/guide.md) · [Report a problem](https://github.com/ihyajb/reclip/issues/new/choose)
+[**Download 0.3.1 for Windows**](https://github.com/ihyajb/reclip/releases/download/v0.3.1/Reclip-Setup.exe) · [What's new](https://github.com/ihyajb/reclip/releases/tag/v0.3.1) · [Guide](docs/guide.md) · [Report a problem](https://github.com/ihyajb/reclip/issues/new/choose)
 
 </div>
 
@@ -30,7 +30,7 @@ No account, no uploads, no ads.
 
 ## Get started
 
-1. [Download the setup](https://github.com/ihyajb/reclip/releases/download/v0.3.0/Reclip-Setup.exe) and run it. It installs for your account only and needs no administrator rights. Prefer not to install? Get the [portable ZIP](https://github.com/ihyajb/reclip/releases/download/v0.3.0/reclip-windows-x64.zip), extract all of it and open **reclip.exe**.
+1. [Download the setup](https://github.com/ihyajb/reclip/releases/download/v0.3.1/Reclip-Setup.exe) and run it. It installs for your account only and needs no administrator rights. Prefer not to install? Get the [portable ZIP](https://github.com/ihyajb/reclip/releases/download/v0.3.1/reclip-windows-x64.zip), extract all of it and open **reclip.exe**.
 2. Start a game. Reclip begins recording when it recognizes one. For anything else, go to **Settings → Open windows**.
 3. Press **F8** when something good happens.
 4. Open the clip, drag the timeline handles and press **Ctrl+Shift+E**. The finished MP4 is on your clipboard, ready to paste into a chat.
