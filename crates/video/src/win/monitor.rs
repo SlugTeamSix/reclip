@@ -36,7 +36,11 @@ use crate::{
 /// switch at once so the mouse doesn't blink.
 const SETTLE: Duration = Duration::from_millis(300);
 const RECHECK: Duration = Duration::from_secs(1);
-const RETRY_LIMIT: Duration = Duration::from_secs(5);
+/// Newer Windows versions can refuse these games every time. Each try interrupts
+/// window capture, so stop until the player comes back to the game.
+const MAX_FAILURES: u32 = 5;
+/// Duplication that lasted this long works on this PC.
+const PROVEN: Duration = Duration::from_secs(10);
 
 /// The monitor this window covers while it has focus.
 fn covered(hwnd: HWND) -> Option<(HMONITOR, RECT)> {
@@ -102,8 +106,9 @@ fn canvas_count(fps: u32) -> usize {
     fps.div_ceil(30) as usize + 2
 }
 
-fn retry_delay(failures: u32) -> Duration {
-    Duration::from_millis(50 << failures.min(8)).min(RETRY_LIMIT)
+/// How long to stay on the window after this many failures in a row.
+fn retry_delay(failures: u32) -> Option<Duration> {
+    (failures < MAX_FAILURES).then(|| Duration::from_millis(50 << failures))
 }
 
 /// Decides when the monitor should replace the window as the picture source.
@@ -127,6 +132,10 @@ impl Policy {
     }
 
     pub fn wanted(&mut self) -> Option<(HMONITOR, RECT)> {
+        if unsafe { GetForegroundWindow() } != self.target.handle() {
+            self.failures = 0;
+            return None;
+        }
         let monitor = covered(self.target.handle())?;
         // A game can create its OpenGL context after its window.
         if !self.opengl && self.checked.is_none_or(|at| at.elapsed() >= RECHECK) {
@@ -135,17 +144,14 @@ impl Policy {
         }
         let allowed = self
             .failed_at
-            .is_none_or(|at| at.elapsed() >= retry_delay(self.failures));
+            .is_none_or(|at| retry_delay(self.failures).is_some_and(|delay| at.elapsed() >= delay));
         (self.opengl && allowed).then_some(monitor)
     }
 
     /// Go back to window capture. A game taking over the display often breaks
-    /// duplication once, so only repeated failures wait longer.
+    /// duplication once, so only repeated failures wait longer or give up.
     pub fn failed(&mut self) {
-        if self
-            .failed_at
-            .is_some_and(|at| at.elapsed() > 2 * RETRY_LIMIT)
-        {
+        if self.failed_at.is_some_and(|at| at.elapsed() > PROVEN) {
             self.failures = 0;
         }
         self.failures = self.failures.saturating_add(1);
@@ -459,9 +465,11 @@ mod tests {
 
     #[test]
     fn one_failure_retries_quickly_and_repeats_back_off() {
-        assert!(retry_delay(1) <= Duration::from_millis(100));
+        assert!(retry_delay(1).unwrap() <= Duration::from_millis(100));
         assert!(retry_delay(2) > retry_delay(1));
-        assert_eq!(retry_delay(50), RETRY_LIMIT);
+        assert_eq!(retry_delay(MAX_FAILURES), None);
+        let tries: Duration = (1..MAX_FAILURES).filter_map(retry_delay).sum();
+        assert!(tries < Duration::from_secs(3));
     }
 
     #[test]
@@ -490,7 +498,8 @@ mod tests {
             bottom: position.y + 128,
         };
         let mut cursor = Cursor::default();
-        for _ in 0..200 {
+        // The text cursor inverts the picture, so an even count would undo it.
+        for _ in 0..201 {
             cursor.draw(&surface, area)?;
         }
         let drawn = lit(&device, &surface, size)?;
