@@ -2,7 +2,10 @@
 //! exactly one ProcessOutput per METransformHaveOutput. Never block on GetEvent,
 //! even if a driver stops sending events during minimize or device removal.
 
-use std::{mem::ManuallyDrop, time::Duration};
+use std::{
+    mem::ManuallyDrop,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use windows::Win32::{Graphics::Direct3D11::ID3D11Device, Media::MediaFoundation::*};
@@ -26,6 +29,8 @@ pub(super) struct Encoder {
     headers: AccessUnits,
     format: Format,
     credits: u32,
+    submitted: Option<Instant>,
+    took: Duration,
     timeline: Timeline,
     received: bool,
     next_idr: u64,
@@ -44,6 +49,8 @@ impl Encoder {
             format,
             headers: AccessUnits::default(),
             credits: 0,
+            submitted: None,
+            took: Duration::ZERO,
             timeline: Timeline::default(),
             received: false,
             next_idr: 0,
@@ -128,6 +135,7 @@ impl Encoder {
         if self.transform.events.is_some() {
             if accepted {
                 self.credits -= 1;
+                self.submitted.get_or_insert_with(Instant::now);
             } else {
                 self.pump(emit)?;
             }
@@ -141,6 +149,12 @@ impl Encoder {
             bail!("Unexpected number of synchronous H.264 outputs");
         }
         Ok(())
+    }
+
+    /// How long the newest frame took, or has been in the works so far. The
+    /// GPU has to finish scaling it before the encoder can start.
+    pub fn waited(&self) -> Duration {
+        self.submitted.map_or(self.took, |at| at.elapsed())
     }
 
     pub fn pump(&mut self, emit: &mut impl FnMut(Event)) -> Result<()> {
@@ -159,6 +173,9 @@ impl Encoder {
             };
             if kind == METransformNeedInput.0 {
                 self.credits = self.credits.saturating_add(1);
+                if let Some(at) = self.submitted.take() {
+                    self.took = at.elapsed();
+                }
             } else if kind == METransformHaveOutput.0 {
                 self.read(emit)?;
             } else if kind == MEError.0 {

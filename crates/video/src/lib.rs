@@ -71,8 +71,18 @@ impl CaptureBorder {
     }
 }
 
+/// How soon Windows runs the recorder's GPU work beside the game's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuPriority {
+    Normal,
+    High,
+    Realtime,
+}
+
 #[derive(Debug)]
 pub enum Event {
+    /// Recording goes on at the current priority after an error.
+    Priority(std::result::Result<GpuPriority, String>),
     /// This is the session's request, not proof of what Windows displayed.
     BorderChanged { hidden: bool, applied: bool },
     /// Fullscreen OpenGL games are captured from their monitor while focused.

@@ -105,6 +105,12 @@ impl Session {
                         return;
                     }
                     match event {
+                        Event::Priority(Ok(priority)) => {
+                            reclip_core::log::write(format_args!("GPU priority: {priority:?}"));
+                        }
+                        Event::Priority(Err(e)) => {
+                            reclip_core::log::write(format_args!("GPU priority not raised: {e}"));
+                        }
                         Event::BorderChanged { hidden, applied } => {
                             let _ = control.send(Input::BorderChanged(id, hidden, applied));
                         }

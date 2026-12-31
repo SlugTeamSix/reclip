@@ -2,6 +2,7 @@ mod capture;
 mod encoder;
 mod graphics;
 mod monitor;
+mod priority;
 mod samples;
 mod transform;
 
@@ -30,6 +31,7 @@ use crate::{
 };
 use capture::Capture;
 use encoder::Encoder;
+use priority::{Priority, trusted};
 
 /// Keep the multithreaded apartment alive between captures. Otherwise the last
 /// RoUninitialize unloads GraphicsCapture.dll while one of its own threads can
@@ -145,17 +147,21 @@ pub(super) fn run(
     let mut attempt = |hardware, adapter| -> Result<()> {
         began.set(None);
         let device = graphics::device(adapter)?;
+        let mut priority = Priority::new(&device, target.pid, &mut emit)?;
         let mut capture = Capture::new(target, item.clone(), &device)?;
         // The size asked for. An older video engine may have settled for less.
         let wanted = |size| Format::for_window(size, settings, hardware).size;
         let mut chosen = wanted(capture.size());
-        let (mut encoder, format) = open_encoder(&device, capture.size(), settings, hardware)?;
-        if !encoder.ready_to_start(
-            || !stop.load(Ordering::Acquire) && capture.running(),
-            &mut emit,
-        )? {
+        let open = |size, capture: &Capture, emit: &mut _| {
+            let (mut encoder, format) = open_encoder(&device, size, settings, hardware)?;
+            let running = || !stop.load(Ordering::Acquire) && capture.running();
+            let ready = encoder.ready_to_start(running, emit)?;
+            Ok(ready.then_some((encoder, format)))
+        };
+        let opened = priority.open(&mut emit, |emit| open(capture.size(), &capture, emit))?;
+        let Some((mut encoder, format)) = opened else {
             return Ok(());
-        }
+        };
         capture.sync_border(&border, &mut emit);
         capture.start(format.fps)?;
         let mut waiting = Some(Instant::now());
@@ -177,9 +183,14 @@ pub(super) fn run(
                     return Err(anyhow::Error::msg(NoFrames));
                 }
             }
-            encoder.pump(&mut emit)?;
+            encoder
+                .pump(&mut emit)
+                .inspect_err(|_| priority.failed(&mut emit))?;
+            priority.update(encoder.waited(), &mut emit);
             if let Some(frame) = frame {
-                encoder.frame(frame, &mut emit)?;
+                encoder
+                    .frame(frame, &mut emit)
+                    .inspect_err(|_| priority.failed(&mut emit))?;
             }
             let size = capture.size();
             if waiting.is_none()
@@ -190,15 +201,12 @@ pub(super) fn run(
                 // some drivers allow only a few at once.
                 drop(encoder);
                 chosen = wanted(size);
-                let opened = open_encoder(&device, size, settings, hardware)?;
-                encoder = opened.0;
-                capture.pace(opened.1.fps, &mut emit)?;
-                if !encoder.ready_to_start(
-                    || !stop.load(Ordering::Acquire) && capture.running(),
-                    &mut emit,
-                )? {
+                let opened = priority.open(&mut emit, |emit| open(size, &capture, emit))?;
+                let Some((reopened, format)) = opened else {
                     return Ok(());
-                }
+                };
+                encoder = reopened;
+                capture.pace(format.fps, &mut emit)?;
                 // The earlier replay stays savable until the first new picture.
                 emit(encoder.started(hardware));
             }
@@ -207,6 +215,7 @@ pub(super) fn run(
     };
     let adapters = graphics::adapters();
     let mut hw = None;
+    let could_raise = trusted(target.pid);
     for adapter in &adapters {
         match attempt(true, adapter.as_ref()) {
             Ok(()) => return Ok(()),
@@ -216,6 +225,8 @@ pub(super) fn run(
             // a driver reset. Falling back here would leave the rest of the
             // game on the CPU. The caller keeps the footage and retries.
             Err(e) if began.get().is_some_and(|at| at.elapsed() >= PROVEN) => return Err(e),
+            // It failed in realtime. The retry stays at high priority.
+            Err(e) if could_raise && !trusted(target.pid) => return Err(e),
             Err(e) => hw = Some(e),
         }
         if stop.load(Ordering::Acquire) || !target.alive() {
@@ -320,7 +331,7 @@ mod tests {
                     (fresh, previous, last) = (false, pts_100ns, at);
                     packets += 1;
                 }
-                Event::BorderChanged { .. } | Event::SourceChanged { .. } => {}
+                Event::BorderChanged { .. } | Event::SourceChanged { .. } | Event::Priority(_) => {}
             }
         }
         println!("{sizes:?}, {packets} pictures, longest gap {gap:?}");
