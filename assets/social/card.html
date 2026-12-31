@@ -1,0 +1,44 @@
+<!doctype html>
+<!-- The picture GitHub shows for links to the repository. After a change, run
+     this in the repository folder with full paths, then upload card.png under
+     Settings, General, Social preview on GitHub:
+     msedge --headless --hide-scrollbars --window-size=1280,640 --screenshot=<card.png> <card.html> -->
+<meta charset="utf-8">
+<title>Reclip social card</title>
+<style>
+  @font-face { font-family: Inter; font-weight: 500; src: url(../fonts/ReclipInter-Medium.ttf) }
+  @font-face { font-family: Inter; font-weight: 600; src: url(../fonts/ReclipInter-SemiBold.ttf) }
+  @font-face { font-family: Inter; font-weight: 700; src: url(../fonts/ReclipInter-Bold.ttf) }
+  * { box-sizing: border-box; margin: 0 }
+  body { width: 1280px; height: 640px; overflow: hidden; position: relative; background: #101010; color: #f4f4f4; font: 500 32px/1.3 Inter }
+  body > * { position: absolute }
+  /* Everything that matters stays 80 px from the edges. */
+  .brand { left: 80px; top: 80px; display: flex; align-items: center; gap: 18px; font-weight: 700; font-size: 52px; line-height: 1; letter-spacing: -.02em }
+  .brand svg { height: 48px; display: block }
+  .what { right: 80px; top: 80px; height: 52px; line-height: 52px; font-size: 30px; color: #aaa }
+  h1 { left: 80px; top: 182px; font-weight: 700; font-size: 76px; line-height: 1.12; letter-spacing: -.035em; white-space: nowrap }
+  kbd { display: inline-block; font: 600 54px/1 Inter; letter-spacing: -.02em; padding: 11px 18px 9px; border: 3px solid #565656; border-bottom-width: 7px; border-radius: 14px; background: #262626; vertical-align: 7px; margin: 0 6px }
+  .strip { left: 0; top: 408px; width: 1200px; height: 152px; display: flex }
+  .strip i { flex: 0 0 200px; background: url(../../docs/gallery.png) no-repeat; background-size: 1044px auto }
+  .strip i:nth-child(-n+2) { opacity: .3 }
+  .rest { left: 1200px; top: 408px; width: 80px; height: 152px; background: #191919 }
+  .kept { left: 386px; top: 402px; width: 814px; height: 164px; border: solid #f4f4f4; border-width: 6px 6px 6px 20px; border-radius: 10px }
+  .kept::before { content: ""; position: absolute; left: -12px; top: 58px; width: 4px; height: 36px; border-radius: 2px; background: #101010 }
+  .now { left: 1194px; top: 386px; width: 6px; height: 190px; background: #ff8547 }
+  .now::before { content: ""; position: absolute; left: -10px; top: -8px; width: 26px; height: 28px; background: #ff8547; clip-path: polygon(0 0, 100% 0, 100% 60%, 50% 100%, 0 60%); border-radius: 4px }
+</style>
+<div class="brand"><svg viewBox="1 4 22 16"><path fill="#f4f4f4" d="M1 20 6.5 4h4L5 20zM8 20l5.5-16L23 12z"/></svg>Reclip</div>
+<p class="what">Game clips for Windows 11</p>
+<h1>Press <kbd>F8</kbd> to keep<br>the last 30 seconds.</h1>
+<!-- Six clips from the gallery picture, scaled to 0.9. -->
+<div class="strip">
+  <i style="background-position: -432px -452px"></i>
+  <i style="background-position: -768px -452px"></i>
+  <i style="background-position: -80px -174px"></i>
+  <i style="background-position: -440px -174px"></i>
+  <i style="background-position: -768px -174px"></i>
+  <i style="background-position: -100px -452px"></i>
+</div>
+<div class="rest"></div>
+<div class="kept"></div>
+<div class="now"></div>

@@ -15,14 +15,17 @@ use windows_sys::{
         Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS},
         Media::Audio::{PlaySoundW, SND_MEMORY, SND_NODEFAULT, SND_NOSTOP, SND_SYNC},
         System::Registry::{
-            HKEY_CURRENT_USER, REG_SZ, RRF_NOEXPAND, RRF_RT_ANY, RegDeleteKeyValueW, RegGetValueW,
-            RegSetKeyValueW,
+            HKEY_CURRENT_USER, REG_SZ, RRF_NOEXPAND, RRF_RT_ANY, RRF_RT_REG_BINARY,
+            RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
         },
     },
     core::{PCWSTR, w},
 };
 
 const RUN: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+/// Where Task Manager and Windows Settings keep their own switch for an entry.
+const APPROVED: PCWSTR =
+    w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run");
 const ENTRY: PCWSTR = w!("Reclip");
 const COMMAND_LIMIT: usize = 260;
 
@@ -110,15 +113,54 @@ fn registered(command: &[u16]) -> Result<bool> {
     }
 }
 
+/// Whether the user turned the entry off in Task Manager or Windows Settings.
+/// Windows sets the lowest bit of the first byte, and has no value by default.
+fn turned_off(entry: PCWSTR) -> bool {
+    let mut value = [0_u8; 32];
+    let mut bytes = size_of_val(&value) as u32;
+    // SAFETY: The strings are static and terminated. The output buffer is
+    // writable for exactly the byte count passed in.
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            APPROVED,
+            entry,
+            RRF_RT_REG_BINARY,
+            null_mut(),
+            value.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    result == ERROR_SUCCESS && bytes != 0 && value[0] & 1 != 0
+}
+
+/// Go back to the default, which is on.
+fn turn_back_on(entry: PCWSTR) -> Result<()> {
+    if !turned_off(entry) {
+        return Ok(());
+    }
+    // SAFETY: Removes one named value from the current user's hive.
+    let result = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, APPROVED, entry) };
+    ensure!(
+        result == ERROR_SUCCESS,
+        "Windows has turned off this startup entry. Turn Reclip on in Task Manager → Startup apps."
+    );
+    Ok(())
+}
+
 pub fn start_on_login() -> bool {
     current_command()
         .and_then(|cmd| registered(&cmd))
-        .unwrap_or(false)
+        .is_ok_and(|registered| registered && !turned_off(ENTRY))
 }
 
 pub fn set_start_on_login(enabled: bool) -> Result<()> {
     let cmd = current_command()?;
-    if registered(&cmd)? == enabled {
+    let registered = registered(&cmd)?;
+    if enabled {
+        turn_back_on(ENTRY)?;
+    }
+    if registered == enabled {
         return Ok(());
     }
     // SAFETY: The REG_SZ data is quoted, NUL terminated and valid for
@@ -217,6 +259,44 @@ mod tests {
         let path = format!(r"C:\{}\reclip.exe", "a".repeat(237));
         assert_eq!(command(Path::new(&path)).unwrap().len(), 261);
         assert!(command(Path::new(&path.replace('a', "🎙"))).is_err());
+    }
+
+    // Uses its own name, so the real entry and its switch stay as they are.
+    #[test]
+    #[ignore = "writes a temporary value to the current user's registry"]
+    fn the_task_manager_switch_is_read_and_cleared() {
+        use windows_sys::Win32::System::Registry::REG_BINARY;
+        let name: Vec<_> = format!("Reclip test {}", std::process::id())
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let entry = name.as_ptr();
+        let set = |first: u8| {
+            let mut value = [0_u8; 12];
+            value[0] = first;
+            // SAFETY: The name is terminated and the data outlives the call.
+            let result = unsafe {
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    APPROVED,
+                    entry,
+                    REG_BINARY,
+                    value.as_ptr().cast(),
+                    12,
+                )
+            };
+            assert_eq!(result, ERROR_SUCCESS);
+        };
+        assert!(!turned_off(entry));
+        for (first, off) in [(2, false), (3, true), (6, false), (7, true)] {
+            set(first);
+            assert_eq!(turned_off(entry), off, "{first}");
+        }
+        turn_back_on(entry).unwrap();
+        assert!(!turned_off(entry));
+        // SAFETY: The value is gone, so there is nothing left to delete.
+        let left = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, APPROVED, entry) };
+        assert_eq!(left, ERROR_FILE_NOT_FOUND);
     }
 
     #[test]

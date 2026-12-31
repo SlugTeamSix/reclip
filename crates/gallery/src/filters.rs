@@ -61,6 +61,7 @@ impl Gallery {
     pub(super) fn refilter(&mut self, cx: &mut Context<Self>) {
         self.stop_hover(cx);
         self.clips.filter(&self.filter, self.browse.oldest_first);
+        self.picks.retain(self.clips.iter());
         self.browse.cursor = None;
         self.browse.return_to = None;
         self.sidebar = ClipList::default();

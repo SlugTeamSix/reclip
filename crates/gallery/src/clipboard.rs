@@ -1,17 +1,18 @@
-//! Place the selected file on the Windows clipboard like Explorer's Copy.
+//! Place the selected files on the Windows clipboard like Explorer's Copy.
 //! Never put an unexported selection or an automatic save on the clipboard.
 use gpui::Context;
-use std::{
-    path::{Path, PathBuf},
-    thread,
-};
+use std::{path::PathBuf, thread};
 use windows::{
     Win32::{
+        System::Com::CoTaskMemFree,
         System::{
             Com::IDataObject,
             Ole::{OleFlushClipboard, OleInitialize, OleSetClipboard, OleUninitialize},
         },
-        UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName},
+        UI::Shell::{
+            BHID_DataObject, Common::ITEMIDLIST, SHCreateShellItemArrayFromIDLists,
+            SHParseDisplayName,
+        },
     },
     core::{HSTRING, Result},
 };
@@ -32,14 +33,36 @@ pub fn sequence() -> u32 {
     unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
 }
 
-fn copy(path: &Path, expected: Option<u32>) -> Result<bool> {
-    // SAFETY: This is a dedicated STA. The shell object and the source path
+struct ItemId(*mut ITEMIDLIST);
+
+impl Drop for ItemId {
+    fn drop(&mut self) {
+        // SAFETY: The shell allocated it for us, and nothing else keeps it.
+        unsafe { CoTaskMemFree(Some(self.0.cast())) }
+    }
+}
+
+/// The same object Explorer offers for these files. Needs an apartment.
+fn data_object(paths: &[PathBuf]) -> Result<IDataObject> {
+    let mut items = Vec::with_capacity(paths.len());
+    for path in paths {
+        let mut id = std::ptr::null_mut();
+        // SAFETY: The path and the output pointer live through the call.
+        unsafe { SHParseDisplayName(&HSTRING::from(path.as_path()), None, &mut id, 0, None)? };
+        items.push(ItemId(id));
+    }
+    let ids: Vec<_> = items.iter().map(|item| item.0.cast_const()).collect();
+    // SAFETY: The array copies the identifiers, which live through the call.
+    unsafe { SHCreateShellItemArrayFromIDLists(&ids)?.BindToHandler(None, &BHID_DataObject) }
+}
+
+fn copy(paths: &[PathBuf], expected: Option<u32>) -> Result<bool> {
+    // SAFETY: This is a dedicated STA. The shell object and the source paths
     // live through the flush, so paste still works after this thread exits.
     unsafe {
         OleInitialize(None)?;
         let _apartment = Apartment;
-        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
-        let data: IDataObject = item.BindToHandler(None, &BHID_DataObject)?;
+        let data = data_object(paths)?;
         // A long render can outlive the user's next Copy. Check just before
         // the write. Windows does not offer an atomic compare-and-set here.
         if expected.is_some_and(|old| sequence() != old) {
@@ -51,17 +74,26 @@ fn copy(path: &Path, expected: Option<u32>) -> Result<bool> {
     }
 }
 
-pub async fn copy_path(path: PathBuf, expected: Option<u32>) -> std::result::Result<(), String> {
+pub async fn copy_paths(
+    paths: Vec<PathBuf>,
+    expected: Option<u32>,
+) -> std::result::Result<(), String> {
     let (tx, rx) = async_channel::bounded(1);
     thread::Builder::new()
         .name("copy-clip".into())
         .spawn(move || {
-            let result = if path.is_file() {
-                match copy(&path, expected) {
+            let result = if paths.iter().all(|path| path.is_file()) {
+                match copy(&paths, expected) {
                     Ok(true) => Ok(()),
                     Ok(false) => Err("Clipboard changed. Use Copy file to replace it.".into()),
-                    Err(err) => Err(format!("Can't copy this file. {err}")),
+                    Err(err) if paths.len() == 1 => Err(format!("Can't copy this file. {err}")),
+                    Err(err) => Err(format!("Can't copy these files. {err}")),
                 }
+            } else if paths.len() > 1 {
+                Err(
+                    "Some of these files are unavailable. Refresh the gallery and try again."
+                        .into(),
+                )
             } else {
                 Err("This file is unavailable. Refresh the gallery and try again.".to_owned())
             };
@@ -74,17 +106,24 @@ pub async fn copy_path(path: PathBuf, expected: Option<u32>) -> std::result::Res
 }
 
 impl Gallery {
-    pub(super) fn copy_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    pub(super) fn copy_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         if self.copying {
             return;
         }
         self.copying = true;
         cx.spawn(async move |view, cx| {
-            let result = copy_path(path, None).await;
+            let count = paths.len();
+            let result = copy_paths(paths, None).await;
             let _ = view.update(cx, |app, cx| {
                 app.copying = false;
                 match result {
-                    Ok(()) => app.show("MP4 copied. Paste it with Ctrl+V.", None, false, cx),
+                    Ok(()) if count == 1 => {
+                        app.show("MP4 copied. Paste it with Ctrl+V.", None, false, cx)
+                    }
+                    Ok(()) => {
+                        let message = format!("{count} MP4s copied. Paste them with Ctrl+V.");
+                        app.show(message, None, false, cx)
+                    }
                     Err(reason) => app.show(reason, None, true, cx),
                 }
             });
@@ -102,14 +141,45 @@ mod tests {
             DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard},
             Ole::CF_HDROP,
         },
-        UI::Shell::{DragQueryFileW, HDROP},
+        UI::Shell::{
+            DragQueryFileW, HDROP, IShellItemArray, SHCreateShellItemArrayFromDataObject,
+            SIGDN_FILESYSPATH,
+        },
     };
+
+    // Reads the object back without touching the clipboard.
+    #[test]
+    fn several_files_travel_together() {
+        let folder = tempfile::tempdir().unwrap();
+        let names = ["one.mp4", "two 漢字.mp4", "three.mp4"];
+        let paths = names.map(|name| folder.path().canonicalize().unwrap().join(name));
+        for path in &paths {
+            std::fs::write(path, b"clip").unwrap();
+        }
+        // The shell doesn't take the \\?\ form that canonicalize returns.
+        let plain = paths.map(|p| PathBuf::from(p.to_str().unwrap().trim_start_matches(r"\\?\")));
+        // SAFETY: This thread owns the apartment and every object in it.
+        unsafe {
+            OleInitialize(None).unwrap();
+            let _apartment = Apartment;
+            let data = data_object(&plain).unwrap();
+            let items: IShellItemArray = SHCreateShellItemArrayFromDataObject(&data).unwrap();
+            assert_eq!(items.GetCount().unwrap(), 3);
+            for (i, path) in plain.iter().enumerate() {
+                let item = items.GetItemAt(i as u32).unwrap();
+                let name = item.GetDisplayName(SIGDN_FILESYSPATH).unwrap();
+                assert_eq!(PathBuf::from(name.to_string().unwrap()), *path);
+                CoTaskMemFree(Some(name.0.cast()));
+            }
+            assert!(data_object(&[plain[0].with_file_name("missing.mp4")]).is_err());
+        }
+    }
 
     #[test]
     #[ignore = "replaces the interactive Windows clipboard. Use an isolated desktop"]
     fn copied_file_survives_worker_exit() {
         let file = std::env::current_exe().unwrap();
-        let target = file.clone();
+        let target = [file.clone()];
         let before = sequence();
         assert!(
             thread::spawn(move || copy(&target, Some(before)))
@@ -120,7 +190,7 @@ mod tests {
         // A second, delayed export must leave the newer clipboard intact.
         let changed = sequence();
         assert_ne!(changed, before);
-        let target = file.clone();
+        let target = [file.clone()];
         assert!(
             !thread::spawn(move || copy(&target, Some(before)))
                 .join()

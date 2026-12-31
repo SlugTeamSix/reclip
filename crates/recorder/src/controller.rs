@@ -182,7 +182,7 @@ struct Controller {
     muted_checks: Option<std::os::windows::io::OwnedHandle>,
     notice_until: Instant,
     background_alert: Option<String>,
-    logged: (String, Option<String>),
+    logged: (String, Option<(String, Instant)>),
     saves: usize,
     releases: Checker,
     updater: Updater,
@@ -564,7 +564,8 @@ impl Controller {
         self.notice_until = Instant::now() + Duration::from_secs(5);
     }
 
-    /// Log a change of state or warning once, not on every refresh.
+    /// Log a change of state or warning once, not on every refresh. A window
+    /// that rarely changes, such as a chat, keeps raising the same warning.
     fn record_status(&mut self) {
         let state = match &self.state.state {
             State::Paused => "Paused".into(),
@@ -588,11 +589,11 @@ impl Controller {
             log::write(&state);
             self.logged.0 = state;
         }
-        if self.logged.1 != self.state.warning {
-            if let Some(warning) = &self.state.warning {
-                log::write(format_args!("Warning: {warning}"));
-            }
-            self.logged.1.clone_from(&self.state.warning);
+        if let Some(warning) = &self.state.warning
+            && should_log(&self.logged.1, warning, Instant::now())
+        {
+            log::write(format_args!("Warning: {warning}"));
+            self.logged.1 = Some((warning.clone(), Instant::now()));
         }
     }
 
@@ -1576,9 +1577,34 @@ impl Controller {
     }
 }
 
+/// The same warning is only worth another line after a while.
+fn should_log(last: &Option<(String, Instant)>, warning: &str, now: Instant) -> bool {
+    last.as_ref().is_none_or(|(text, at)| {
+        text != warning || now.duration_since(*at) >= Duration::from_secs(600)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_warning_that_comes_and_goes_is_logged_once_in_a_while() {
+        let start = Instant::now();
+        let last = Some(("Waiting".to_owned(), start));
+        assert!(should_log(&None, "Waiting", start));
+        assert!(!should_log(
+            &last,
+            "Waiting",
+            start + Duration::from_secs(9)
+        ));
+        assert!(should_log(&last, "Disk full", start));
+        assert!(should_log(
+            &last,
+            "Waiting",
+            start + Duration::from_secs(600)
+        ));
+    }
 
     #[test]
     fn restore_missing_games_keeps_custom_entries_and_is_atomic_at_the_limit() {

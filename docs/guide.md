@@ -7,7 +7,7 @@ Everything Reclip can do, in more detail than the [README](../README.md). New he
 ## First clip
 
 1. Run **Reclip-Setup.exe** and open Reclip. With the portable ZIP, extract all of it, keep the two programs together and open **reclip.exe**. **Windows 11 N** also needs Microsoft's [Media Feature Pack](https://support.microsoft.com/en-us/windows/experience/platform-variants/media-feature-pack-for-windows-n) and a restart.
-2. For a quick hardware check, click the gear and choose **Test with mic**. Keep the test window visible and speak for five seconds. Play the resulting clip to check your voice and a quiet test tone. **Test recording** skips the microphone when it's off. With **Audio → Off**, the test is silent.
+2. The empty gallery lists the few things worth setting: your **microphone**, the **save key** and **Start with Windows**. All of them are in Settings too. For a quick hardware check, choose **Test recording** there or **Test with mic** in **Settings → Recorder**. Keep the test window visible and speak for five seconds. Play the resulting clip to check your voice and a quiet test tone. **Test recording** skips the microphone when it's off. With **Audio → Off**, the test is silent.
 3. Launch a game. Reclip starts buffering when it sees a [known executable](games.md). For another game, go to **Settings → Open windows**. Use **+** to remember its executable or **Record** to capture this window once.
 4. Press **F8** while playing. The default replay is **30 seconds**. Pressing early saves what's available. To change F8 or add more shortcuts, press **F1** in the gallery. **Save replay** also works in the gallery and tray.
 5. Click a clip to play it. Press **Space** to pause and drag the timeline handles. Use the menu beside **Export MP4** to pick a size. Click **Export MP4** to save, or hold **Shift** while clicking to copy the finished file too. The original stays intact.
@@ -23,7 +23,7 @@ Click the gear or press **Ctrl+,** for settings. The page has its own menu on th
 ### What gets recorded
 
 - **Known games** manages automatic detection. Reclip includes [279 executable names for 259 game labels](games.md). **Add missing games** restores all absent defaults. For another game, type its filename or choose **Browse**. Use `*` for a part that changes between updates, such as `Game_*.exe`. Avoid shared launchers and browsers.
-- **Window selection** follows the foreground game when several games are open. Alt-tabbing to another app keeps the same game window. A manual selection takes priority until you press **Stop**, close that window or quit Reclip. **Resume** checks that the window still belongs to the same process.
+- **Window selection** follows the foreground game when several games are open. Alt-tabbing to another app keeps the same game window. A manual selection takes priority until you press **Stop**, close that window or quit Reclip. On another virtual desktop it waits, like a minimized game, and records again when you come back. Store apps are forgotten there, so pick them again. **Resume** checks that the window still belongs to the same process.
 - **Audio source** starts on **Game** and includes apps the game launches. It becomes **Game + apps** once you [add Discord or another app](#add-discord-music-or-another-app). **All apps** includes calls and notifications on the default output. A game or app audio failure never switches to system sound. **Off** disables all audio, including the microphone.
 - **Settings → Recorder → Hide capture border** asks Windows for permission to hide the yellow outline around the recorded window. The outline stays on by default. Changing this option keeps the replay. Use **Windows settings** beside the checkbox to inspect screenshot border permissions. [Another recorder](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.isborderrequired) or [workplace policy](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-privacy#letappsaccessgraphicscapturewithoutborder) may require the outline.
 
@@ -95,6 +95,12 @@ The gallery shows local MP4s, newest first, under a heading for each month and d
 
 Click a thumbnail or use the arrow keys and **Enter**. The player opens with the timeline and export controls. Wide windows also show a sidebar for switching clips. Use **← Clips**, **Esc** or **Ctrl+L** to return to the collection.
 
+### Select several clips
+
+Point at a clip and tick the box in its corner. After the first one, clicking anywhere on a clip selects it too. **Ctrl+click** and **Shift+click** work as they do in Explorer, **Shift** with the arrow keys extends the selection and **Ctrl+A** selects every clip shown.
+
+The [bar at the top](select.png) shows how many clips you've picked and their total size. From there you can add them to your favorites, copy the original MP4s to paste somewhere else, or [delete them](#delete-a-clip). **Esc** clears the selection. Clips that a filter hides are never part of it.
+
 ### Watch fullscreen
 
 Click the video once to play or pause immediately. Double-click to switch fullscreen and restore the previous play state. If you want to keep a paused clip silent between clicks, use **F**, **F11** or the [fullscreen button](editor.png). Move the pointer to show the [playback controls](fullscreen.png). They hide after about two seconds of playback with the pointer away from the bar.
@@ -135,6 +141,8 @@ The [export progress bar](progress.png) replaces the export controls until the j
 
 **Deleting a clip is permanent.** Click the trash icon on a thumbnail or beside the playback controls, or press **Delete** on a selected or open clip. Check the [filename and size](delete.png). **Esc** cancels. **Delete permanently** skips the Recycle Bin and deletes the entire MP4, including footage outside the trim. Separate exports stay in place.
 
+To clear out several at once, [select them](#select-several-clips) first. Reclip shows the names, the total size and whether any are favorites before you confirm. If one of them is in use or read-only, it stays and the others are deleted.
+
 Wait for an export to finish or cancel it first. Reclip checks the identity of the file again before deleting it. If another app has replaced or locked the file, refresh the gallery with **F5** or close the other player and try again.
 
 [Automatic storage cleanup](#manage-storage) still uses the Recycle Bin.
@@ -162,7 +170,10 @@ The change applies right away and keeps the replay. Text on the buttons switches
 | F8 by default | Save the replay. Add more keys, buttons and lengths in Settings |
 | F1 | View and change shortcuts |
 | Ctrl+F | Search by game or filename in Clips |
-| Ctrl+D | Toggle favorite on the selected or open clip |
+| Ctrl+D | Toggle favorite on the selected or open clips |
+| Ctrl+click / Shift+click | Select several clips, or everything in between |
+| Ctrl+A | Select every clip shown |
+| Ctrl+C | Copy the selected MP4s |
 | F2 | Rename the selected or open MP4 |
 | Arrows / Enter | Select a clip in the grid or list and open it |
 | Page Up / Page Down | Move through the collection one page at a time |
@@ -175,13 +186,13 @@ The change applies right away and keeps the replay. Text on the buttons switches
 | M | Mute preview audio |
 | Ctrl+Z / Ctrl+Y | Undo or redo a trim |
 | Ctrl+L | Return to the clip collection |
-| Delete | Open the permanent deletion confirmation for the selected or open clip |
+| Delete | Open the permanent deletion confirmation for the selected or open clips |
 | Ctrl+E | Export a new MP4 |
 | Ctrl+Shift+E | Export and copy the file on Windows |
 | Ctrl+O | Open the clips folder |
 | Ctrl+, | Open recording settings |
 | F5 | Refresh the gallery or open window list |
-| Esc | Exit fullscreen, close the current panel or return from the editor to Clips |
+| Esc | Clear the selection, exit fullscreen, close the current panel or return from the editor to Clips |
 
 ## Updates
 

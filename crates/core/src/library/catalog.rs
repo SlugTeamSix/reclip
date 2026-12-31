@@ -687,15 +687,17 @@ impl Store {
         })
     }
 
-    /// Forget a manually deleted file without dropping a newly saved clip
+    /// Forget manually deleted files without dropping a newly saved clip
     /// that reused the same filename while the catalog was locked.
-    pub fn deleted(&self, clip: &Clip) -> io::Result<()> {
-        if !self.path.try_exists()? {
+    pub fn deleted(&self, clips: &[Clip]) -> io::Result<()> {
+        if clips.is_empty() || !self.path.try_exists()? {
             return Ok(());
         }
         self.update(|catalog| {
-            if catalog.entry(clip).is_some() && !clip.path.try_exists()? {
-                catalog.files.remove(key(clip)?);
+            for clip in clips {
+                if catalog.entry(clip).is_some() && !clip.path.try_exists()? {
+                    catalog.files.remove(key(clip)?);
+                }
             }
             Ok(())
         })
@@ -955,15 +957,15 @@ mod tests {
         let clip = recording(&store, "favorite", 1);
         store.set_favorite(&clip, true).unwrap();
         let other = recording(&store, "another", 2);
-        store.deleted(&clip).unwrap();
+        store.deleted(std::slice::from_ref(&clip)).unwrap();
         assert!(store.load().unwrap().favorite(&clip));
         fs::remove_file(&clip.path).unwrap();
-        store.deleted(&clip).unwrap();
+        store.deleted(std::slice::from_ref(&clip)).unwrap();
         let catalog = store.load().unwrap();
         assert!(!catalog.files.contains_key(key(&clip).unwrap()));
         assert!(catalog.eligible(&other));
         let replacement = recording(&store, "favorite", 3);
-        store.deleted(&clip).unwrap();
+        store.deleted(std::slice::from_ref(&clip)).unwrap();
         assert!(store.load().unwrap().eligible(&replacement));
     }
 

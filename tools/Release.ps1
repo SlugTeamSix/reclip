@@ -12,8 +12,6 @@ on a real game and edit NOTES.md there if you like. The second pushes main and
 uploads those exact files as a GitHub draft. Only you can publish the draft.
 .PARAMETER Version
 Use this version instead of the next one, such as 0.1.0 for a stable release.
-.PARAMETER Sample
-Attach this MP4 instead of the sample from the previous release.
 .PARAMETER Draft
 Push main and upload the existing package as a draft. Needs the GitHub CLI.
 .PARAMETER Notes
@@ -26,7 +24,6 @@ Use this Markdown file instead of NOTES.md from the package folder.
 [CmdletBinding(DefaultParameterSetName = 'Build')]
 param(
     [Parameter(ParameterSetName = 'Build')][ValidatePattern('^\d+\.\d+\.\d+(-preview\.\d+)?$')][string]$Version,
-    [Parameter(ParameterSetName = 'Build')][string]$Sample,
     [Parameter(ParameterSetName = 'Draft', Mandatory = $true)][switch]$Draft,
     [Parameter(ParameterSetName = 'Draft')][string]$Notes
 )
@@ -94,8 +91,6 @@ function Set-Version {
         'Cargo.toml'               = @(, @("(?m)^version = `"$quoted`"", "version = `"$New`""))
         'Cargo.lock'               = @(, @("(?m)^(name = `"reclip-\w+`"\r?\nversion = `")$quoted`"", "`${1}$New`""))
         'packaging\START-HERE.txt' = @(, @("$quoted(   /   Local preview \d+)?", "$New$heading"))
-        'README.md'                = @(@("v$quoted(?=[/)])", "v$New"),
-            @('Download (Preview \d+|\d[\w.-]*) for Windows', "Download $label for Windows"))
     }
     # Check every pattern before writing anything.
     $results = [ordered]@{}
@@ -109,32 +104,6 @@ function Set-Version {
     }
     foreach ($file in $results.Keys) { [System.IO.File]::WriteAllText((Join-Path $root $file), $results[$file], $utf8) }
     [void](Invoke-Native git (@('commit', '--quiet', '-m', "Prepare $label", '--') + @($edits.Keys)))
-}
-
-# Reuse the previous release's sample, checked against its published hash.
-function Get-Sample {
-    param([string]$Previous)
-    $path = Join-Path $root 'dist\reclip-sample.mp4'
-    if (Test-Path -LiteralPath $path) { return $path }
-    Write-Host "Downloading the sample from $Previous"
-    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    $ProgressPreference = 'SilentlyContinue'
-    $url = "https://github.com/$repository/releases/download/$Previous"
-    $partial = "$path.$PID.part"
-    $sums = "$path.$PID.sums"
-    [void](New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path))
-    try {
-        Invoke-WebRequest -UseBasicParsing -Uri "$url/SHA256SUMS.txt" -OutFile $sums
-        Invoke-WebRequest -UseBasicParsing -Uri "$url/reclip-sample.mp4" -OutFile $partial
-        if (-not (Select-String -LiteralPath $sums -SimpleMatch "$(Get-Sha256 $partial)  reclip-sample.mp4" -Quiet)) {
-            throw 'The downloaded sample does not match its published checksum.'
-        }
-        Move-Item -LiteralPath $partial -Destination $path
-    }
-    finally {
-        Remove-Item -LiteralPath $partial, $sums -Force -ErrorAction SilentlyContinue
-    }
-    return $path
 }
 
 # A starting point for the release notes, from the commits since the last tag.
@@ -291,7 +260,7 @@ function New-Setup {
 }
 
 function New-Package {
-    param([string]$Version, [string]$Commit, [string]$Output, [string]$Sample, [string]$Previous)
+    param([string]$Version, [string]$Commit, [string]$Output, [string]$Previous)
     $dist = Split-Path -Parent $Output
     # Find both before the long build.
     [void](Get-InnoSetup)
@@ -335,9 +304,6 @@ function New-Package {
         New-UpdateFile -Setup $setup -Version $Version -Output $update -Key $key
         $assets = @($setup, $zip, $update)
 
-        $copy = Join-Path $release 'reclip-sample.mp4'
-        Copy-Item -LiteralPath $Sample -Destination $copy
-        $assets += $copy
         $label = (Get-Label $Version).ToLowerInvariant() -replace ' ', '-'
         $source = Join-Path $release "reclip-$label-source.zip"
         [void](Invoke-Native git @('-c', 'core.autocrlf=false', 'archive', '--format=zip',
@@ -406,7 +372,6 @@ function Publish-Draft {
 }
 
 # Resolve paths before changing folder, so they are relative to the caller.
-if ($Sample) { $Sample = (Resolve-Path -LiteralPath $Sample).ProviderPath }
 if ($Notes) { $Notes = (Resolve-Path -LiteralPath $Notes).ProviderPath }
 
 Push-Location -LiteralPath $root
@@ -451,10 +416,9 @@ try {
         Write-Host "Kept the previous build in dist\$kept"
     }
     $previous = Get-PreviousTag $tag
-    if (-not $Sample) { $Sample = Get-Sample $previous }
 
     Write-Host "Reclip $next from $($commit.Substring(0, 7))"
-    New-Package -Version $next -Commit $commit -Output $output -Sample $Sample -Previous $previous
+    New-Package -Version $next -Commit $commit -Output $output -Previous $previous
     Get-ChildItem -LiteralPath $output | Select-Object Name, Length | Format-Table -AutoSize | Out-Host
     Write-Host "Ready in $output"
     Write-Host "Next, run $setupName or extract the ZIP and test it with a real game."

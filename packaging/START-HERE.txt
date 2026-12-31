@@ -1,4 +1,4 @@
-Reclip   /   Windows 11 x64   /   0.3.1
+Reclip   /   Windows 11 x64   /   0.4.0
 
 Installed with Reclip-Setup.exe? Open Reclip from the Start menu.
 Using the ZIP? Extract all of it, keep both programs together and open
@@ -6,6 +6,11 @@ reclip.exe. To upgrade the ZIP version, quit Reclip in the tray before
 replacing both programs. Your settings and clips live separately.
 Reclip has no Windows code signature, so Windows may warn you first.
 Windows 11 N needs the Media Feature Pack in Optional features and a restart.
+
+Set up
+  The empty gallery lists the few things worth setting: your microphone,
+  the save key and Start with Windows. Test recording checks that it all
+  works. Everything there is in Settings too.
 
 Check your mic
   Reclip records the selected Windows microphone while recording a game
@@ -42,9 +47,10 @@ Record
   footage until new footage replaces it.
 
   Settings > Recorder lets you choose the quality and replay length
-  (20-120 seconds). Settings > Storage has the clips folder. Custom quality lets you set the resolution,
-  frame rate and bitrate, such as 720p at 60 fps and 7 Mbps. Changing the
-  quality or audio source, or choosing Pause, clears the unsaved replay.
+  (20-120 seconds). Settings > Storage has the clips folder. Custom
+  quality lets you set the resolution, frame rate and bitrate, such as
+  720p at 60 fps and 7 Mbps. Changing the quality or audio source, or
+  choosing Pause, clears the unsaved replay.
   Hide capture border asks Windows to remove the yellow outline. Other
   recorders or work policies can require it.
 
@@ -69,7 +75,8 @@ Record
   side mouse buttons and two or more Xbox controller buttons work too, but
   the game also sees them. A save still works while you hold Shift or
   Ctrl to sprint or crouch. Closing the gallery leaves the recorder
-  running. Right-click its tray icon to save, pause or quit. Manage automatic recording in Settings > Known games.
+  running. Right-click its tray icon to save, pause or quit. Manage
+  automatic recording in Settings > Known games.
 
 Find and edit clips
   Clips opens newest first, grouped by month and day. Scroll through the
@@ -79,6 +86,9 @@ Find and edit clips
   Filter by game or recording date and toggle Favorites to narrow the list.
   Click the star or press Ctrl+D on a selected clip. F2 renames the MP4
   on disk. Reclip remembers the recording date, game and star locally.
+  Tick the box in a clip's corner, or Ctrl+click and Shift+click, to
+  select several. Then star, copy or delete them together. Ctrl+A selects
+  all clips shown and Esc clears the selection.
   Recently viewed thumbnails stay in memory until the gallery closes
   or newer thumbnails replace them.
 

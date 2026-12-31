@@ -300,6 +300,9 @@ impl Gallery {
                                     )),
                                 ),
                         )
+                    })
+                    .when(!busy && !unavailable, |c| {
+                        c.child(self.first_steps(cx).mt(px(if compact { 24. } else { 34. })))
                     }),
             )
             .child(self.quick_recorder(compact, cx))
@@ -389,7 +392,7 @@ impl Gallery {
                                     .h(px(30.))
                                     .child("Copy file")
                                     .on_click(cx.listener(move |app, _, _, cx| {
-                                        app.copy_file(file.clone(), cx)
+                                        app.copy_files(vec![file.clone()], cx)
                                     })),
                             )
                         };
@@ -477,6 +480,8 @@ impl Gallery {
             && self.editor.is_none()
             && !self.clips.files.is_empty()
         {
+            // The search field gives up its place while clips are picked.
+            self.picks.clear();
             self.search
                 .update(cx, |input, cx| input.focus(true, window, cx));
             window.prevent_default();
@@ -528,6 +533,8 @@ impl Gallery {
                 self.toast = None;
                 if self.editor.is_some() {
                     self.show_library(cx);
+                } else if !self.picks.is_empty() {
+                    self.picks.clear();
                 } else {
                     self.browse.cursor = None;
                 }
@@ -556,6 +563,19 @@ impl Gallery {
             match key {
                 "," => self.change_panel(Some(Panel::Recorder), window, cx),
                 "l" => self.show_library(cx),
+                "a" if self.editor.is_none() && !self.clips.is_empty() => self.pick_all(window, cx),
+                #[cfg(windows)]
+                "c" if self.editor.is_none() => {
+                    let mut files = self.picked();
+                    if files.is_empty() {
+                        files.extend(self.selected_clip());
+                    }
+                    if files.is_empty() {
+                        return;
+                    }
+                    self.copy_files(files.into_iter().map(|clip| clip.path).collect(), cx)
+                }
+                "d" if self.editor.is_none() && !self.picks.is_empty() => self.star_picks(cx),
                 "d" => {
                     if let Some(clip) = self.selected_clip() {
                         self.toggle_favorite(clip, cx)
@@ -584,7 +604,7 @@ impl Gallery {
             match key {
                 "delete" if !mods.shift => {
                     if let Some(editor) = &self.editor {
-                        self.ask_delete(editor.clip.clone(), window, cx);
+                        self.ask_delete(vec![editor.clip.clone()], window, cx);
                     }
                 }
                 "f2" => {

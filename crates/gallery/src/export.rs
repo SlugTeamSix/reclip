@@ -260,7 +260,7 @@ impl Gallery {
                         }
                         cx.notify();
                     });
-                    Some(clipboard::copy_path(path.clone(), Some(sequence)).await)
+                    Some(clipboard::copy_paths(vec![path.clone()], Some(sequence)).await)
                 }
                 _ => None,
             };

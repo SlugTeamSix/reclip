@@ -5,6 +5,10 @@ use reclip_core::{GameWindow, Settings};
 #[derive(Default)]
 pub struct Desktop {
     pub windows: Vec<GameWindow>,
+    /// Open on another virtual desktop. Only a window picked by hand waits
+    /// there. The picker and automatic detection leave these out.
+    pub elsewhere: Vec<GameWindow>,
+    /// Handles with no picture to record, including the ones elsewhere.
     pub minimized: Vec<u64>,
     pub foreground: u64,
 }
@@ -19,7 +23,10 @@ pub fn label(window: &GameWindow) -> String {
 
 impl Desktop {
     pub fn find(&self, window: &GameWindow) -> Option<&GameWindow> {
-        self.windows.iter().find(|w| same(w, window))
+        self.windows
+            .iter()
+            .chain(&self.elsewhere)
+            .find(|w| same(w, window))
     }
 
     pub fn choose<'a>(
@@ -115,6 +122,26 @@ mod tests {
     }
 
     #[test]
+    fn only_a_pinned_window_waits_on_another_virtual_desktop() {
+        let game = window(2, "cs2.exe");
+        let desktop = Desktop {
+            elsewhere: vec![game.clone()],
+            minimized: vec![game.hwnd],
+            ..Default::default()
+        };
+        let settings = Settings::default();
+        assert_eq!(
+            desktop.choose(&settings, false, Some(&game), None),
+            Some(&game)
+        );
+        assert!(
+            desktop
+                .choose(&settings, false, None, Some(&game))
+                .is_none()
+        );
+    }
+
+    #[test]
     fn exact_matching_alt_tab_and_manual_priority() {
         let other = window(1, "not-cs2.exe");
         let a = window(2, "CS2.EXE");
@@ -122,6 +149,7 @@ mod tests {
         let mut desktop = Desktop {
             foreground: 1,
             minimized: Vec::new(),
+            elsewhere: Vec::new(),
             windows: vec![other.clone(), a.clone(), b.clone()],
         };
         let mut pref = Settings::default();

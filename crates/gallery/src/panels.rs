@@ -79,6 +79,100 @@ impl Gallery {
             )
     }
 
+    /// What a new user should know before the first clip: whether the mic is
+    /// on, which key saves and how to try it. Gone once there is a clip.
+    pub fn first_steps(&self, cx: &mut Context<Self>) -> Div {
+        let settings = &self.snapshot.settings;
+        let silent = settings.audio == Audio::Off;
+        let mic = settings.mic_enabled();
+        let input = match &settings.microphone_device {
+            _ if silent => "Audio is off".to_owned(),
+            Some(device) => device.name.clone(),
+            None => "Windows default".into(),
+        };
+        let key = self.snapshot.visible_key();
+        let key = key.map_or_else(|| "Choose a key".into(), |key| key.to_string());
+        let link = |id: &'static str, tip: &'static str, text: String| {
+            action(id, tip, false)
+                .h(px(28.))
+                .px(px(10.))
+                .min_w(px(0.))
+                .flex_shrink(1.)
+                .text_size(px(12.))
+                .tooltip(hint(tip))
+                .child(div().min_w(px(0.)).truncate().child(text))
+        };
+        let line = || row().h(px(44.)).px(px(14.)).gap(px(12.)).flex_shrink_0();
+        let card = column()
+            .w_full()
+            .max_w(px(400.))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL))
+            .child(
+                line()
+                    .child(checkbox("first-mic", "Record my microphone", mic).on_click(
+                        cx.listener(move |app, _, w, cx| {
+                            if silent {
+                                app.change_panel(Some(Panel::Audio), w, cx);
+                            } else {
+                                app.send(Command::SetMicrophone(!mic), cx);
+                            }
+                        }),
+                    ))
+                    .child(spacer())
+                    .child(
+                        link("first-input", "Choose the sound to record", input).on_click(
+                            cx.listener(|app, _, w, cx| {
+                                app.change_panel(Some(Panel::Audio), w, cx)
+                            }),
+                        ),
+                    ),
+            )
+            .child(rule())
+            .child(line().child("Save key").child(spacer()).child(
+                link("first-key", "Change the save shortcuts", key).on_click(
+                    cx.listener(|app, _, w, cx| app.change_panel(Some(Panel::Shortcuts), w, cx)),
+                ),
+            ));
+        #[cfg(windows)]
+        let card = {
+            let startup = self.snapshot.start_on_login;
+            let ready = matches!(self.snapshot.state, State::Idle | State::Paused);
+            let idle = ready && !self.checking;
+            let label = if self.checking {
+                "Testing…"
+            } else {
+                "Test recording"
+            };
+            let startup = checkbox("first-startup", "Start with Windows", startup).on_click(
+                cx.listener(move |app, _, _, cx| app.send(Command::SetStartOnLogin(!startup), cx)),
+            );
+            card.child(rule())
+                .child(line().child(startup))
+                .child(rule())
+                .child(
+                    line().child("Check that it works").child(spacer()).child(
+                        link(
+                            "first-test",
+                            "Save a five-second clip of a test window",
+                            label.into(),
+                        )
+                        .when(!idle, |b| {
+                            b.opacity(0.5)
+                                .tab_stop(false)
+                                .cursor(gpui::CursorStyle::Arrow)
+                        })
+                        .when(idle, |b| {
+                            b.on_click(cx.listener(|app, _, _, cx| app.recording_check(cx)))
+                        }),
+                    ),
+                )
+        };
+        card
+    }
+
     fn pause_button(&self, cx: &mut Context<Self>) -> Button {
         let paused = matches!(self.snapshot.state, State::Paused);
         let label = if paused { "Resume" } else { "Pause" };

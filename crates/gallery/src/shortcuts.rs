@@ -424,6 +424,10 @@ impl Gallery {
                             #[cfg(windows)]
                             ("Export and copy", "Ctrl+Shift+E"),
                             ("Find clips", "Ctrl+F"),
+                            ("Select clips", "Ctrl / Shift + click"),
+                            ("Select all", "Ctrl+A"),
+                            #[cfg(windows)]
+                            ("Copy clips", "Ctrl+C"),
                             ("Favorite", "Ctrl+D"),
                             ("Rename clip", "F2"),
                             ("Delete permanently", "Delete"),

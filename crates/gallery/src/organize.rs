@@ -16,7 +16,7 @@ use reclip_core::{
         rename_path,
     },
 };
-use std::io;
+use std::{collections::HashSet, io};
 
 // Keep at most one pending choice per file. Fast consecutive stars can
 // arrive before the first write completes, especially on a busy drive.
@@ -41,6 +41,12 @@ impl Favorites {
             self.pending.push((clip, value));
         }
     }
+
+    fn set_all(&mut self, clips: Vec<Clip>, value: bool) {
+        let paths: HashSet<_> = clips.iter().map(|clip| &clip.path).collect();
+        self.pending.retain(|(clip, _)| !paths.contains(&clip.path));
+        self.pending.extend(clips.into_iter().map(|c| (c, value)));
+    }
 }
 
 pub(super) struct Rename {
@@ -52,6 +58,9 @@ pub(super) struct Rename {
 
 impl Gallery {
     pub(super) fn selected_clip(&self) -> Option<Clip> {
+        if self.editor.is_none() && !self.picks.is_empty() {
+            return self.picked().pop().filter(|_| self.picks.len() == 1);
+        }
         self.editor
             .as_ref()
             .map(|e| &e.clip)
@@ -113,6 +122,17 @@ impl Gallery {
         }
         let chosen = !self.starred(&clip);
         self.favorites.set(clip, chosen);
+        if !self.saving_library {
+            self.save_stars(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_favorites(&mut self, clips: Vec<Clip>, value: bool, cx: &mut Context<Self>) {
+        if self.panel.is_some() || clips.is_empty() {
+            return;
+        }
+        self.favorites.set_all(clips, value);
         if !self.saving_library {
             self.save_stars(cx);
         }
@@ -450,6 +470,8 @@ impl Gallery {
                         &self.filter,
                         self.browse.oldest_first,
                     );
+                    self.picks.renamed(&old, &new);
+                    self.picks.retain(self.clips.iter());
                     self.previews.retain_clips(&self.clips.files, cx);
                     self.waveforms.retain_clips(&self.clips.files);
                     self.browse.cursor = self.clips.iter().position(|clip| *clip == new);

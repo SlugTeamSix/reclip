@@ -1,7 +1,7 @@
 use std::{collections::HashMap, io, mem::size_of};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HWND, INVALID_HANDLE_VALUE, LPARAM, RECT},
-    Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+    Graphics::Dwm::{DWM_CLOAKED_SHELL, DWMWA_CLOAKED, DwmGetWindowAttribute},
     System::Diagnostics::ToolHelp::*,
     UI::WindowsAndMessaging::*,
 };
@@ -12,7 +12,31 @@ use reclip_core::GameWindow;
 struct Inventory {
     processes: HashMap<u32, String>,
     windows: Vec<GameWindow>,
+    elsewhere: Vec<GameWindow>,
     minimized: Vec<u64>,
+}
+
+fn cloaked(hwnd: HWND) -> u32 {
+    let mut cloaked = 0u32;
+    // SAFETY: The attribute is a DWORD. A stale HWND leaves it at zero.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as u32,
+            (&raw mut cloaked).cast(),
+            size_of::<u32>() as u32,
+        );
+    }
+    cloaked
+}
+
+/// The shell also hides the frames of closed and suspended Store apps, so
+/// those can't tell a closed app from one on another virtual desktop.
+fn store_app(hwnd: HWND) -> bool {
+    let mut class = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+    let class = String::from_utf16_lossy(&class[..len.max(0) as usize]);
+    ["ApplicationFrameWindow", "Windows.UI.Core.CoreWindow"].contains(&class.as_str())
 }
 
 fn process_names(filter: Option<&[String]>) -> io::Result<HashMap<u32, String>> {
@@ -102,20 +126,19 @@ unsafe extern "system" fn collect(hwnd: HWND, context: LPARAM) -> i32 {
         {
             return 1;
         }
-        let mut cloaked = 0u32;
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED as u32,
-            (&raw mut cloaked).cast(),
-            size_of::<u32>() as u32,
-        );
-        if cloaked != 0 {
+        let cloaked = cloaked(hwnd);
+        if cloaked != 0 && (cloaked != DWM_CLOAKED_SHELL || store_app(hwnd)) {
             return 1;
         }
-        if minimized {
+        if minimized || cloaked != 0 {
             inventory.minimized.push(hwnd as u64);
         }
-        inventory.windows.push(GameWindow {
+        let list = if cloaked == 0 {
+            &mut inventory.windows
+        } else {
+            &mut inventory.elsewhere
+        };
+        list.push(GameWindow {
             hwnd: hwnd as u64,
             pid,
             title: String::from_utf16_lossy(&title[..len as usize]),
@@ -138,6 +161,7 @@ pub fn desktop(filter: Option<&[String]>) -> io::Result<Desktop> {
     let mut inventory = Inventory {
         processes,
         windows: Vec::new(),
+        elsewhere: Vec::new(),
         minimized: Vec::new(),
     };
     unsafe {
@@ -146,6 +170,7 @@ pub fn desktop(filter: Option<&[String]>) -> io::Result<Desktop> {
         }
         Ok(Desktop {
             windows: inventory.windows,
+            elsewhere: inventory.elsewhere,
             minimized: inventory.minimized,
             foreground: GetForegroundWindow() as u64,
         })
@@ -163,7 +188,7 @@ pub fn unchanged(foreground: u64, target: Option<(&GameWindow, bool)>) -> bool {
             GetWindowThreadProcessId(hwnd, &mut pid);
             return pid == window.pid
                 && IsWindowVisible(hwnd) != 0
-                && (IsIconic(hwnd) != 0) == minimized;
+                && (IsIconic(hwnd) != 0 || cloaked(hwnd) != 0) == minimized;
         }
     }
     true

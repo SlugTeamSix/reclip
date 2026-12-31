@@ -1,7 +1,9 @@
-//! A confirmation owns the exact scanned file. Hotkey saves can reorder
+//! A confirmation owns the exact scanned files. Hotkey saves can reorder
 //! either list while it is open, so no row index survives a user gesture.
 use std::{
-    io, thread,
+    io,
+    path::{Path, PathBuf},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -19,19 +21,71 @@ const BIN: &str = if cfg!(windows) {
     "Trash"
 };
 
+/// Names shown in the dialog before it only counts them.
+const LISTED: usize = 4;
+
 pub struct Deletion {
-    clip: Clip,
+    clips: Vec<Clip>,
     phase: Phase,
     _preflight: gpui::Task<()>,
 }
 
-struct Deleted {
+/// A clip that has to stay, and why.
+type Kept = (Clip, String);
+
+#[derive(Default)]
+struct Outcome {
+    deleted: Vec<Clip>,
+    kept: Vec<Kept>,
     metadata_failed: bool,
+}
+
+/// What the check found: files we can delete and ones we already know we can't.
+struct Checked {
+    targets: Vec<(Clip, DeleteTarget)>,
+    kept: Vec<Kept>,
+}
+
+fn check_files(clips: Vec<Clip>, folder: PathBuf) -> Checked {
+    let mut checked = Checked {
+        targets: Vec::with_capacity(clips.len()),
+        kept: vec![],
+    };
+    for clip in clips {
+        match DeleteTarget::prepare(clip.clone(), folder.clone()) {
+            Ok(target) => checked.targets.push((clip, target)),
+            Err(error) => checked.kept.push((clip, error.to_string())),
+        }
+    }
+    checked
+}
+
+fn plural(count: usize) -> String {
+    match count {
+        1 => "1 clip".into(),
+        _ => format!("{count} clips"),
+    }
+}
+
+/// One reason in full. With several clips, say which one it is about.
+fn reasons(kept: &[Kept], single: bool) -> String {
+    let Some((clip, reason)) = kept.first() else {
+        return String::new();
+    };
+    if single {
+        return reason.clone();
+    }
+    let more = match kept.len() - 1 {
+        0 => String::new(),
+        1 => " 1 other clip had problems too.".into(),
+        n => format!(" {n} other clips had problems too."),
+    };
+    format!("{}: {reason}{more}", clip.name)
 }
 
 enum Phase {
     Checking,
-    Ready(DeleteTarget),
+    Ready(Checked),
     Deleting,
     Failed(String),
 }
@@ -65,11 +119,12 @@ impl Gallery {
             },
             Icon::Trash,
         )
-        .on_click(cx.listener(move |app, _, w, cx| app.ask_delete(target.clone(), w, cx)))
+        .on_click(cx.listener(move |app, _, w, cx| app.ask_delete(vec![target.clone()], w, cx)))
     }
 
-    pub fn ask_delete(&mut self, clip: Clip, window: &mut Window, cx: &mut Context<Self>) {
-        if self.drag.is_some() || self.deletion.is_some() || self.saving_library {
+    pub fn ask_delete(&mut self, clips: Vec<Clip>, window: &mut Window, cx: &mut Context<Self>) {
+        if clips.is_empty() || self.drag.is_some() || self.deletion.is_some() || self.saving_library
+        {
             return;
         }
         if self.exporting.is_some() {
@@ -83,26 +138,28 @@ impl Gallery {
         }
         self.toast = None;
         let folder = self.snapshot.settings.folder.clone();
-        let target = clip.clone();
+        let targets = clips.clone();
+        let single = clips.len() == 1;
         let task = cx
             .background_executor()
-            .spawn(async move { DeleteTarget::prepare(target, folder) });
+            .spawn(async move { check_files(targets, folder) });
         // Dropping the dialog cancels this listener, so a late result cannot
         // enable confirmation for a different clip.
         let preflight = cx.spawn(async move |view, cx| {
-            let result = task.await;
+            let checked = task.await;
             let _ = view.update(cx, |app, cx| {
                 if let Some(d) = &mut app.deletion {
-                    d.phase = match result {
-                        Ok(target) => Phase::Ready(target),
-                        Err(error) => Phase::Failed(error.to_string()),
+                    d.phase = if checked.targets.is_empty() {
+                        Phase::Failed(reasons(&checked.kept, single))
+                    } else {
+                        Phase::Ready(checked)
                     };
                     cx.notify();
                 }
             });
         });
         self.deletion = Some(Deletion {
-            clip,
+            clips,
             phase: Phase::Checking,
             _preflight: preflight,
         });
@@ -115,28 +172,57 @@ impl Gallery {
         };
         let busy = matches!(request.phase, Phase::Deleting);
         let failed = matches!(request.phase, Phase::Failed(_));
-        let clip = &request.clip;
-        let filename = clip
-            .path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
+        let count = request.clips.len();
+        let single = count == 1;
+        let clips = if single {
+            "clip".to_owned()
+        } else {
+            plural(count)
+        };
         let target = "Delete permanently";
         let (title_text, description) = match &request.phase {
-            Phase::Failed(reason) => ("Couldn’t delete clip", reason.clone()),
-            Phase::Deleting if self.close_when_idle => (
-                "Deleting clip…",
-                "Reclip will close when deletion finishes.".to_owned(),
+            Phase::Failed(reason) if single => ("Couldn’t delete clip".to_owned(), reason.clone()),
+            Phase::Failed(reason) => (format!("Couldn’t delete {clips}"), reason.clone()),
+            Phase::Deleting => (
+                format!("Deleting {clips}…"),
+                if self.close_when_idle {
+                    "Reclip will close when deletion finishes."
+                } else if single {
+                    "Permanently deleting the MP4…"
+                } else {
+                    "Permanently deleting the MP4s…"
+                }
+                .to_owned(),
             ),
-            Phase::Deleting => ("Deleting clip…", "Permanently deleting the MP4…".to_owned()),
             Phase::Checking | Phase::Ready(_) => (
-                "Permanently delete clip?",
-                format!(
-                    "This deletes the entire MP4, including footage outside the trim. It skips the {BIN} and can’t be undone."
-                ),
+                format!("Permanently delete {clips}?"),
+                if single {
+                    format!(
+                        "This deletes the entire MP4, including footage outside the trim. It skips the {BIN} and can’t be undone."
+                    )
+                } else {
+                    format!(
+                        "This deletes every MP4 completely. It skips the {BIN} and can’t be undone."
+                    )
+                },
             ),
         };
+        let confirming = matches!(request.phase, Phase::Checking | Phase::Ready(_));
+        let favorites = request.clips.iter().filter(|c| self.starred(c)).count();
+        let favorites = (confirming && !single && favorites != 0).then(|| match favorites {
+            1 => "1 of them is a favorite.".to_owned(),
+            n if n == count => "They are all favorites.".to_owned(),
+            n => format!("{n} of them are favorites."),
+        });
+        let blocked = match &request.phase {
+            Phase::Ready(checked) if !checked.kept.is_empty() => Some(format!(
+                "{} can’t be deleted and will stay. {}",
+                plural(checked.kept.len()),
+                reasons(&checked.kept, false)
+            )),
+            _ => None,
+        };
+        let bytes: u64 = request.clips.iter().map(|clip| clip.bytes).sum();
         row()
             .absolute()
             .inset_0()
@@ -158,7 +244,7 @@ impl Gallery {
                     .track_focus(&self.panel_focus)
                     .tab_group()
                     .role(Role::AlertDialog)
-                    .aria_label("Permanently delete clip")
+                    .aria_label("Permanently delete clips")
                     .occlude()
                     .w(px(438.))
                     .p(px(22.))
@@ -170,22 +256,42 @@ impl Gallery {
                     .shadow_lg()
                     .child(title(title_text).text_size(px(19.)))
                     .child(
-                        row()
-                            .gap(px(10.))
-                            .child(icon(Icon::Film, 17.).text_color(rgb(MUTED)))
-                            .child(
-                                div()
-                                    .id("delete-name")
-                                    .min_w(px(0.))
-                                    .truncate()
-                                    .child(filename)
-                                    .tooltip(hint(clip.path.display().to_string())),
-                            )
-                            .child(
-                                muted(file_size(clip.bytes))
-                                    .whitespace_nowrap()
-                                    .flex_shrink_0(),
-                            ),
+                        column()
+                            .gap(px(5.))
+                            .children(request.clips.iter().take(LISTED).enumerate().map(
+                                |(i, clip)| {
+                                    let name = clip.path.file_name().unwrap_or_default();
+                                    row()
+                                        .gap(px(10.))
+                                        .child(icon(Icon::Film, 17.).text_color(rgb(MUTED)))
+                                        .child(
+                                            div()
+                                                .id(("delete-name", i))
+                                                .min_w(px(0.))
+                                                .truncate()
+                                                .child(name.to_string_lossy().into_owned())
+                                                .tooltip(hint(clip.path.display().to_string())),
+                                        )
+                                        .child(
+                                            muted(file_size(clip.bytes))
+                                                .whitespace_nowrap()
+                                                .flex_shrink_0(),
+                                        )
+                                },
+                            ))
+                            .when(!single, |list| {
+                                let total = file_size(bytes);
+                                list.child(muted(match count.saturating_sub(LISTED) {
+                                    0 => format!("{total} in total"),
+                                    more => format!("and {more} more, {total} in total"),
+                                }))
+                            }),
+                    )
+                    .children(
+                        favorites
+                            .into_iter()
+                            .chain(blocked)
+                            .map(|text| div().text_color(rgb(ALERT)).child(text)),
                     )
                     .child(muted(description))
                     .when(!busy, |dialog| {
@@ -244,132 +350,178 @@ impl Gallery {
         if !matches!(request.phase, Phase::Ready(_)) || self.exporting.is_some() {
             return;
         }
-        let clip = request.clip.clone();
+        let clips = request.clips.clone();
         let folder = self.snapshot.settings.folder.clone();
-        if !self.clips.contains(&clip) || clip.path.parent() != Some(&folder) {
+        if !self.clips.contains_all(&clips)
+            || clips.iter().any(|clip| clip.path.parent() != Some(&folder))
+        {
             self.change_panel(None, window, cx);
-            self.show(
-                "The clip changed. Select it again before deleting.",
-                None,
-                true,
-                cx,
-            );
+            let message = if clips.len() == 1 {
+                "The clip changed. Select it again before deleting."
+            } else {
+                "Some clips changed. Check your selection before deleting."
+            };
+            self.show(message, None, true, cx);
             return;
         }
-        let Phase::Ready(target) = std::mem::replace(&mut request.phase, Phase::Deleting) else {
+        let Phase::Ready(checked) = std::mem::replace(&mut request.phase, Phase::Deleting) else {
             unreachable!()
         };
         let player = self
             .editor
             .as_mut()
-            .filter(|e| e.clip == clip)
+            .filter(|e| clips.contains(&e.clip))
             .map(|e| e.stop_preview());
         self.request_previews(cx);
-        let thumbnail = self.previews.wait_for_clip(&clip);
-        let waveform = self.waveforms.closing(&clip);
+        // Each reader works on one clip at a time.
+        let thumbnail = clips.iter().find_map(|c| self.previews.wait_for_clip(c));
+        let waveform = clips.iter().find_map(|c| self.waveforms.closing(c));
         let hover = self.hover.closing();
         let (send, receive) = async_channel::bounded(1);
         let worker = thread::Builder::new()
             .name("delete-clip".into())
             .spawn(move || {
-                let result = wait_for_release([player, thumbnail, waveform, hover])
-                    .and_then(|()| target.delete_permanently())
-                    .map(|()| Deleted {
-                        metadata_failed: Store::for_folder(&folder)
-                            .and_then(|store| store.deleted(&clip))
-                            .is_err(),
-                    });
-                let _ = send.try_send(result);
+                let released = wait_for_release([player, thumbnail, waveform, hover]);
+                let _ = send.try_send(delete_files(checked, released, &folder));
             });
         if let Err(err) = worker {
-            self.finish_delete(Err(err), window, cx);
+            self.finish_delete(failed(clips, &err), window, cx);
             return;
         }
         cx.notify();
         cx.spawn_in(window, async move |view, cx| {
-            let result = receive.recv().await.unwrap_or_else(|_| {
-                Err(io::Error::other("The file operation stopped unexpectedly"))
+            let outcome = receive.recv().await.unwrap_or_else(|_| {
+                let error = io::Error::other("The file operation stopped unexpectedly");
+                failed(clips, &error)
             });
             let _ = cx.update(|w, cx| {
-                let _ = view.update(cx, |app, cx| app.finish_delete(result, w, cx));
+                let _ = view.update(cx, |app, cx| app.finish_delete(outcome, w, cx));
             });
         })
         .detach();
     }
 
-    fn finish_delete(
-        &mut self,
-        result: io::Result<Deleted>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn finish_delete(&mut self, outcome: Outcome, window: &mut Window, cx: &mut Context<Self>) {
         let Some(mut request) = self.deletion.take() else {
             return;
         };
-        if result.is_ok() {
-            if self.snapshot.saved.as_ref() == Some(&request.clip.path) {
-                self.snapshot.saved = None;
-            }
+        let Outcome {
+            deleted,
+            kept,
+            metadata_failed,
+        } = outcome;
+        // The recorder only follows its latest save.
+        let saved = self.snapshot.saved.clone();
+        if let Some(path) = saved.filter(|path| deleted.iter().any(|clip| clip.path == *path)) {
+            self.snapshot.saved = None;
             if self.connected {
-                self.send(Command::ClipDeleted(request.clip.path.clone()), cx);
+                self.send(Command::ClipDeleted(path), cx);
             }
         }
-        if self.close_when_idle && (result.is_ok() || !self.connected) {
-            if let Err(error) = result {
-                crate::report(&format!("Could not delete the clip.\n\n{error}"));
+        let single = request.clips.len() == 1;
+        if self.close_when_idle && (kept.is_empty() || !self.connected) {
+            if !kept.is_empty() {
+                let reason = reasons(&kept, single);
+                crate::report(&format!(
+                    "Could not delete {}.\n\n{reason}",
+                    plural(kept.len())
+                ));
             }
             cx.quit();
             return;
         }
         self.close_when_idle = false;
-        let current = self.editor.as_ref().is_some_and(|e| e.clip == request.clip);
-        match result {
-            Ok(deleted) => {
-                if self.clips.contains(&request.clip) {
-                    self.clips
-                        .replace(&request.clip, None, &self.filter, self.browse.oldest_first);
-                    self.previews.retain_clips(&self.clips.files, cx);
-                    self.waveforms.retain_clips(&self.clips.files);
-                    self.browse.cursor = None;
-                    self.drafts.retain(|(clip, _)| *clip != request.clip);
-                    if current {
-                        self.select(None, cx);
-                    }
-                }
-                if deleted.metadata_failed {
-                    self.show(
-                        "Clip permanently deleted. Reclip couldn’t clear its library entry.",
-                        None,
-                        true,
-                        cx,
-                    );
-                } else {
-                    self.show("Clip permanently deleted", None, false, cx);
-                }
+        if !deleted.is_empty() {
+            self.clips
+                .remove(&deleted, &self.filter, self.browse.oldest_first);
+            // Clips that couldn't be deleted stay selected.
+            self.picks.retain(self.clips.iter());
+            self.previews.retain_clips(&self.clips.files, cx);
+            self.waveforms.retain_clips(&self.clips.files);
+            self.browse.cursor = None;
+            self.drafts.retain(|(clip, _)| !deleted.contains(clip));
+            if self
+                .editor
+                .as_ref()
+                .is_some_and(|e| deleted.contains(&e.clip))
+            {
+                self.select(None, cx);
             }
-            Err(err) => {
-                if let Some(editor) = self.editor.as_mut().filter(|_| current) {
-                    editor.reopen(self.volume, self.muted, cx);
-                }
-                // Keep the failure visible until dismissed.
-                request.phase = Phase::Failed(err.to_string());
-                self.deletion = Some(request);
-                self.request_previews(cx);
-                self.scan(cx);
-                cx.notify();
-                return;
+        }
+        if !kept.is_empty() {
+            if let Some(editor) = &mut self.editor
+                && kept.iter().any(|(clip, _)| *clip == editor.clip)
+            {
+                editor.reopen(self.volume, self.muted, cx);
             }
+            // Keep the failure visible until dismissed.
+            let reason = reasons(&kept, kept.len() == 1);
+            request.phase = Phase::Failed(match deleted.len() {
+                0 => reason,
+                n => format!("{reason} Reclip deleted the other {n}."),
+            });
+            request.clips = kept.into_iter().map(|(clip, _)| clip).collect();
+            self.deletion = Some(request);
+            self.request_previews(cx);
+            self.scan(cx);
+            cx.notify();
+            return;
+        }
+        let message = if single {
+            "Clip permanently deleted".to_owned()
+        } else {
+            format!("{} permanently deleted", plural(deleted.len()))
+        };
+        if metadata_failed {
+            let message = format!("{message}. Reclip couldn’t update its library.");
+            self.show(message, None, true, cx);
+        } else {
+            self.show(message, None, false, cx);
         }
         self.change_panel(None, window, cx);
         self.scan(cx);
     }
 
-    pub fn deletion_target(&self) -> Option<&Clip> {
+    pub fn being_deleted(&self, clip: &Clip) -> bool {
         self.deletion
             .as_ref()
-            .filter(|d| matches!(d.phase, Phase::Deleting))
-            .map(|d| &d.clip)
+            .is_some_and(|d| matches!(d.phase, Phase::Deleting) && d.clips.contains(clip))
     }
+}
+
+/// Nothing was deleted, for one reason that applies to every clip.
+fn failed(clips: Vec<Clip>, error: &io::Error) -> Outcome {
+    let reason = error.to_string();
+    Outcome {
+        kept: clips.into_iter().map(|c| (c, reason.clone())).collect(),
+        ..Default::default()
+    }
+}
+
+/// One clip in use doesn't stop the others.
+fn delete_files(checked: Checked, released: io::Result<()>, folder: &Path) -> Outcome {
+    let Checked { targets, kept } = checked;
+    if let Err(error) = released {
+        let clips = targets.into_iter().map(|(clip, _)| clip);
+        return failed(
+            clips.chain(kept.into_iter().map(|(c, _)| c)).collect(),
+            &error,
+        );
+    }
+    let mut outcome = Outcome {
+        kept,
+        ..Default::default()
+    };
+    for (clip, target) in targets {
+        match target.delete_permanently() {
+            Ok(()) => outcome.deleted.push(clip),
+            Err(error) => outcome.kept.push((clip, error.to_string())),
+        }
+    }
+    outcome.metadata_failed = Store::for_folder(folder)
+        .and_then(|store| store.deleted(&outcome.deleted))
+        .is_err();
+    outcome
 }
 
 pub(super) fn wait_for_release(
@@ -386,4 +538,62 @@ pub(super) fn wait_for_release(
         thread::sleep(Duration::from_millis(15));
     }
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use reclip_core::library::scan;
+    use std::{fs, os::windows::fs::OpenOptionsExt};
+
+    #[test]
+    fn a_clip_in_use_stays_while_the_others_go() {
+        let folder = tempfile::tempdir().unwrap();
+        for name in ["one", "two", "three", "read only", "unrelated"] {
+            fs::write(folder.path().join(name).with_extension("mp4"), name).unwrap();
+        }
+        let locked = folder.path().join("read only.mp4");
+        let mut access = fs::metadata(&locked).unwrap().permissions();
+        access.set_readonly(true);
+        fs::set_permissions(&locked, access.clone()).unwrap();
+        let mut clips = scan(folder.path()).unwrap();
+        clips.retain(|clip| clip.name != "unrelated");
+        clips.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let checked = check_files(clips.clone(), folder.path().into());
+        assert_eq!((checked.targets.len(), checked.kept.len()), (3, 1));
+        let player = fs::File::options()
+            .read(true)
+            .share_mode(1)
+            .open(folder.path().join("two.mp4"))
+            .unwrap();
+        let _writer = fs::File::options()
+            .read(true)
+            .share_mode(3)
+            .open(folder.path().join("one.mp4"))
+            .unwrap();
+        let outcome = delete_files(checked, Ok(()), folder.path());
+        drop(player);
+        let names = |clips: Vec<&Clip>| clips.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+        let kept: Vec<_> = outcome.kept.iter().map(|(clip, _)| clip).collect();
+        assert_eq!(names(outcome.deleted.iter().collect()), ["three"]);
+        assert_eq!(names(kept), ["read only", "one", "two"]);
+        assert!(!outcome.metadata_failed);
+        let text = reasons(&outcome.kept, false);
+        assert!(
+            text.starts_with("read only: ") && text.ends_with(" 2 other clips had problems too.")
+        );
+        assert_eq!(scan(folder.path()).unwrap().len(), 4);
+
+        // A preview that never closes keeps every file.
+        let rest = check_files(clips[1..2].to_vec(), folder.path().into());
+        let stuck = Err(io::Error::other("Still closing"));
+        let outcome = delete_files(rest, stuck, folder.path());
+        assert!(outcome.deleted.is_empty() && outcome.kept[0].1 == "Still closing");
+        assert_eq!(reasons(&outcome.kept, true), "Still closing");
+
+        #[allow(clippy::permissions_set_readonly_false)]
+        access.set_readonly(false);
+        fs::set_permissions(&locked, access).unwrap();
+    }
 }

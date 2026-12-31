@@ -126,60 +126,66 @@ impl Gallery {
                 .child(icon(glyph, 16.).text_color(rgb(if list == value { TEXT } else { MUTED })))
                 .on_click(cx.listener(move |app, _, _, cx| app.switch_layout(value, cx)))
         };
+        let picking = !self.picks.is_empty();
         let header = row()
             .h(px(if width < 960. { 62. } else { 74. }))
             .flex_shrink_0()
             .px(px(grid.inset))
-            .gap(px(9.))
-            .child(
-                title("Clips")
-                    .text_size(px(24.))
-                    .line_height(px(31.))
-                    .font_weight(FontWeight::BOLD),
-            )
-            .child(
-                muted(self.clips.len().to_string())
-                    .text_size(px(15.))
-                    .mt(px(4.)),
-            )
-            .child(self.filter_bar(width, cx))
-            .child(spacer())
-            .child(
-                small("clips-folder", "Open clips folder (Ctrl+O)", Icon::Folder)
-                    .on_click(cx.listener(|app, _, _, cx| app.open_folder(None, cx))),
-            )
-            .child(
-                small("reload-library", "Refresh clips (F5)", Icon::Refresh)
-                    .on_click(cx.listener(|app, _, _, cx| app.refresh_clips(cx))),
-            )
-            .child(divider().mx(px(4.)))
-            .child(
-                control("sort-clips", sort)
-                    .h(px(32.))
-                    .px(px(8.))
-                    .mr(px(3.))
-                    .hover(|s| s.bg(rgb(HOVER)))
-                    .tooltip(hint(if oldest {
-                        "Show newest first"
-                    } else {
-                        "Show oldest first"
-                    }))
-                    .child(
-                        icon(if oldest { Icon::Oldest } else { Icon::Newest }, 16.)
-                            .text_color(rgb(MUTED)),
-                    )
-                    .when(width >= 960., |b| b.child(sort))
-                    .on_click(cx.listener(|app, _, _, cx| app.reverse_order(cx))),
-            )
-            .child(
-                row()
-                    .p(px(3.))
-                    .gap(px(2.))
-                    .rounded(px(6.))
-                    .bg(rgb(PANEL))
-                    .child(switch("show-grid", "Grid view", Icon::Grid, false, cx))
-                    .child(switch("show-list", "List view", Icon::List, true, cx)),
-            );
+            .gap(px(9.));
+        let header = if picking {
+            header.child(self.picks_bar(width >= 900., cx))
+        } else {
+            header
+                .child(
+                    title("Clips")
+                        .text_size(px(24.))
+                        .line_height(px(31.))
+                        .font_weight(FontWeight::BOLD),
+                )
+                .child(
+                    muted(self.clips.len().to_string())
+                        .text_size(px(15.))
+                        .mt(px(4.)),
+                )
+                .child(self.filter_bar(width, cx))
+                .child(spacer())
+                .child(
+                    small("clips-folder", "Open clips folder (Ctrl+O)", Icon::Folder)
+                        .on_click(cx.listener(|app, _, _, cx| app.open_folder(None, cx))),
+                )
+                .child(
+                    small("reload-library", "Refresh clips (F5)", Icon::Refresh)
+                        .on_click(cx.listener(|app, _, _, cx| app.refresh_clips(cx))),
+                )
+                .child(divider().mx(px(4.)))
+                .child(
+                    control("sort-clips", sort)
+                        .h(px(32.))
+                        .px(px(8.))
+                        .mr(px(3.))
+                        .hover(|s| s.bg(rgb(HOVER)))
+                        .tooltip(hint(if oldest {
+                            "Show newest first"
+                        } else {
+                            "Show oldest first"
+                        }))
+                        .child(
+                            icon(if oldest { Icon::Oldest } else { Icon::Newest }, 16.)
+                                .text_color(rgb(MUTED)),
+                        )
+                        .when(width >= 960., |b| b.child(sort))
+                        .on_click(cx.listener(|app, _, _, cx| app.reverse_order(cx))),
+                )
+                .child(
+                    row()
+                        .p(px(3.))
+                        .gap(px(2.))
+                        .rounded(px(6.))
+                        .bg(rgb(PANEL))
+                        .child(switch("show-grid", "Grid view", Icon::Grid, false, cx))
+                        .child(switch("show-list", "List view", Icon::List, true, cx)),
+                )
+        };
         let body = column()
             .flex_1()
             .min_h(px(0.))
@@ -279,7 +285,9 @@ impl Gallery {
 
     fn tile(&self, index: usize, grid: Grid, cx: &mut Context<Self>) -> Div {
         let clip = &self.clips[index];
+        let picking = !self.picks.is_empty();
         let selected = self.browse.cursor == Some(index);
+        let picked = self.picks.contains(clip);
         let (name, _) = caption(&self.clips.catalog, clip);
         let thumb = row()
             .w_full()
@@ -312,7 +320,7 @@ impl Gallery {
                         .text_size(px(12.))
                         .text_color(rgb(TEXT)),
                 )
-                .when(!moving, |t| {
+                .when(!moving && !picking, |t| {
                     t.child(
                         row()
                             .absolute()
@@ -339,42 +347,46 @@ impl Gallery {
             thumb.child(icon(Icon::Film, 22.).text_color(rgb(BORDER)))
         };
         let target = clip.clone();
-        let open = control(clip_id("watch", &clip.path), format!("Open {}", clip.name))
-            .w_full()
-            .flex_col()
-            .items_start()
-            .gap(px(0.))
-            .justify_start()
-            .rounded(px(7.))
-            .child(thumb.when(selected, |t| t.border_2().border_color(rgb(primary()))))
-            .child(
-                row()
-                    .mt(px(10.))
-                    .w_full()
-                    .gap(px(7.))
-                    .when(self.starred(clip), |r| {
-                        r.child(icon(Icon::StarFilled, 14.).text_color(rgb(ALERT)))
-                    })
-                    .children(self.clips.game(index).map(|g| self.game_icon(g, 17.)))
-                    .child(
-                        title(name.into_owned())
-                            .min_w(px(0.))
-                            .text_size(px(15.))
-                            .line_height(px(20.))
-                            .truncate(),
-                    ),
-            )
-            .child(
-                muted(file_size(clip.bytes))
-                    .mt(px(2.))
-                    .w_full()
-                    .font_weight(FontWeight::NORMAL)
-                    .truncate(),
-            )
-            .on_click(cx.listener(move |app, _, w, cx| {
-                app.open_clip(&target, cx);
-                w.focus(&app.focus, cx);
-            }));
+        let open = control(
+            clip_id("watch", &clip.path),
+            format!("{} {}", if picking { "Select" } else { "Open" }, clip.name),
+        )
+        .w_full()
+        .flex_col()
+        .items_start()
+        .gap(px(0.))
+        .justify_start()
+        .rounded(px(7.))
+        .child(thumb.when(selected || picked, |t| {
+            // The cursor alone looks different while clips are picked.
+            let color = if picked || !picking { primary() } else { MUTED };
+            t.border_2().border_color(rgb(color))
+        }))
+        .child(
+            row()
+                .mt(px(10.))
+                .w_full()
+                .gap(px(7.))
+                .when(self.starred(clip), |r| {
+                    r.child(icon(Icon::StarFilled, 14.).text_color(rgb(ALERT)))
+                })
+                .children(self.clips.game(index).map(|g| self.game_icon(g, 17.)))
+                .child(
+                    title(name.into_owned())
+                        .min_w(px(0.))
+                        .text_size(px(15.))
+                        .line_height(px(20.))
+                        .truncate(),
+                ),
+        )
+        .child(
+            muted(file_size(clip.bytes))
+                .mt(px(2.))
+                .w_full()
+                .font_weight(FontWeight::NORMAL)
+                .truncate(),
+        )
+        .on_click(cx.listener(move |app, event, w, cx| app.click_clip(&target, event, w, cx)));
         let tools = row()
             .absolute()
             .right(px(9.))
@@ -396,7 +408,7 @@ impl Gallery {
                     "Copy original MP4 with all audio tracks",
                     Icon::CopyFile,
                 )
-                .on_click(cx.listener(move |app, _, _, cx| app.copy_file(file.clone(), cx))),
+                .on_click(cx.listener(move |app, _, _, cx| app.copy_files(vec![file.clone()], cx))),
             )
         };
         let file = clip.path.clone();
@@ -425,7 +437,8 @@ impl Gallery {
                     cx,
                 )
                 .child(open)
-                .child(tools),
+                .child(self.pick_box(clip, "tile", cx).left(px(9.)).top(px(9.)))
+                .when(!picking, |t| t.child(tools)),
             )
     }
 
@@ -441,16 +454,25 @@ impl Gallery {
         let cursor = self.browse.cursor.filter(|i| visible.contains(i));
         match key {
             "enter" | "space" | "delete" => {
-                if held || shift || !self.focus.is_focused(window) {
+                if held || shift {
+                    return false;
+                }
+                if key == "delete" && !self.picks.is_empty() {
+                    self.ask_delete(self.picked(), window, cx);
+                    return true;
+                }
+                if !self.focus.is_focused(window) {
                     return false;
                 }
                 let Some(clip) = cursor.and_then(|i| self.clips.get(i)).cloned() else {
                     return false;
                 };
                 if key == "delete" {
-                    self.ask_delete(clip, window, cx);
-                } else {
+                    self.ask_delete(vec![clip], window, cx);
+                } else if self.picks.is_empty() {
                     self.open_clip(&clip, cx);
+                } else {
+                    self.pick(&clip, false, window, cx);
                 }
             }
             "up" | "down" | "left" | "right" | "home" | "end" | "pageup" | "pagedown" => {
@@ -465,6 +487,9 @@ impl Gallery {
                     scroll,
                     layout.reveal(index, scroll_top(scroll), height, false),
                 );
+                if shift {
+                    self.pick_to(cursor, index);
+                }
                 self.browse.cursor = Some(index);
                 window.focus(&self.focus, cx);
                 cx.notify();

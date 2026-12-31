@@ -85,7 +85,10 @@ impl Gallery {
         let clip = &self.clips[index];
         let path = clip.path.clone();
         let target = clip.clone();
+        let picking = expanded && !self.picks.is_empty();
+        let picked = picking && self.picks.contains(clip);
         let selected = self.editor.as_ref().is_some_and(|e| &e.clip == clip)
+            || picked
             || (expanded && self.browse.cursor == Some(index));
         let image = self.previews.card(clip);
         let (name, stamp) = caption(&self.clips.catalog, clip);
@@ -169,9 +172,13 @@ impl Gallery {
                             .truncate(),
                     ),
             )
-            .on_click(cx.listener(move |app, _, w, cx| {
-                app.open_clip(&target, cx);
-                w.focus(&app.focus, cx);
+            .on_click(cx.listener(move |app, event, w, cx| {
+                if expanded {
+                    app.click_clip(&target, event, w, cx);
+                } else {
+                    app.open_clip(&target, cx);
+                    w.focus(&app.focus, cx);
+                }
             }));
         let r = row()
             .id(clip_id(
@@ -181,7 +188,7 @@ impl Gallery {
             .h(px(72.))
             .w_full()
             .border_l_2()
-            .border_color(if selected {
+            .border_color(if selected && (picked || !picking) {
                 rgb(primary())
             } else {
                 rgba(0x00000000)
@@ -208,7 +215,9 @@ impl Gallery {
                         "Copy the original MP4 with all audio tracks",
                         Icon::CopyFile,
                     )
-                    .on_click(cx.listener(move |app, _, _, cx| app.copy_file(file.clone(), cx))),
+                    .on_click(
+                        cx.listener(move |app, _, _, cx| app.copy_files(vec![file.clone()], cx)),
+                    ),
                 )
             };
             let tools = tools
@@ -223,7 +232,13 @@ impl Gallery {
                     ),
                 )
                 .child(self.delete_button(clip, true, cx));
-            Self::track_hover(r.group("file-row"), clip, cx).child(tools)
+            Self::track_hover(r.relative().group("file-row"), clip, cx)
+                .child(
+                    self.pick_box(clip, "file-row", cx)
+                        .left(px(ROW_INSET + 2.))
+                        .top(px(12.)),
+                )
+                .when(!picking, |r| r.child(tools))
         } else {
             r
         }

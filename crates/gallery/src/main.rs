@@ -16,6 +16,7 @@ mod grid;
 mod hover;
 mod organize;
 mod panels;
+mod picks;
 mod presets;
 mod settings;
 mod shortcuts;
@@ -114,6 +115,7 @@ struct Gallery {
     library: Library,
     icons: HashMap<String, (GameIcon, Picture)>,
     browse: grid::Browse,
+    picks: picks::Picks,
     drafts: Vec<(Clip, editor::Draft)>,
     sidebar: ClipList,
     games_scroll: UniformListScrollHandle,
@@ -285,6 +287,7 @@ impl Gallery {
             library: Library::default(),
             icons: HashMap::new(),
             browse: grid::Browse::default(),
+            picks: Default::default(),
             drafts: vec![],
             sidebar: ClipList::default(),
             games_scroll: UniformListScrollHandle::new(),
@@ -369,6 +372,7 @@ impl Gallery {
             self.reset_storage(cx);
             self.browse.cursor = None;
             self.browse.return_to = None;
+            self.picks.clear();
             self.select(None, cx);
             self.drafts.clear();
         }
@@ -627,6 +631,7 @@ impl Gallery {
         self.previews.retain_clips(&clips.files, cx);
         self.waveforms.retain_clips(&clips.files);
         self.clips = clips;
+        self.picks.retain(self.clips.iter());
         if changed {
             self.reset_storage(cx);
         } else {
@@ -693,6 +698,7 @@ impl Gallery {
                 .scroll
                 .scroll_to_item(index, ScrollStrategy::Nearest);
             self.browse.cursor = None;
+            self.picks.clear();
             self.select(Some(index), cx);
             if let Some(editor) = &mut self.editor {
                 editor.play_on_open();
@@ -726,11 +732,10 @@ impl Gallery {
             0..0
         };
         requests.extend(visible.filter_map(|i| self.clips.get(i).cloned().map(Request::Card)));
-        let closing = self.deletion_target().or_else(|| self.renaming_target());
-        if let Some(target) = closing {
-            requests.retain(|r| r.clip() != target);
-        }
-        let audible = self.editor.as_ref().filter(|e| Some(&e.clip) != closing);
+        let renaming = self.renaming_target();
+        let closing = |clip: &Clip| self.being_deleted(clip) || renaming == Some(clip);
+        requests.retain(|r| !closing(r.clip()));
+        let audible = self.editor.as_ref().filter(|e| !closing(&e.clip));
         self.waveforms.request(audible, cx);
         self.previews.request(requests, cx);
     }

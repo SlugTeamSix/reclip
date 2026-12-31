@@ -9,7 +9,14 @@ use reclip_core::{
         catalog::{Catalog, Store, Usage},
     },
 };
-use std::{borrow::Cow, collections::BTreeMap, io, ops::Index, path::Path, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+    io,
+    ops::Index,
+    path::Path,
+    sync::Arc,
+};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(super) enum Date {
@@ -347,13 +354,33 @@ impl Collection {
     pub fn game(&self, index: usize) -> Option<&str> {
         self.fields.get(*self.visible.get(index)?)?.game.as_deref()
     }
-    pub fn iter(&self) -> impl Iterator<Item = &Clip> {
+    pub fn iter(&self) -> impl Iterator<Item = &Clip> + Clone {
         self.visible
             .iter()
             .map(|&i| &self.files[self.fields[i].file])
     }
     pub fn contains(&self, clip: &Clip) -> bool {
         self.files.contains(clip)
+    }
+    /// Take out deleted clips. The next scan reads the folder again anyway.
+    pub fn remove(&mut self, gone: &[Clip], filter: &Filter, oldest: bool) {
+        if let [clip] = gone {
+            return self.replace(clip, None, filter, oldest);
+        }
+        let paths: HashMap<_, _> = gone.iter().map(|clip| (&clip.path, clip)).collect();
+        let mut files = std::mem::take(&mut self.files);
+        files.retain(|clip| paths.get(&clip.path) != Some(&clip));
+        let warning = self.warning.take();
+        *self = Self::new(files, std::mem::take(&mut self.catalog));
+        self.warning = warning;
+        self.filter(filter, oldest);
+    }
+    /// Whether every one of these files is still here and unchanged.
+    pub fn contains_all(&self, clips: &[Clip]) -> bool {
+        let files: HashMap<_, _> = self.files.iter().map(|clip| (&clip.path, clip)).collect();
+        clips
+            .iter()
+            .all(|clip| files.get(&clip.path) == Some(&clip))
     }
     pub fn replace(&mut self, old: &Clip, new: Option<Clip>, filter: &Filter, oldest: bool) {
         let Some(index) = self.files.iter().position(|c| c == old) else {
@@ -503,6 +530,32 @@ mod tests {
             assert!(data[0].name.ends_with(raw));
         }
         assert_eq!(data.day(0), NaiveDate::from_ymd_opt(2026, 12, 29).unwrap());
+    }
+
+    #[test]
+    fn removing_many_clips_matches_removing_them_one_by_one() {
+        let files: Vec<_> = (10..30)
+            .map(|day| clip(&format!("2026-11-{day} 10-00-00 Game {}", day % 3)))
+            .collect();
+        let starred = catalog(&[(&files[4], "Game 2", "2026-11-14 10-00-00", true)]);
+        let mut data = Collection::new(files.clone(), starred);
+        let filter = Filter {
+            query: "game".into(),
+            ..Default::default()
+        };
+        let gone = [files[2].clone(), files[4].clone(), files[17].clone()];
+        assert!(data.contains_all(&gone));
+        data.remove(&gone, &filter, true);
+        assert!(!data.contains_all(&gone[..1]) && data.contains_all(&files[5..9]));
+        assert_eq!((data.len(), data.files.len()), (17, 17));
+        assert_eq!((data.usage.total, data.usage.favorites), (17 * 25, 0));
+        assert_eq!(data.games.iter().map(|(_, n)| n).sum::<usize>(), 17);
+        assert_eq!(data[0], files[0]);
+        // Another file at the same path stays.
+        let mut other = files[0].clone();
+        other.bytes += 1;
+        data.remove(&[other, files[1].clone()], &filter, true);
+        assert_eq!((data.len(), &data[0]), (16, &files[0]));
     }
 
     #[test]
